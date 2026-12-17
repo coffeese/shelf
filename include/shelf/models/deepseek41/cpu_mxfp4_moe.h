@@ -1,0 +1,51 @@
+#pragma once
+
+#include <shelf/core/status.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
+namespace shelf::deepseek41 {
+
+struct HostMxfp4Matrix {
+    const std::uint8_t* codes = nullptr;
+    const std::uint8_t* scales = nullptr;
+    std::uint32_t out_dim = 0;
+    std::uint32_t in_dim = 0;
+};
+
+struct HostMxfp4Expert {
+    HostMxfp4Matrix w1;
+    HostMxfp4Matrix w2;
+    HostMxfp4Matrix w3;
+};
+
+struct CpuMoeRoute {
+    std::uint32_t expert = 0;
+    std::uint32_t token = 0;
+    float weight = 0.0f;
+};
+
+class CpuMxfp4Moe {
+  public:
+    explicit CpuMxfp4Moe(std::uint32_t threads);
+    ~CpuMxfp4Moe();
+
+    CpuMxfp4Moe(const CpuMxfp4Moe&) = delete;
+    CpuMxfp4Moe& operator=(const CpuMxfp4Moe&) = delete;
+
+    std::uint32_t threads() const noexcept;
+
+    Status run(const HostMxfp4Expert* experts, std::uint32_t expert_count,
+               const CpuMoeRoute* routes, std::uint32_t route_count,
+               const std::uint16_t* input_bf16, std::uint32_t tokens,
+               std::uint32_t hidden_size, std::uint32_t inter_size,
+               float swiglu_limit, float* output_f32);
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}

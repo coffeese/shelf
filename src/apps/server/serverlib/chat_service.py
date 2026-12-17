@@ -357,6 +357,13 @@ class ChatService:
                 code="unsupported_parameter")
 
         template_kwargs = request.template_kwargs
+        if getattr(tokenizer, "_shelf_deepseek41", False):
+            if request.response_schema is not None or grammar_tools:
+                raise OpenAIProtocolError(
+                    "structured output and strict tools are not supported by DeepSeek-V4.1",
+                    param="response_format" if request.response_schema is not None else "tools",
+                    code="unsupported_parameter",
+                )
         if getattr(tokenizer, "_shelf_hy4", False):
             if tools or request.response_schema is not None:
                 raise OpenAIProtocolError("Hy4 はテキスト生成に対応します")

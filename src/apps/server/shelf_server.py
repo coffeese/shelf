@@ -337,12 +337,15 @@ def resolve_default_max_seq_len_target(
     requested,
     *,
     is_plamo: bool = False,
+    is_deepseek41: bool = False,
     rope_factor: str = "auto",
 ) -> tuple[int, bool]:
     if requested != "auto" and requested is not None:
         return int(requested), False
     if is_plamo:
         return min(_model_native_max_seq_len(config) or 2048, 2048), True
+    if is_deepseek41:
+        return 131072, True
     native = _model_native_max_seq_len(config, rope_factor=rope_factor)
     if native is not None and native > 0:
         return min(native, DEFAULT_AUTO_MAX_SEQ_LEN_CAP), True
@@ -436,13 +439,14 @@ def _create_shared_ple_fd() -> int | None:
         return None
 
 
-def _build_compute_client(opts, *, is_hy4: bool):
+def _build_compute_client(opts, *, is_hy4: bool, is_deepseek41: bool = False):
     dp = max(1, int(getattr(opts, "data_parallel", 1)))
-    startup_timeout = 900.0 if is_hy4 else 300.0
+    startup_timeout = 900.0 if (is_hy4 or is_deepseek41) else 300.0
+    max_inflight = 1 if is_deepseek41 else opts.max_concurrent_requests
     if dp == 1:
         return AsyncComputeClient(
             build_compute_argv(opts),
-            max_inflight=opts.max_concurrent_requests,
+            max_inflight=max_inflight,
             startup_timeout=startup_timeout,
         )
     argvs = build_replica_compute_argvs(opts)
@@ -471,6 +475,64 @@ def _build_compute_client(opts, *, is_hy4: bool):
 
 
 def build_compute_argv(opts) -> list[str]:
+    if (getattr(opts, "is_deepseek41", False) or
+            _load_model_config(opts.model_dir).get("model_type") == "deepseek_v41"):
+        max_seq_arg = "auto" if opts.max_seq_len in (None, "auto") else str(opts.max_seq_len)
+        argv = [
+            opts.compute, "deepseek41", "serve",
+            "--model-dir", opts.model_dir,
+            "--device", str(opts.device),
+            "--max-seq-len", max_seq_arg,
+            "--max-prefill-tokens", str(opts.prefill_chunk),
+        ]
+        if getattr(opts, "cpu_threads", None) is not None:
+            argv += ["--cpu-threads", str(opts.cpu_threads)]
+        if getattr(opts, "gpu_experts", None):
+            argv += ["--gpu-experts", str(opts.gpu_experts)]
+        if getattr(opts, "engram_token_map", None):
+            argv += ["--engram-token-map", opts.engram_token_map]
+        if getattr(opts, "expert_profile", None):
+            argv += ["--expert-profile", opts.expert_profile]
+        if getattr(opts, "expert_keep_map", None):
+            argv += ["--expert-keep-map", opts.expert_keep_map]
+        if getattr(opts, "gpu_protect_ratio", None) is not None:
+            argv += ["--gpu-protect-ratio", str(opts.gpu_protect_ratio)]
+        if getattr(opts, "no_engram", False):
+            argv.append("--no-engram")
+        if getattr(opts, "no_dynamic_cache", False):
+            argv.append("--no-dynamic-cache")
+        if getattr(opts, "no_hip_graph", False):
+            argv.append("--no-hip-graph")
+        if getattr(opts, "no_dspark", False):
+            argv.append("--no-dspark")
+        if getattr(opts, "dspark_drafts", None) is not None:
+            argv += ["--dspark-drafts", str(opts.dspark_drafts)]
+        if getattr(opts, "dspark_conf_threshold", None) is not None:
+            argv += ["--dspark-conf-threshold", str(opts.dspark_conf_threshold)]
+        if getattr(opts, "dspark_gpu_experts", None) is not None:
+            argv += ["--dspark-gpu-experts", str(opts.dspark_gpu_experts)]
+        if getattr(opts, "lm_head_int8", None) is not None:
+            argv += ["--lm-head-int8", str(opts.lm_head_int8)]
+        if getattr(opts, "embed_on_host", None) is not None:
+            argv += ["--embed-on-host", str(opts.embed_on_host)]
+        if getattr(opts, "stream_prefill", None) is not None:
+            argv += ["--stream-prefill", str(opts.stream_prefill)]
+        if getattr(opts, "kv_cache_dtype", None) in ("v41", "bf16"):
+            argv += ["--kv-cache-dtype", opts.kv_cache_dtype]
+        pc_enabled = bool(opts.prefix_cache) and opts.prefix_cache_strategy != "off"
+        argv += ["--prefix-cache", "1" if pc_enabled else "0"]
+        if pc_enabled and opts.prefix_cache_checkpoints != 0:
+            argv += ["--prefix-cache-checkpoints", str(opts.prefix_cache_checkpoints)]
+        if getattr(opts, "no_ngram", False):
+            argv.append("--no-ngram")
+        elif getattr(opts, "ngram", False):
+            argv.append("--ngram")
+        if getattr(opts, "_ngram_drafts_explicit", False) or (
+                getattr(opts, "ngram_drafts", None) is not None and opts.ngram_drafts != 15):
+            argv += ["--ngram-drafts", str(min(7, opts.ngram_drafts))]
+        if getattr(opts, "ngram_min_match", None) is not None:
+            argv += ["--ngram-min-match", str(opts.ngram_min_match)]
+        return argv
     if (getattr(opts, "placement", None) or getattr(opts, "is_hy4", False) or
             getattr(opts, "engram_dir", None) or getattr(opts, "dfly_dir", None)):
         max_seq_arg = "auto" if opts.max_seq_len in (None, "auto") else str(opts.max_seq_len)
@@ -1093,12 +1155,12 @@ def arena_gib_value(text: str):
 
 
 def kv_cache_dtype_value(text: str):
-    if text in ("auto", "bf16", "fp8", "rotg4"):
+    if text in ("auto", "bf16", "fp8", "v41", "rotg4"):
         return text
     if re.fullmatch(r"rotg4:(?:k[45]v4(?::s(?:0|16))?|s(?:0|16))", text):
         return text
     raise argparse.ArgumentTypeError(
-        "expected auto, bf16, fp8, rotg4, or a valid rotg4[:k4v4|k5v4][:s0|s16] format"
+        "expected auto, bf16, fp8, v41, rotg4, or a valid rotg4[:k4v4|k5v4][:s0|s16] format"
     )
 
 
@@ -1307,6 +1369,10 @@ def parse_args(argv=None):
                         help="層あたり host に退避する routed expert 数（default 0）")
     parser.add_argument("--lm-head-int8", type=int, default=None, choices=(0, 1),
                         help="lm head を load 時に INT8 W32 へ量子化する（default 1）")
+    parser.add_argument("--embed-on-host", type=int, default=None, choices=(0, 1),
+                        help="DeepSeek-V4.1 の embed.weight をホストメモリに配置する（default 1）")
+    parser.add_argument("--stream-prefill", type=int, default=None, choices=(0, 1),
+                        help="DeepSeek-V4.1 prefill の GPU ストリーミング実行を有効化する（default 1）")
     parser.add_argument("--pcie-frac", type=float, default=None,
                         help="runtime が使ってよい PCIe の割合（default 0.25）")
     parser.add_argument("--pcie-gbps", type=float, default=None,
@@ -1333,7 +1399,37 @@ def parse_args(argv=None):
                         help="`post-</think>` の日本語他言語混入抑止ガードを有効にする（既定 off）")
     parser.add_argument("--logit-bias-file", default=None,
                         help="トークン単位のカスタムロジットバイアスファイル（テキスト `id:bias` または JSON オブジェクト、-100 以下で禁止）")
+    parser.add_argument("--cpu-threads", type=int, default=None,
+                        help="DeepSeek-V4.1 CPU MoE のスレッド数（既定 32）")
+    parser.add_argument("--engram-token-map", default=None,
+                        help="DeepSeek-V4.1 Engram 圧縮語彙マップファイルのパス")
+    parser.add_argument("--expert-profile", default=None,
+                        help="DeepSeek-V4.1 エキスパート配置用プロファイル JSON のパス")
+    parser.add_argument("--expert-keep-map", default=None,
+                        help="DeepSeek-V4.1 ルータで残すエキスパート一覧 JSON のパス")
+    parser.add_argument("--gpu-protect-ratio", type=float, default=None,
+                        help="DeepSeek-V4.1 の追い出し保護 GPU スロット割合（0.0〜1.0、既定 1/3）")
+    parser.add_argument("--gpu-experts", default=None,
+                        help="DeepSeek-V4.1 GPU あたりのエキスパート配置数（例: 1200,1800）")
+    parser.add_argument("--no-engram", action="store_true",
+                        help="DeepSeek-V4.1 の NVMe Engram を無効にする")
+    parser.add_argument("--no-dynamic-cache", action="store_true",
+                        help="DeepSeek-V4.1 の動的 GPU エキスパートキャッシュを無効にする")
+    parser.add_argument("--no-hip-graph", action="store_true",
+                        help="DeepSeek-V4.1 のデコード HIP Graph を無効にする")
+    parser.add_argument("--no-dspark", action="store_true",
+                        help="DeepSeek-V4.1 の DSpark 投機デコードを無効にする")
+    parser.add_argument("--dspark-drafts", type=int, default=None,
+                        help="DeepSeek-V4.1 DSpark の 1 ラウンドあたりドラフト数（既定: config の dspark_block_size）")
+    parser.add_argument("--dspark-conf-threshold", type=float, default=None,
+                        help="DeepSeek-V4.1 DSpark の累積確信度打ち切り閾値（既定 0.30、0 で無効）")
+    parser.add_argument("--dspark-gpu-experts", type=int, default=None,
+                        help="DeepSeek-V4.1 DSpark の層あたり GPU 配置エキスパート数（既定 0 = CPU）")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     opts = parser.parse_args(argv)
+    opts._ngram_drafts_explicit = any(
+        tok == "--ngram-drafts" or tok.startswith("--ngram-drafts=") for tok in raw_argv
+    )
     tp_explicit = opts.tensor_parallel is not None
     ep_explicit = opts.expert_parallel is not None
     pp_explicit = opts.pipeline_parallel is not None
@@ -1351,9 +1447,28 @@ def parse_args(argv=None):
     if opts.prefix_cache_strategy == "off":
         opts.prefix_cache = 0
     is_hy4_hint = bool(opts.placement or opts.engram_dir or opts.dfly_dir)
+    model_type_hint = _load_model_config(opts.model_dir).get("model_type")
+    is_deepseek41_hint = (
+        model_type_hint == "deepseek_v41"
+        or bool(opts.engram_token_map or opts.expert_profile or opts.expert_keep_map or opts.gpu_experts
+                or opts.gpu_protect_ratio is not None
+                or opts.no_engram or opts.no_dynamic_cache or opts.no_hip_graph
+                or opts.no_dspark or opts.dspark_drafts is not None
+                or opts.dspark_conf_threshold is not None
+                or opts.dspark_gpu_experts is not None or opts.cpu_threads is not None
+                or opts.embed_on_host is not None or opts.stream_prefill is not None)
+    )
     opts._prefill_chunk_explicit = opts.prefill_chunk is not None
     if opts.prefill_chunk is None:
-        opts.prefill_chunk = 1024 if is_hy4_hint else 8192
+        opts.prefill_chunk = 1024 if (is_hy4_hint or is_deepseek41_hint) else 8192
+    if opts.cpu_threads is not None and opts.cpu_threads < 1:
+        parser.error("--cpu-threads must be >= 1")
+    if is_deepseek41_hint and opts._parallel_explicit:
+        if (opts.data_parallel > 1 or opts.tensor_parallel > 1 or
+                opts.expert_parallel > 1 or opts.pipeline_parallel > 1 or opts.backbone_tp > 0):
+            parser.error(
+                "DeepSeek-V4.1 は --device 0,1 のように複数 GPU を自動配置します"
+                "（--tp / --ep / --pp / --dp / --backbone-tp は指定不要です）")
     if is_hy4_hint and opts.data_parallel > 1:
         parser.error("Hy4-flash は --data-parallel > 1 に対応していません")
     if is_hy4_hint and opts.backbone_tp:
@@ -1388,7 +1503,7 @@ def parse_args(argv=None):
         parser.error("--device entries must be between 0 and 65535")
     if len(set(devices)) != len(devices):
         parser.error(f"--device entries must be unique: {opts.device}")
-    if len(devices) > 1 and not opts._parallel_explicit:
+    if len(devices) > 1 and not opts._parallel_explicit and not is_deepseek41_hint:
         try:
             auto_tp, auto_ep, auto_bb_tp = resolve_default_parallelism(opts, devices)
         except ValueError as exc:
@@ -1405,7 +1520,7 @@ def parse_args(argv=None):
     if opts.backbone_tp > 1 and (opts.tensor_parallel != 1 or opts.expert_parallel <= 1 or
                                  (opts.expert_parallel % opts.backbone_tp) != 0):
         parser.error("--backbone-tp > 1 requires --tensor-parallel 1 and --expert-parallel divisible by --backbone-tp")
-    if len(devices) != parallel_width:
+    if not is_deepseek41_hint and len(devices) != parallel_width:
         if opts.data_parallel > 1:
             parser.error(f"--device expects {parallel_width} entries for "
                          f"--data-parallel {opts.data_parallel} * "
@@ -1520,6 +1635,10 @@ def parse_args(argv=None):
         parser.error("--ngram and --no-ngram are mutually exclusive")
     if opts.ngram and opts.pipeline_parallel > 1:
         parser.error("--ngram requires --pipeline-parallel 1")
+    if opts.gpu_protect_ratio is not None and (
+            not math.isfinite(opts.gpu_protect_ratio) or opts.gpu_protect_ratio < 0.0 or
+            opts.gpu_protect_ratio > 1.0):
+        parser.error("--gpu-protect-ratio must be between 0.0 and 1.0")
     if opts.loop_cd_alpha is not None and (
             not math.isfinite(opts.loop_cd_alpha) or opts.loop_cd_alpha > 2):
         parser.error("--loop-cd-alpha must be finite and <= 2 (negative selects auto)")
@@ -1599,6 +1718,24 @@ def _validate_model_dirs(opts) -> None:
             raise SystemExit(f"logit bias file is not readable: {bias_path}")
         opts.logit_bias_file = str(bias_path)
 
+    if opts.engram_token_map is not None:
+        map_path = Path(opts.engram_token_map).resolve()
+        if not map_path.is_file():
+            raise SystemExit(f"engram token map not found: {map_path}")
+        opts.engram_token_map = str(map_path)
+
+    if opts.expert_profile is not None:
+        prof_path = Path(opts.expert_profile).resolve()
+        if not prof_path.is_file():
+            raise SystemExit(f"expert profile not found: {prof_path}")
+        opts.expert_profile = str(prof_path)
+
+    if opts.expert_keep_map is not None:
+        keep_path = Path(opts.expert_keep_map).resolve()
+        if not keep_path.is_file():
+            raise SystemExit(f"expert keep map not found: {keep_path}")
+        opts.expert_keep_map = str(keep_path)
+
 
 def speculative_meta(opts) -> dict | None:
     if opts.dfly_dir and (opts.max_concurrent_requests == 1 or os.environ.get("SHELF_HY4_BATCH_DFLY") != "0"):
@@ -1635,8 +1772,60 @@ async def _serve(opts) -> int:
     is_hunyuan_dense = model_type == "hunyuan_v1_dense"
     non_reasoning = is_plamo or is_hunyuan_dense
     is_hy4 = model_type == "hy_v4_flash"
-    if opts.backbone_tp and (is_hy4 or non_reasoning):
+    is_deepseek41 = model_type == "deepseek_v41"
+    if opts.backbone_tp and (is_hy4 or is_deepseek41 or non_reasoning):
         raise SystemExit("--backbone-tp は Qwen4Exp 用のオプションです")
+    if not is_deepseek41 and (
+            opts.engram_token_map or opts.expert_profile or opts.expert_keep_map or opts.gpu_experts or
+            opts.gpu_protect_ratio is not None or
+            opts.no_engram or opts.no_dynamic_cache or opts.no_hip_graph or
+            opts.no_dspark or opts.dspark_drafts is not None or
+            opts.dspark_conf_threshold is not None or
+            opts.dspark_gpu_experts is not None or opts.cpu_threads is not None or
+            opts.embed_on_host is not None or opts.stream_prefill is not None):
+        raise SystemExit("DeepSeek-V4.1 以外では DeepSeek-V4.1 専用オプションを指定できません")
+    if is_deepseek41:
+        if opts.placement or opts.dfly_dir or opts.engram_dir:
+            raise SystemExit("DeepSeek-V4.1 では --placement / --dfly-dir / --engram-dir を指定できません")
+        if (opts.data_parallel > 1 or opts.tensor_parallel > 1 or
+                opts.expert_parallel > 1 or opts.pipeline_parallel > 1):
+            raise SystemExit("DeepSeek-V4.1 は --device 0,1 のように複数 GPU を自動配置します（--tp / --ep / --pp / --dp は非対応）")
+        if (opts.mtp is True or opts.mtp_dir or opts.dflash2_model_dir or
+                opts.ja_langmix_guard or opts.logit_bias_file or opts.loop_adapter):
+            raise SystemExit("DeepSeek-V4.1 は --mtp / --dflash2-model-dir / --ja-langmix-guard / --logit-bias-file / --loop-adapter に対応していません")
+        if opts.kv_tier_dir is not None or opts.kv_tier_l2_mib is not None or opts.kv_tier_l3_mib is not None:
+            raise SystemExit("DeepSeek-V4.1 は --kv-tier-* に対応していません")
+        if opts.kv_cache_dtype.startswith("rotg4") or opts.kv_cache_dtype == "fp8":
+            raise SystemExit("DeepSeek-V4.1 の KV キャッシュは v41 または bf16 のみ対応しています")
+        opts.is_deepseek41 = True
+        if not getattr(opts, "_prefill_chunk_explicit", False):
+            opts.prefill_chunk = 1024
+        if not 1 <= opts.prefill_chunk <= 8192:
+            raise SystemExit("DeepSeek-V4.1 の --prefill-chunk は 1〜8192 で指定してください")
+        opts.max_num_batched_tokens = opts.prefill_chunk
+        opts.max_concurrent_requests = 1
+        opts._kv_cache_dtype_auto = (opts.kv_cache_dtype == "auto")
+        opts.kv_cache_dtype = "v41" if opts.kv_cache_dtype == "auto" else opts.kv_cache_dtype
+        opts.mtp, opts._mtp_auto = False, (opts.mtp is None)
+        if not opts.prefix_cache or opts.prefix_cache_strategy == "off":
+            opts.prefix_cache = 0
+            opts.prefix_cache_strategy = "off"
+            opts.prefix_cache_checkpoints = 0
+            opts.prefix_cache_save_interval = 0
+        else:
+            opts.prefix_cache = 1
+            opts.prefix_cache_strategy = "radix"
+            opts.prefix_cache_save_interval = 0
+        if opts.expert_profile is None:
+            for candidate in (
+                Path(opts.model_dir) / "deepseek41-1214-expert-profile.json",
+                Path(opts.model_dir) / "expert_profile.json",
+            ):
+                if candidate.is_file():
+                    opts.expert_profile = str(candidate.resolve())
+                    break
+    elif opts.kv_cache_dtype == "v41":
+        raise SystemExit("v41 KV キャッシュは DeepSeek-V4.1 のみ対応しています")
     if is_hy4:
         if opts.data_parallel > 1:
             raise SystemExit("Hy4-flash は --data-parallel > 1 に対応していません")
@@ -1677,14 +1866,15 @@ async def _serve(opts) -> int:
             opts.prefix_cache_strategy = "slot"
             opts.prefix_cache_checkpoints = opts.max_concurrent_requests
             opts.prefix_cache_save_interval = 0
-    else:
+    elif not is_deepseek41:
         opts.kv_cache_dtype, opts._kv_cache_dtype_auto = resolve_default_kv_cache_dtype(
             config, opts.kv_cache_dtype, is_hy4=False,
             kv_tier_enabled=bool(opts.kv_tier_dir))
         opts.mtp, opts._mtp_auto = resolve_default_mtp(opts, config, is_hy4=False)
 
     initial_max_seq_len, opts._max_seq_len_auto = resolve_default_max_seq_len_target(
-        config, opts.max_seq_len, is_plamo=is_plamo, rope_factor=opts.rope_factor)
+        config, opts.max_seq_len, is_plamo=is_plamo, is_deepseek41=is_deepseek41,
+        rope_factor=opts.rope_factor)
     if is_plamo:
         if opts._max_seq_len_auto:
             opts.max_seq_len = initial_max_seq_len
@@ -1729,12 +1919,15 @@ async def _serve(opts) -> int:
         codec.load_processor, opts.model_dir, max_seq_len=initial_max_seq_len)
     if is_hy4:
         prompt_processor._shelf_hy4 = True
+    if is_deepseek41:
+        processor._shelf_deepseek41 = True
+        prompt_processor._shelf_deepseek41 = True
     for attr in ("_shelf_reasoning_capability", "_shelf_reasoning_close_ids", "_shelf_reasoning_soft_close_ids"):
         cached = getattr(processor, attr, None)
         if cached is not None and codec.supports_parallel_prepare(prompt_processor):
             setattr(prompt_processor, attr, cached)
 
-    compute = _build_compute_client(opts, is_hy4=is_hy4)
+    compute = _build_compute_client(opts, is_hy4=is_hy4, is_deepseek41=is_deepseek41)
     await compute.start()
 
     raw_cap_max_seq = getattr(compute.capabilities, "max_seq_len", None)
@@ -2064,6 +2257,21 @@ async def _serve(opts) -> int:
     if is_hy4:
         _log(_banner("Hy4-flash:", f"DFly2={bool(speculative)}"
                      f"{' (adaptive)' if opts.dfly_adaptive and speculative else ''}, SSE"))
+    elif is_deepseek41:
+        cpu_thr = opts.cpu_threads if opts.cpu_threads is not None else 32
+        _log(_banner("DeepSeek-V4.1:",
+                     f"devices={opts.device}, cpu_threads={cpu_thr}, "
+                     f"engram={'off' if opts.no_engram else 'on'}, "
+                     f"dspark={'off' if opts.no_dspark else 'on'}, "
+                     f"ngram={'off' if opts.no_ngram else 'on'}, "
+                     f"embed={'gpu' if opts.embed_on_host == 0 else 'host'}, "
+                     f"stream_prefill={'off' if opts.stream_prefill == 0 else 'on'}, "
+                     f"lm_head={'bf16' if opts.lm_head_int8 == 0 else 'int8'}, "
+                     f"dynamic_cache={'off' if opts.no_dynamic_cache else 'on'}, "
+                     f"hip_graph={'off' if opts.no_hip_graph else 'on'}"))
+        _log(_banner("Supported:",
+                     "Chat Completions, Responses, SSE, reasoning, sampling, cancel"))
+        _log(_banner("Unsupported:", "structured output, strict tools"))
     elif is_plamo:
         _log(_banner("Supported:",
                      "Chat Completions, Responses, SSE, translation, sampling, "

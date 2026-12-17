@@ -126,6 +126,31 @@ if(SHELF_HIP_GRAPH)
     set_property(SOURCE src/shelf/models/hy4_flash/generate.hip APPEND PROPERTY COMPILE_DEFINITIONS SHELF_HIP_GRAPH)
 endif()
 
+add_library(shelf_deepseek41_cpu STATIC
+    src/shelf/models/deepseek41/cpu_mxfp4_moe.cpp
+)
+target_compile_features(shelf_deepseek41_cpu PRIVATE cxx_std_20)
+target_include_directories(shelf_deepseek41_cpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(shelf_deepseek41_cpu PUBLIC shelf_core Threads::Threads)
+target_compile_options(shelf_deepseek41_cpu PRIVATE -mavx2 -mfma -mf16c -Wall -Wextra -Wpedantic -Werror=return-type -Werror=switch)
+
+add_library(shelf_deepseek41_model STATIC
+    src/shelf/models/deepseek41/config.cpp
+    src/shelf/models/deepseek41/safetensors_index.cpp
+    src/shelf/models/deepseek41/engram.cpp
+    src/shelf/models/deepseek41/prefix_cache.cpp
+    src/shelf/models/deepseek41/online_ngram.cpp
+    src/shelf/models/deepseek41/checkpoint.cpp
+    src/shelf/models/deepseek41/ops.hip
+    src/shelf/models/deepseek41/executor.cpp
+)
+target_compile_features(shelf_deepseek41_model PRIVATE cxx_std_20)
+target_include_directories(shelf_deepseek41_model PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(shelf_deepseek41_model SYSTEM PRIVATE "${CMAKE_SOURCE_DIR}/vendor")
+target_link_libraries(shelf_deepseek41_model PUBLIC shelf_core shelf_io shelf_deepseek41_cpu hip::host Threads::Threads)
+target_compile_options(shelf_deepseek41_model PRIVATE -Wall -Wextra -Wpedantic -Werror=return-type -Werror=switch)
+set_target_properties(shelf_deepseek41_model PROPERTIES HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
+
 if(SHELF_HY4_ONLY)
     return()
 endif()
