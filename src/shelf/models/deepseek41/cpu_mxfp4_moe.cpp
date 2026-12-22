@@ -940,6 +940,7 @@ struct TaskState {
     float* output_f32 = nullptr;
     float* add_dst = nullptr;
     const float* add_src = nullptr;
+    const float* add_src2 = nullptr;
     std::uint16_t* bf16_dst = nullptr;
     const std::uint16_t* bf16_src = nullptr;
     std::size_t add_len = 0;
@@ -1781,6 +1782,25 @@ struct CpuMxfp4Moe::Impl {
                 merge_f32_bf16_to_bf16_avx2(t.bf16_dst + beg, t.add_src + beg,
                                             t.bf16_src + beg, end - beg);
             }
+        } else if (t.phase == 14u) {
+            constexpr std::size_t kAddChunk = 16384u;
+            for (;;) {
+                const std::uint32_t item = t.next_item.fetch_add(1u, std::memory_order_relaxed);
+                if (item >= t.total_items) break;
+                const std::size_t beg = static_cast<std::size_t>(item) * kAddChunk;
+                const std::size_t end = std::min(beg + kAddChunk, t.add_len);
+                sum2_f32_avx2(t.add_dst + beg, t.add_src + beg, t.add_src2 + beg, end - beg);
+            }
+        } else if (t.phase == 15u) {
+            constexpr std::size_t kAddChunk = 16384u;
+            for (;;) {
+                const std::uint32_t item = t.next_item.fetch_add(1u, std::memory_order_relaxed);
+                if (item >= t.total_items) break;
+                const std::size_t beg = static_cast<std::size_t>(item) * kAddChunk;
+                const std::size_t end = std::min(beg + kAddChunk, t.add_len);
+                sum3_f32_avx2(t.add_dst + beg, t.add_dst + beg, t.add_src + beg,
+                              t.add_src2 + beg, end - beg);
+            }
         }
     }
 
@@ -2059,6 +2079,41 @@ Status CpuMxfp4Moe::add_f32_inplace(float* dst, const float* src, std::size_t co
     impl_->task.add_len = count;
     const std::uint32_t items = static_cast<std::uint32_t>((count + kAddChunk - 1u) / kAddChunk);
     impl_->dispatch(7u, items);
+    return Status::make_ok();
+}
+
+Status CpuMxfp4Moe::sum2_f32(float* dst, const float* src0, const float* src1, std::size_t count) {
+    if (!impl_) return Status::invalid_argument("cpu mxfp4 moe not initialized", __FILE__, __LINE__);
+    if (count == 0u || dst == nullptr || src0 == nullptr || src1 == nullptr) return Status::make_ok();
+    constexpr std::size_t kAddChunk = 16384u;
+    if (count < kAddChunk || impl_->n_threads <= 1u) {
+        sum2_f32_avx2(dst, src0, src1, count);
+        return Status::make_ok();
+    }
+    impl_->task.add_dst = dst;
+    impl_->task.add_src = src0;
+    impl_->task.add_src2 = src1;
+    impl_->task.add_len = count;
+    const std::uint32_t items = static_cast<std::uint32_t>((count + kAddChunk - 1u) / kAddChunk);
+    impl_->dispatch(14u, items);
+    return Status::make_ok();
+}
+
+Status CpuMxfp4Moe::add2_f32_inplace(float* dst, const float* src0, const float* src1,
+                                     std::size_t count) {
+    if (!impl_) return Status::invalid_argument("cpu mxfp4 moe not initialized", __FILE__, __LINE__);
+    if (count == 0u || dst == nullptr || src0 == nullptr || src1 == nullptr) return Status::make_ok();
+    constexpr std::size_t kAddChunk = 16384u;
+    if (count < kAddChunk || impl_->n_threads <= 1u) {
+        sum3_f32_avx2(dst, dst, src0, src1, count);
+        return Status::make_ok();
+    }
+    impl_->task.add_dst = dst;
+    impl_->task.add_src = src0;
+    impl_->task.add_src2 = src1;
+    impl_->task.add_len = count;
+    const std::uint32_t items = static_cast<std::uint32_t>((count + kAddChunk - 1u) / kAddChunk);
+    impl_->dispatch(15u, items);
     return Status::make_ok();
 }
 

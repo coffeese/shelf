@@ -45,6 +45,10 @@ class CpuMxfp4Moe {
 
     Status add_f32_inplace(float* dst, const float* src, std::size_t count);
 
+    Status sum2_f32(float* dst, const float* src0, const float* src1, std::size_t count);
+
+    Status add2_f32_inplace(float* dst, const float* src0, const float* src1, std::size_t count);
+
     Status convert_f32_to_bf16(std::uint16_t* dst_bf16, const float* src_f32, std::size_t count);
 
     Status add_bf16_to_f32_inplace(float* dst_f32, const std::uint16_t* src_bf16,

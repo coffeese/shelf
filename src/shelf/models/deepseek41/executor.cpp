@@ -1208,7 +1208,7 @@ Executor::Executor(Executor&& other) noexcept
       stat_cpu_routes_(other.stat_cpu_routes_),
       stat_stream_routes_(other.stat_stream_routes_),
       stat_cache_promotes_(other.stat_cache_promotes_),
-      stream_cost_ratio_(other.stream_cost_ratio_),
+      stream_dev_cost_ratio_(std::move(other.stream_dev_cost_ratio_)),
       stat_engram_ms_(other.stat_engram_ms_),
       prof_engram_gpu_ms_(other.prof_engram_gpu_ms_),
       prof_mhc_ms_(other.prof_mhc_ms_),
@@ -1979,6 +1979,8 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
         sp->start_workers();
         ex.stream_prefill_ = std::move(sp);
     }
+    const double init_stream_ratio = (n_devs_init >= 3u) ? 160.0 : 56.0;
+    ex.stream_dev_cost_ratio_.assign(std::max<std::size_t>(1u, n_devs_init), init_stream_ratio);
 
     st = ex.reset();
     if (!st.ok()) return st;
@@ -2563,6 +2565,10 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
 
     if (use_stream) {
         constexpr double kCpuExpertFixedWork = 6.0;
+        if (stream_dev_cost_ratio_.size() != n_devs) {
+            const double init_r = (n_devs >= 3u) ? 160.0 : 56.0;
+            stream_dev_cost_ratio_.assign(n_devs, init_r);
+        }
         std::sort(cpu_routes_.begin(), cpu_routes_.end(),
                   [](const CpuMoeRoute& a, const CpuMoeRoute& b) {
                       return a.expert != b.expert ? (a.expert < b.expert) : (a.token < b.token);
@@ -2583,31 +2589,41 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
                   });
         std::vector<std::uint8_t> is_streamed(sgroups.size(), 0u);
         std::vector<std::uint32_t> dev_grp_cnt(n_devs, 0u);
-        std::size_t next_dev = 0u;
+        double max_gpu_load = 0.0;
         std::uint64_t streamed_routes = 0u;
         for (std::size_t gi = 0u; gi < sgroups.size(); ++gi) {
             const auto& sg = sgroups[gi];
             if (sg.count < 4u) break;
             const double work = kCpuExpertFixedWork + static_cast<double>(sg.count);
-            const std::size_t d = next_dev;
-            const std::uint32_t max_after = std::max(max_gpu_cnt, dev_grp_cnt[d] + 1u);
-            if (static_cast<double>(max_after) * stream_cost_ratio_ > (cpu_rem_work - work) * 0.96) {
+            std::size_t best_d = 0u;
+            double best_after =
+                static_cast<double>(dev_grp_cnt[0u] + 1u) * stream_dev_cost_ratio_[0u];
+            for (std::size_t d = 1u; d < n_devs; ++d) {
+                const double cand =
+                    static_cast<double>(dev_grp_cnt[d] + 1u) * stream_dev_cost_ratio_[d];
+                if (cand < best_after) {
+                    best_after = cand;
+                    best_d = d;
+                }
+            }
+            const double max_after_load = std::max(max_gpu_load, best_after);
+            if (max_after_load > (cpu_rem_work - work) * 0.96) {
                 break;
             }
             is_streamed[gi] = 1u;
             cpu_rem_work -= work;
-            ++dev_grp_cnt[d];
-            max_gpu_cnt = max_after;
-            next_dev = (next_dev + 1u) % n_devs;
+            ++dev_grp_cnt[best_d];
+            if (dev_grp_cnt[best_d] > max_gpu_cnt) max_gpu_cnt = dev_grp_cnt[best_d];
+            max_gpu_load = max_after_load;
 
-            if (sp_group_offsets[d].empty()) sp_group_offsets[d].push_back(0u);
-            sp_group_experts[d].push_back(sg.expert);
+            if (sp_group_offsets[best_d].empty()) sp_group_offsets[best_d].push_back(0u);
+            sp_group_experts[best_d].push_back(sg.expert);
             for (std::uint32_t k = 0u; k < sg.count; ++k) {
                 const auto& cr = cpu_routes_[sg.begin + k];
-                sp_routes[d].push_back(GpuMoeRoute{0u, cr.token, cr.weight});
+                sp_routes[best_d].push_back(GpuMoeRoute{0u, cr.token, cr.weight});
             }
-            sp_group_offsets[d].push_back(static_cast<std::uint32_t>(sp_routes[d].size()));
-            dev_has_stream[d] = true;
+            sp_group_offsets[best_d].push_back(static_cast<std::uint32_t>(sp_routes[best_d].size()));
+            dev_has_stream[best_d] = true;
             streamed_routes += sg.count;
         }
         if (streamed_routes > 0u) {
@@ -2743,29 +2759,39 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
         prof_moe_cpu_ms_ += cpu_ms;
     }
 
-    double max_gpu_ms = 0.0;
     Status stream_st = Status::make_ok();
     if (max_gpu_cnt > 0u) {
+        std::vector<double> dev_ms(n_devs, 0.0);
         for (std::size_t d = 0u; d < n_devs; ++d) {
             if (!ch_launched[d]) continue;
             auto& ch = *stream_prefill_->channels[d];
             std::unique_lock<std::mutex> lk(ch.mu);
             ch.done_cv.wait(lk, [&]() { return !ch.busy; });
             if (!ch.status.ok() && stream_st.ok()) stream_st = ch.status;
-            if (ch.elapsed_ms > max_gpu_ms) max_gpu_ms = ch.elapsed_ms;
+            dev_ms[d] = ch.elapsed_ms;
         }
         if (st.ok() && !stream_st.ok()) st = stream_st;
-        if (st.ok() && cpu_rem_work > 0.0 && max_gpu_cnt >= 2u &&
-            cpu_ms > 0.5 && max_gpu_ms > 0.5) {
-            const double obs = (max_gpu_ms / static_cast<double>(max_gpu_cnt)) /
-                               (cpu_ms / cpu_rem_work);
-            const double clamped = std::clamp(obs, 1.0, 200.0);
-            stream_cost_ratio_ = 0.6 * stream_cost_ratio_ + 0.4 * clamped;
+        if (st.ok() && cpu_rem_work > 0.0 && cpu_ms > 0.5) {
+            const double cpu_ms_per_work = cpu_ms / cpu_rem_work;
+            for (std::size_t d = 0u; d < n_devs; ++d) {
+                if (!ch_launched[d]) continue;
+                const std::size_t gcnt_d = sp_group_experts[d].size();
+                const double gms = dev_ms[d];
+                if (gcnt_d < 2u || gms <= 0.5) continue;
+                const double obs = (gms / static_cast<double>(gcnt_d)) / cpu_ms_per_work;
+                const double cur = stream_dev_cost_ratio_[d];
+                const double max_cap = (n_devs >= 3u) ? 320.0 : 200.0;
+                const double lo = std::max(1.0, cur * 0.5);
+                const double hi = std::min(max_cap, cur * (gms > 2.5 * cpu_ms ? 1.5 : 1.8));
+                const double clamped = std::clamp(obs, lo, hi);
+                stream_dev_cost_ratio_[d] = 0.6 * cur + 0.4 * clamped;
+            }
         }
     }
     if (!st.ok()) return st;
 
-    const float* host_h2d_src = (cpu_run_count > 0u) ? h_moe_cpu_f32_ : nullptr;
+    std::vector<const float*> active_peer_outs;
+    active_peer_outs.reserve(peers_.size());
     for (std::size_t d = 1; d < n_devs; ++d) {
         if (dev_routes_[d].empty() && !dev_has_stream[d]) continue;
         auto& ps = peers_[d - 1];
@@ -2773,14 +2799,32 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
         if (!st.ok()) return st;
         st = hip_check(hipStreamSynchronize(ps.stream), "hipStreamSynchronize(peer)", __FILE__, __LINE__);
         if (!st.ok()) return st;
+        active_peer_outs.push_back(ps.host_out_f32);
+    }
+
+    const float* host_h2d_src = (cpu_run_count > 0u) ? h_moe_cpu_f32_ : nullptr;
+    if (!active_peer_outs.empty()) {
+        std::size_t pi = 0u;
         if (host_h2d_src == nullptr) {
-            host_h2d_src = ps.host_out_f32;
-        } else {
-            if (host_h2d_src != h_moe_cpu_f32_) {
-                std::memcpy(h_moe_cpu_f32_, host_h2d_src, elem_th * sizeof(float));
+            if (active_peer_outs.size() == 1u) {
+                host_h2d_src = active_peer_outs[0u];
+                pi = 1u;
+            } else {
+                st = cpu_moe_->sum2_f32(h_moe_cpu_f32_, active_peer_outs[0u], active_peer_outs[1u],
+                                        elem_th);
+                if (!st.ok()) return st;
                 host_h2d_src = h_moe_cpu_f32_;
+                pi = 2u;
             }
-            st = cpu_moe_->add_f32_inplace(h_moe_cpu_f32_, ps.host_out_f32, elem_th);
+        }
+        while (pi + 1u < active_peer_outs.size()) {
+            st = cpu_moe_->add2_f32_inplace(h_moe_cpu_f32_, active_peer_outs[pi],
+                                            active_peer_outs[pi + 1u], elem_th);
+            if (!st.ok()) return st;
+            pi += 2u;
+        }
+        if (pi < active_peer_outs.size()) {
+            st = cpu_moe_->add_f32_inplace(h_moe_cpu_f32_, active_peer_outs[pi], elem_th);
             if (!st.ok()) return st;
         }
     }
@@ -3940,7 +3984,8 @@ Status Executor::run_dspark_layer_moe(std::uint32_t mtp_idx, std::uint32_t token
         if (!st.ok()) return st;
     }
 
-    bool host_has_data = !cpu_routes_.empty();
+    std::vector<const float*> active_peer_outs;
+    active_peer_outs.reserve(peers_.size());
     for (std::size_t pi = 0; pi < peers_.size(); ++pi) {
         if (dev_routes_[pi + 1u].empty()) continue;
         auto& ps = peers_[pi];
@@ -3948,26 +3993,47 @@ Status Executor::run_dspark_layer_moe(std::uint32_t mtp_idx, std::uint32_t token
         if (!st.ok()) return st;
         st = hip_check(hipStreamSynchronize(ps.stream), "hipStreamSynchronize(ds_peer)", __FILE__, __LINE__);
         if (!st.ok()) return st;
-        if (!host_has_data) {
-            std::memcpy(h_moe_cpu_f32_, ps.host_out_f32, elem_th * sizeof(float));
-            host_has_data = true;
-        } else {
-            for (std::size_t idx = 0; idx < elem_th; ++idx) {
-                h_moe_cpu_f32_[idx] += ps.host_out_f32[idx];
+        active_peer_outs.push_back(ps.host_out_f32);
+    }
+
+    const float* host_h2d_src = !cpu_routes_.empty() ? h_moe_cpu_f32_ : nullptr;
+    if (!active_peer_outs.empty()) {
+        std::size_t pi = 0u;
+        if (host_h2d_src == nullptr) {
+            if (active_peer_outs.size() == 1u) {
+                host_h2d_src = active_peer_outs[0u];
+                pi = 1u;
+            } else {
+                st = cpu_moe_->sum2_f32(h_moe_cpu_f32_, active_peer_outs[0u], active_peer_outs[1u],
+                                        elem_th);
+                if (!st.ok()) return st;
+                host_h2d_src = h_moe_cpu_f32_;
+                pi = 2u;
             }
+        }
+        while (pi + 1u < active_peer_outs.size()) {
+            st = cpu_moe_->add2_f32_inplace(h_moe_cpu_f32_, active_peer_outs[pi],
+                                            active_peer_outs[pi + 1u], elem_th);
+            if (!st.ok()) return st;
+            pi += 2u;
+        }
+        if (pi < active_peer_outs.size()) {
+            st = cpu_moe_->add_f32_inplace(h_moe_cpu_f32_, active_peer_outs[pi], elem_th);
+            if (!st.ok()) return st;
         }
     }
 
+    const bool host_has_data = (host_h2d_src != nullptr);
     st = hip_check(hipSetDevice(ckpt_->devices()[0]), "hipSetDevice(ds_merge)", __FILE__, __LINE__);
     if (!st.ok()) return st;
     if (host_has_data) {
         if (dev_routes_[0].empty()) {
-            st = hip_check(hipMemcpyAsync(d_moe_out_f32_, h_moe_cpu_f32_, elem_th * sizeof(float),
+            st = hip_check(hipMemcpyAsync(d_moe_out_f32_, host_h2d_src, elem_th * sizeof(float),
                                           hipMemcpyHostToDevice, stream0_),
                            "hipMemcpyAsync(ds_cpu_moe)", __FILE__, __LINE__);
             if (!st.ok()) return st;
         } else {
-            st = hip_check(hipMemcpyAsync(d_moe_peer_f32_, h_moe_cpu_f32_, elem_th * sizeof(float),
+            st = hip_check(hipMemcpyAsync(d_moe_peer_f32_, host_h2d_src, elem_th * sizeof(float),
                                           hipMemcpyHostToDevice, stream0_),
                            "hipMemcpyAsync(ds_cpu_moe2)", __FILE__, __LINE__);
             if (!st.ok()) return st;

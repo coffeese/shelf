@@ -81,6 +81,27 @@ class DeepSeek41ServerTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--ngram-drafts") + 1], "6")
         self.assertIn("--no-hip-graph", argv)
 
+    def test_three_gpu_and_dspark_gpu_experts_argv(self):
+        opts = server.parse_args([
+            "--model-dir", str(self.model_dir),
+            "--device", "0,1,2",
+            "--cpu-threads", "32",
+            "--prefill-chunk", "2048",
+            "--gpu-experts", "1275,1791,1407",
+            "--dspark-gpu-experts", "128",
+        ])
+        self.assertEqual(opts.device, "0,1,2")
+        self.assertEqual(opts.prefill_chunk, 2048)
+        self.assertEqual(opts.tensor_parallel, 1)
+        self.assertEqual(opts.expert_parallel, 1)
+        opts.compute = "/bin/shelf-compute"
+        argv = server.build_compute_argv(opts)
+        self.assertEqual(argv[:4], ["/bin/shelf-compute", "deepseek41", "serve", "--model-dir"])
+        self.assertEqual(argv[argv.index("--device") + 1], "0,1,2")
+        self.assertEqual(argv[argv.index("--max-prefill-tokens") + 1], "2048")
+        self.assertEqual(argv[argv.index("--gpu-experts") + 1], "1275,1791,1407")
+        self.assertEqual(argv[argv.index("--dspark-gpu-experts") + 1], "128")
+
     def test_no_ngram_and_default_argv(self):
         opts = server.parse_args([
             "--model-dir", str(self.model_dir),

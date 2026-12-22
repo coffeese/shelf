@@ -891,6 +891,43 @@ int test_cpu_add_f32_inplace() {
             }
         }
     }
+    for (std::size_t n : {std::size_t{1003u}, std::size_t{200013u}}) {
+        std::vector<float> a(n);
+        std::vector<float> b(n);
+        std::vector<float> c(n);
+        std::vector<float> dst(n, 0.0f);
+        for (std::size_t i = 0; i < n; ++i) {
+            a[i] = std::sin(0.11f * static_cast<float>(i));
+            b[i] = std::cos(0.23f * static_cast<float>(i));
+            c[i] = -0.35f + 0.001f * static_cast<float>(i % 733u);
+        }
+        auto st = eng.sum2_f32(dst.data(), a.data(), b.data(), n);
+        if (!st.ok()) {
+            std::fprintf(stderr, "sum2_f32 failed (n=%zu): %s\n", n, st.message().c_str());
+            return 1;
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            const float ref = a[i] + b[i];
+            if (std::fabs(dst[i] - ref) > 1e-6f) {
+                std::fprintf(stderr, "sum2_f32 mismatch (n=%zu) at %zu: got=%f exp=%f\n",
+                             n, i, dst[i], ref);
+                return 1;
+            }
+        }
+        st = eng.add2_f32_inplace(dst.data(), b.data(), c.data(), n);
+        if (!st.ok()) {
+            std::fprintf(stderr, "add2_f32_inplace failed (n=%zu): %s\n", n, st.message().c_str());
+            return 1;
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            const float ref = (a[i] + b[i]) + b[i] + c[i];
+            if (std::fabs(dst[i] - ref) > 1e-5f) {
+                std::fprintf(stderr, "add2_f32_inplace mismatch (n=%zu) at %zu: got=%f exp=%f\n",
+                             n, i, dst[i], ref);
+                return 1;
+            }
+        }
+    }
     return 0;
 }
 

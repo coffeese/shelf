@@ -364,7 +364,7 @@ class Executor {
     std::uint64_t stat_cpu_routes_ = 0;
     std::uint64_t stat_stream_routes_ = 0;
     std::uint64_t stat_cache_promotes_ = 0;
-    double stream_cost_ratio_ = 56.0;
+    std::vector<double> stream_dev_cost_ratio_;
     double stat_engram_ms_ = 0.0;
     double prof_engram_gpu_ms_ = 0.0;
     double prof_mhc_ms_ = 0.0;
