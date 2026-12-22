@@ -132,7 +132,7 @@ add_library(shelf_deepseek41_cpu STATIC
 target_compile_features(shelf_deepseek41_cpu PRIVATE cxx_std_20)
 target_include_directories(shelf_deepseek41_cpu PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(shelf_deepseek41_cpu PUBLIC shelf_core Threads::Threads)
-target_compile_options(shelf_deepseek41_cpu PRIVATE -mavx2 -mfma -mf16c -Wall -Wextra -Wpedantic -Werror=return-type -Werror=switch)
+target_compile_options(shelf_deepseek41_cpu PRIVATE -mavx2 -mfma -mf16c -mtune=znver2 -Wall -Wextra -Wpedantic -Werror=return-type -Werror=switch)
 
 add_library(shelf_deepseek41_model STATIC
     src/shelf/models/deepseek41/config.cpp

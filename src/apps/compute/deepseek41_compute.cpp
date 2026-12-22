@@ -813,6 +813,10 @@ int run_compute(int argc, char** argv) {
             if (est_vram > load_opt.primary_reserve_bytes) {
                 load_opt.primary_reserve_bytes = est_vram;
             }
+            const std::size_t est_peer = Executor::estimate_peer_vram_bytes(cfg_v, exec_opt);
+            if (est_peer > load_opt.peer_reserve_bytes) {
+                load_opt.peer_reserve_bytes = est_peer;
+            }
         }
     }
 

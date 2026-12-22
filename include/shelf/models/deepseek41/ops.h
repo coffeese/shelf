@@ -68,6 +68,24 @@ struct GpuExpertBatch {
     float weights[kMaxExperts]{};
 };
 
+struct GpuMxfp4ExpertDesc {
+    const std::uint8_t* w1_codes = nullptr;
+    const std::uint8_t* w1_scales = nullptr;
+    const std::uint8_t* w2_codes = nullptr;
+    const std::uint8_t* w2_scales = nullptr;
+    const std::uint8_t* w3_codes = nullptr;
+    const std::uint8_t* w3_scales = nullptr;
+    std::uint32_t row_begin = 0;
+    std::uint32_t row_end = 0;
+    std::uint32_t _pad0 = 0;
+    std::uint32_t _pad1 = 0;
+};
+
+struct GpuMxfp4Job {
+    std::uint32_t expert_idx = 0;
+    std::uint32_t m_offset = 0;
+};
+
 Status launch_embed_expand(const std::uint32_t* d_token_ids, const std::uint16_t* embed_w,
                            std::uint16_t* h_out, float* pre_mix_out, std::uint32_t tokens,
                            std::uint32_t hc_mult, std::uint32_t hidden_size, hipStream_t stream);
@@ -260,8 +278,39 @@ Status launch_mxfp4_experts_grouped(const GpuExpertGroupBatch& batch, const std:
                                     std::uint32_t hidden_size, std::uint32_t inter_size,
                                     float limit, hipStream_t stream);
 
+Status launch_mxfp4_single_expert_wmma(
+    const DevMxfp4Matrix& w1, const DevMxfp4Matrix& w2, const DevMxfp4Matrix& w3,
+    const std::uint8_t* x_fp8, const std::uint8_t* x_scale,
+    const std::uint32_t* d_tok_idx, const float* d_weights,
+    std::uint16_t* gate_bf16, std::uint16_t* up_bf16,
+    std::uint8_t* mid_fp8, std::uint8_t* mid_scale,
+    float* y_f32_accum, std::uint32_t rows,
+    std::uint32_t hidden_size, std::uint32_t inter_size,
+    float limit, hipStream_t stream);
+
+Status launch_mxfp4_multi_expert_wmma(
+    const GpuMxfp4ExpertDesc* d_experts, std::uint32_t expert_count,
+    const GpuMxfp4Job* d_jobs, std::uint32_t job_count,
+    const std::uint8_t* x_fp8, const std::uint8_t* x_scale,
+    const std::uint32_t* d_tok_idx, const float* d_weights,
+    std::uint16_t* gate_bf16, std::uint16_t* up_bf16,
+    std::uint8_t* mid_fp8, std::uint8_t* mid_scale,
+    float* y_f32_accum, std::uint32_t total_rows,
+    std::uint32_t hidden_size, std::uint32_t inter_size,
+    float limit, hipStream_t stream);
+
+Status launch_f32_to_bf16(const float* src_f32, std::uint16_t* dst_bf16, std::uint32_t count,
+                           hipStream_t stream);
+
 Status launch_add_bf16_f32_to_bf16(const float* a_f32, const std::uint16_t* b_bf16,
                                    std::uint16_t* out_bf16, std::uint32_t count, hipStream_t stream);
+
+Status launch_add_moe_peer_and_mhc_post(const float* moe_f32, const void* peer_moe,
+                                        bool peer_is_bf16, const std::uint16_t* sh_bf16,
+                                        const std::uint16_t* residual, const float* post,
+                                        const float* comb, std::uint16_t* h_out,
+                                        std::uint32_t tokens, std::uint32_t hc_mult,
+                                        std::uint32_t hidden_size, hipStream_t stream);
 
 Status launch_add_moe_and_mhc_post(const float* moe_f32, const std::uint16_t* sh_bf16,
                                    const std::uint16_t* residual, const float* post,

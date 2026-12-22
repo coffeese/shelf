@@ -43,6 +43,16 @@ class CpuMxfp4Moe {
                std::uint32_t hidden_size, std::uint32_t inter_size,
                float swiglu_limit, float* output_f32);
 
+    Status add_f32_inplace(float* dst, const float* src, std::size_t count);
+
+    Status convert_f32_to_bf16(std::uint16_t* dst_bf16, const float* src_f32, std::size_t count);
+
+    Status add_bf16_to_f32_inplace(float* dst_f32, const std::uint16_t* src_bf16,
+                                   std::size_t count);
+
+    Status merge_f32_bf16_to_bf16(std::uint16_t* dst_bf16, const float* src_f32,
+                                  const std::uint16_t* src_bf16, std::size_t count);
+
   private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

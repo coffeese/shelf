@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -21,6 +22,29 @@ constexpr std::size_t kAlign = 256u;
 
 std::size_t align_up(std::size_t v) noexcept {
     return (v + kAlign - 1u) & ~(kAlign - 1u);
+}
+
+std::vector<std::uint32_t> detect_physical_cpus(const cpu_set_t& avail) {
+    std::vector<std::uint32_t> phys;
+    std::uint8_t seen_first[CPU_SETSIZE]{};
+    for (std::uint32_t c = 0u; c < CPU_SETSIZE; ++c) {
+        if (!CPU_ISSET(c, &avail)) continue;
+        char path[96];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/topology/thread_siblings_list", c);
+        std::uint32_t key = c;
+        if (std::FILE* f = std::fopen(path, "r")) {
+            unsigned first_sib = 0u;
+            if (std::fscanf(f, "%u", &first_sib) == 1 && first_sib < CPU_SETSIZE) {
+                key = static_cast<std::uint32_t>(first_sib);
+            }
+            std::fclose(f);
+        }
+        if (!seen_first[key]) {
+            seen_first[key] = 1u;
+            phys.push_back(c);
+        }
+    }
+    return phys;
 }
 
 struct ExecLayoutDims {
@@ -98,7 +122,10 @@ ExecLayoutDims compute_exec_layout(const Config& c, std::uint32_t n_layers, bool
          static_cast<std::size_t>(o_total), static_cast<std::size_t>(eng_in), dspark_main_in});
     const std::size_t mhc_partials_per_tok = static_cast<std::size_t>((2u + HC) * HC + 1u) * 4u;
     const std::size_t max_mid_slots =
-        std::max<std::size_t>(GpuExpertBatch::kMaxExperts, GpuExpertGroupBatch::kMaxRoutes);
+        std::max<std::size_t>({GpuExpertBatch::kMaxExperts, GpuExpertGroupBatch::kMaxRoutes,
+                               static_cast<std::size_t>(d.T)});
+    const std::uint32_t meta_expert_cap = std::max<std::uint32_t>(1u, c.n_routed_experts);
+    const std::uint32_t meta_job_cap = std::max<std::uint32_t>(1u, d.T + c.n_routed_experts);
 
     std::size_t wsb = 0u;
     auto req = [&](std::size_t count, std::size_t esize) { wsb += align_up(count * esize); };
@@ -146,6 +173,10 @@ ExecLayoutDims compute_exec_layout(const Config& c, std::uint32_t n_layers, bool
     req(static_cast<std::size_t>(d.T) * I, 2u);
     req(static_cast<std::size_t>(d.T) * max_in_dim + max_mid_slots * I, 1u);
     req(static_cast<std::size_t>(d.T) * (max_in_dim / 32u + 1u) + max_mid_slots * (I / 32u + 1u), 1u);
+    req(d.T, sizeof(std::uint32_t));
+    req(d.T, sizeof(float));
+    req(meta_expert_cap, sizeof(GpuMxfp4ExpertDesc));
+    req(meta_job_cap, sizeof(GpuMxfp4Job));
     req(c.vocab_size, 4u);
     wsb += align_up(65536u);
     d.ws_bytes = wsb;
@@ -490,12 +521,22 @@ Status launch_single_gpu_expert_routes(const DevMxfp4Expert& ex, const GpuMoeRou
     return Status::make_ok();
 }
 
+constexpr std::uint32_t kMetaHostSlots = 4u;
+
 Status launch_gpu_moe_routes(const LayerWeights& lw, std::size_t dev_slot,
                              std::vector<GpuMoeRoute>& routes, std::uint32_t tokens,
                              std::uint32_t hidden_size, std::uint32_t inter_size,
                              float swiglu_limit, const std::uint8_t* x_fp8,
-                             const std::uint8_t* x_scale, std::uint8_t* mid_fp8,
-                             std::uint8_t* mid_scale, float* out_f32, hipStream_t stream) {
+                             const std::uint8_t* x_scale, std::uint16_t* gate_bf16,
+                             std::uint16_t* up_bf16, std::uint8_t* mid_fp8,
+                             std::uint8_t* mid_scale, float* out_f32,
+                             std::uint32_t max_wmma_rows,
+                             std::uint32_t* d_tok_idx, float* d_weights,
+                             GpuMxfp4ExpertDesc* d_experts, GpuMxfp4Job* d_jobs,
+                             std::uint32_t* h_tok_idx_ring, float* h_weights_ring,
+                             GpuMxfp4ExpertDesc* h_experts_ring, GpuMxfp4Job* h_jobs_ring,
+                             std::uint32_t meta_expert_cap, std::uint32_t meta_job_cap,
+                             hipStream_t stream) {
     if (routes.empty()) return Status::make_ok();
     if (tokens == 1u && routes.size() <= GpuExpertBatch::kMaxExperts) {
         GpuExpertBatch batch{};
@@ -519,6 +560,108 @@ Status launch_gpu_moe_routes(const LayerWeights& lw, std::size_t dev_slot,
                   return a.local_expert != b.local_expert ? (a.local_expert < b.local_expert)
                                                           : (a.token < b.token);
               });
+    const bool wmma_ok =
+        (tokens >= 8u && routes.size() >= 8u && max_wmma_rows >= 32u &&
+         gate_bf16 != nullptr && up_bf16 != nullptr &&
+         d_tok_idx != nullptr && d_weights != nullptr &&
+         d_experts != nullptr && d_jobs != nullptr &&
+         h_tok_idx_ring != nullptr && h_weights_ring != nullptr &&
+         h_experts_ring != nullptr && h_jobs_ring != nullptr &&
+         meta_expert_cap > 0u && meta_job_cap > 0u &&
+         hidden_size >= 128u && (hidden_size & 127u) == 0u &&
+         inter_size >= 128u && (inter_size & 127u) == 0u);
+    if (wmma_ok) {
+        std::size_t idx = 0u;
+        std::uint32_t pass_idx = 0u;
+        while (idx < routes.size()) {
+            const std::uint32_t slot = pass_idx % kMetaHostSlots;
+            if (pass_idx >= kMetaHostSlots) {
+                Status sync_st = hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize(wmma_meta)",
+                                           __FILE__, __LINE__);
+                if (!sync_st.ok()) return sync_st;
+            }
+            std::uint32_t* h_tok_idx = h_tok_idx_ring + static_cast<std::size_t>(slot) * max_wmma_rows;
+            float* h_weights = h_weights_ring + static_cast<std::size_t>(slot) * max_wmma_rows;
+            GpuMxfp4ExpertDesc* h_experts =
+                h_experts_ring + static_cast<std::size_t>(slot) * meta_expert_cap;
+            GpuMxfp4Job* h_jobs = h_jobs_ring + static_cast<std::size_t>(slot) * meta_job_cap;
+
+            std::uint32_t pass_rows = 0u;
+            std::uint32_t exp_cnt = 0u;
+            std::uint32_t job_cnt = 0u;
+            while (idx < routes.size() && exp_cnt < meta_expert_cap) {
+                std::size_t j = idx + 1u;
+                while (j < routes.size() && routes[j].local_expert == routes[idx].local_expert) {
+                    ++j;
+                }
+                const std::uint32_t full_cnt = static_cast<std::uint32_t>(j - idx);
+                const std::uint32_t take_cnt = std::min(full_cnt, max_wmma_rows - pass_rows);
+                if (take_cnt == 0u) break;
+                const std::uint32_t need_jobs = (take_cnt + 31u) >> 5;
+                if (job_cnt + need_jobs > meta_job_cap) {
+                    if (exp_cnt > 0u) break;
+                }
+                const std::uint32_t actual_cnt =
+                    std::min(take_cnt, (meta_job_cap - job_cnt) << 5);
+                if (actual_cnt == 0u) break;
+                const auto& ex = lw.gpu_experts[dev_slot][routes[idx].local_expert];
+                GpuMxfp4ExpertDesc& desc = h_experts[exp_cnt];
+                desc.w1_codes = ex.w1.codes;
+                desc.w1_scales = ex.w1.scales;
+                desc.w2_codes = ex.w2.codes;
+                desc.w2_scales = ex.w2.scales;
+                desc.w3_codes = ex.w3.codes;
+                desc.w3_scales = ex.w3.scales;
+                desc.row_begin = pass_rows;
+                desc.row_end = pass_rows + actual_cnt;
+                desc._pad0 = 0u;
+                desc._pad1 = 0u;
+                for (std::uint32_t k = 0u; k < actual_cnt; ++k) {
+                    h_tok_idx[pass_rows + k] = routes[idx + k].token;
+                    h_weights[pass_rows + k] = routes[idx + k].weight;
+                }
+                for (std::uint32_t m_off = 0u; m_off < actual_cnt; m_off += 32u) {
+                    h_jobs[job_cnt++] = GpuMxfp4Job{exp_cnt, m_off};
+                }
+                pass_rows += actual_cnt;
+                ++exp_cnt;
+                idx += actual_cnt;
+                if (pass_rows >= max_wmma_rows || job_cnt >= meta_job_cap) break;
+            }
+            Status st = hip_check(
+                hipMemcpyAsync(d_tok_idx, h_tok_idx,
+                               static_cast<std::size_t>(pass_rows) * sizeof(std::uint32_t),
+                               hipMemcpyHostToDevice, stream),
+                "hipMemcpyAsync(wmma_tok)", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            st = hip_check(
+                hipMemcpyAsync(d_weights, h_weights,
+                               static_cast<std::size_t>(pass_rows) * sizeof(float),
+                               hipMemcpyHostToDevice, stream),
+                "hipMemcpyAsync(wmma_wt)", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            st = hip_check(
+                hipMemcpyAsync(d_experts, h_experts,
+                               static_cast<std::size_t>(exp_cnt) * sizeof(GpuMxfp4ExpertDesc),
+                               hipMemcpyHostToDevice, stream),
+                "hipMemcpyAsync(wmma_exp)", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            st = hip_check(
+                hipMemcpyAsync(d_jobs, h_jobs,
+                               static_cast<std::size_t>(job_cnt) * sizeof(GpuMxfp4Job),
+                               hipMemcpyHostToDevice, stream),
+                "hipMemcpyAsync(wmma_jobs)", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            st = launch_mxfp4_multi_expert_wmma(
+                d_experts, exp_cnt, d_jobs, job_cnt,
+                x_fp8, x_scale, d_tok_idx, d_weights,
+                gate_bf16, up_bf16, mid_fp8, mid_scale, out_f32,
+                pass_rows, hidden_size, inter_size, swiglu_limit, stream);
+            if (!st.ok()) return st;
+            ++pass_idx;
+        }
+        return Status::make_ok();
+    }
     if (tokens <= 65535u) {
         GpuExpertGroupBatch gb{};
         std::uint8_t mid_cur = 0u;
@@ -687,14 +830,15 @@ struct Executor::DynCacheState {
 };
 
 struct Executor::StreamPrefillState {
+    static constexpr int kStreamSlots = 4;
     struct Channel {
         int device_id = 0;
         hipStream_t copy_stream = nullptr;
         hipStream_t comp_stream = nullptr;
-        std::uint8_t* h_stage[2]{nullptr, nullptr};
-        std::uint8_t* d_stage[2]{nullptr, nullptr};
-        hipEvent_t copy_done[2]{nullptr, nullptr};
-        hipEvent_t comp_done[2]{nullptr, nullptr};
+        std::uint8_t* h_stage[kStreamSlots]{};
+        std::uint8_t* d_stage[kStreamSlots]{};
+        hipEvent_t copy_done[kStreamSlots]{};
+        hipEvent_t comp_done[kStreamSlots]{};
 
         const HostMxfp4Expert* host_experts = nullptr;
         const std::uint32_t* group_experts = nullptr;
@@ -706,6 +850,8 @@ struct Executor::StreamPrefillState {
         float swiglu_limit = 0.0f;
         const std::uint8_t* x_fp8 = nullptr;
         const std::uint8_t* x_scale = nullptr;
+        std::uint16_t* gate_bf16 = nullptr;
+        std::uint16_t* up_bf16 = nullptr;
         std::uint8_t* mid_fp8 = nullptr;
         std::uint8_t* mid_scale = nullptr;
         float* out_f32 = nullptr;
@@ -723,16 +869,33 @@ struct Executor::StreamPrefillState {
     };
 
     ExpertSlotLayout layout{};
+    std::size_t w1_codes_off = 0;
+    std::size_t w2_codes_off = 0;
+    std::size_t w3_codes_off = 0;
+    std::size_t all_codes_bytes = 0;
+    std::size_t w1_scales_off = 0;
+    std::size_t w2_scales_off = 0;
+    std::size_t w3_scales_off = 0;
+    std::size_t all_scales_bytes = 0;
+    std::size_t tok_idx_off = 0;
+    std::size_t weights_off = 0;
+    std::size_t stage_total_bytes = 0;
+    std::uint32_t max_stage_tokens = 0;
     int primary_device_id = 0;
+    std::vector<std::uint32_t> worker_cpus;
     std::vector<std::unique_ptr<Channel>> channels;
 
     void start_workers() {
         cpu_set_t avail;
         CPU_ZERO(&avail);
         const bool have_mask = (pthread_getaffinity_np(pthread_self(), sizeof(avail), &avail) == 0);
+        const std::uint32_t hw = std::thread::hardware_concurrency();
         for (std::size_t d = 0; d < channels.size(); ++d) {
             Channel* ch = channels[d].get();
-            const std::uint32_t cpu_id = 32u + static_cast<std::uint32_t>(d);
+            const std::uint32_t cpu_id =
+                (d < worker_cpus.size())
+                    ? worker_cpus[d]
+                    : ((hw >= 64u) ? (63u - static_cast<std::uint32_t>(d)) : (32u + static_cast<std::uint32_t>(d)));
             ch->worker = std::thread([this, ch, have_mask, avail, cpu_id]() {
                 if (have_mask && cpu_id < CPU_SETSIZE && CPU_ISSET(cpu_id, &avail)) {
                     cpu_set_t set;
@@ -754,27 +917,64 @@ struct Executor::StreamPrefillState {
             }
             const auto t0 = std::chrono::steady_clock::now();
             Status st = hip_check(hipSetDevice(ch.device_id), "hipSetDevice(stream_prefill)", __FILE__, __LINE__);
+            const bool wmma_shape_ok =
+                (ch.hidden_size >= 128u && (ch.hidden_size & 127u) == 0u &&
+                 ch.inter_size >= 128u && (ch.inter_size & 127u) == 0u);
             const std::size_t gcnt = ch.group_count;
             for (std::size_t gi = 0u; gi < gcnt && st.ok(); ++gi) {
-                const std::size_t slot = gi & 1u;
-                if (gi >= 2u) {
+                const std::size_t slot = gi % kStreamSlots;
+                if (gi >= static_cast<std::size_t>(kStreamSlots)) {
                     st = hip_check(hipEventSynchronize(ch.comp_done[slot]),
                                    "hipEventSynchronize(stream_comp)", __FILE__, __LINE__);
                     if (!st.ok()) break;
                 }
                 const auto& src = ch.host_experts[ch.group_experts[gi]];
                 std::uint8_t* hs = ch.h_stage[slot];
-                std::memcpy(hs + layout.w1_codes_off, src.w1.codes, layout.w1_codes_bytes);
-                std::memcpy(hs + layout.w1_scales_off, src.w1.scales, layout.w1_scales_bytes);
-                std::memcpy(hs + layout.w2_codes_off, src.w2.codes, layout.w2_codes_bytes);
-                std::memcpy(hs + layout.w2_scales_off, src.w2.scales, layout.w2_scales_bytes);
-                std::memcpy(hs + layout.w3_codes_off, src.w3.codes, layout.w3_codes_bytes);
-                std::memcpy(hs + layout.w3_scales_off, src.w3.scales, layout.w3_scales_bytes);
+                std::uint8_t* db = ch.d_stage[slot];
 
-                st = hip_check(hipMemcpyAsync(ch.d_stage[slot], hs, layout.total_bytes,
-                                              hipMemcpyHostToDevice, ch.copy_stream),
+                const bool codes_contig =
+                    (src.w2.codes == src.w1.codes + layout.w1_codes_bytes) &&
+                    (src.w3.codes == src.w2.codes + layout.w2_codes_bytes);
+                if (codes_contig) {
+                    std::memcpy(hs + w1_codes_off, src.w1.codes, all_codes_bytes);
+                } else {
+                    std::memcpy(hs + w1_codes_off, src.w1.codes, layout.w1_codes_bytes);
+                    std::memcpy(hs + w2_codes_off, src.w2.codes, layout.w2_codes_bytes);
+                    std::memcpy(hs + w3_codes_off, src.w3.codes, layout.w3_codes_bytes);
+                }
+
+                const bool scales_contig =
+                    (src.w2.scales == src.w1.scales + layout.w1_scales_bytes) &&
+                    (src.w3.scales == src.w2.scales + layout.w2_scales_bytes);
+                if (scales_contig) {
+                    std::memcpy(hs + w1_scales_off, src.w1.scales, all_scales_bytes);
+                } else {
+                    std::memcpy(hs + w1_scales_off, src.w1.scales, layout.w1_scales_bytes);
+                    std::memcpy(hs + w2_scales_off, src.w2.scales, layout.w2_scales_bytes);
+                    std::memcpy(hs + w3_scales_off, src.w3.scales, layout.w3_scales_bytes);
+                }
+
+                const std::uint32_t off0 = ch.group_offsets[gi];
+                const std::uint32_t off1 = ch.group_offsets[gi + 1u];
+                const std::uint32_t rcnt = off1 - off0;
+                const bool use_wmma =
+                    (wmma_shape_ok && rcnt >= 8u && rcnt <= max_stage_tokens &&
+                     ch.gate_bf16 != nullptr && ch.up_bf16 != nullptr);
+                std::size_t h2d_bytes = w1_scales_off + all_scales_bytes;
+                if (use_wmma) {
+                    auto* h_tok = reinterpret_cast<std::uint32_t*>(hs + tok_idx_off);
+                    auto* h_wt = reinterpret_cast<float*>(hs + weights_off);
+                    for (std::uint32_t k = 0u; k < rcnt; ++k) {
+                        h_tok[k] = ch.routes[off0 + k].token;
+                        h_wt[k] = ch.routes[off0 + k].weight;
+                    }
+                    h2d_bytes = weights_off + static_cast<std::size_t>(rcnt) * sizeof(float);
+                }
+
+                st = hip_check(hipMemcpyAsync(db, hs, h2d_bytes, hipMemcpyHostToDevice, ch.copy_stream),
                                "hipMemcpyAsync(stream_h2d)", __FILE__, __LINE__);
                 if (!st.ok()) break;
+
                 st = hip_check(hipEventRecord(ch.copy_done[slot], ch.copy_stream),
                                "hipEventRecord(stream_copy)", __FILE__, __LINE__);
                 if (!st.ok()) break;
@@ -782,37 +982,43 @@ struct Executor::StreamPrefillState {
                                "hipStreamWaitEvent(stream_comp)", __FILE__, __LINE__);
                 if (!st.ok()) break;
 
-                std::uint8_t* db = ch.d_stage[slot];
                 DevMxfp4Expert ex{};
                 ex.slot_base = db;
-                ex.w1 = DevMxfp4Matrix{db + layout.w1_codes_off, db + layout.w1_scales_off,
+                ex.w1 = DevMxfp4Matrix{db + w1_codes_off, db + w1_scales_off,
                                        ch.inter_size, ch.hidden_size};
-                ex.w2 = DevMxfp4Matrix{db + layout.w2_codes_off, db + layout.w2_scales_off,
+                ex.w2 = DevMxfp4Matrix{db + w2_codes_off, db + w2_scales_off,
                                        ch.hidden_size, ch.inter_size};
-                ex.w3 = DevMxfp4Matrix{db + layout.w3_codes_off, db + layout.w3_scales_off,
+                ex.w3 = DevMxfp4Matrix{db + w3_codes_off, db + w3_scales_off,
                                        ch.inter_size, ch.hidden_size};
-                const std::uint32_t off0 = ch.group_offsets[gi];
-                const std::uint32_t off1 = ch.group_offsets[gi + 1u];
-                st = launch_single_gpu_expert_routes(
-                    ex, ch.routes + off0, off1 - off0, ch.hidden_size, ch.inter_size,
-                    ch.swiglu_limit, ch.x_fp8, ch.x_scale, ch.mid_fp8, ch.mid_scale,
-                    ch.out_f32, ch.comp_stream);
+                if (use_wmma) {
+                    const auto* d_tok = reinterpret_cast<const std::uint32_t*>(db + tok_idx_off);
+                    const auto* d_wt = reinterpret_cast<const float*>(db + weights_off);
+                    st = launch_mxfp4_single_expert_wmma(
+                        ex.w1, ex.w2, ex.w3, ch.x_fp8, ch.x_scale, d_tok, d_wt,
+                        ch.gate_bf16, ch.up_bf16, ch.mid_fp8, ch.mid_scale, ch.out_f32,
+                        rcnt, ch.hidden_size, ch.inter_size, ch.swiglu_limit, ch.comp_stream);
+                } else {
+                    st = launch_single_gpu_expert_routes(
+                        ex, ch.routes + off0, rcnt, ch.hidden_size, ch.inter_size,
+                        ch.swiglu_limit, ch.x_fp8, ch.x_scale, ch.mid_fp8, ch.mid_scale,
+                        ch.out_f32, ch.comp_stream);
+                }
                 if (!st.ok()) break;
                 st = hip_check(hipEventRecord(ch.comp_done[slot], ch.comp_stream),
                                "hipEventRecord(stream_comp)", __FILE__, __LINE__);
             }
-            if (st.ok() && gcnt > 0u) {
-                st = hip_check(hipEventSynchronize(ch.comp_done[(gcnt - 1u) & 1u]),
-                               "hipEventSynchronize(stream_tail)", __FILE__, __LINE__);
-            }
-            const double ms = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - t0).count();
             if (st.ok() && ch.peer_host_out_f32 != nullptr && ch.peer_out_elems > 0u) {
                 st = hip_check(hipMemcpyAsync(ch.peer_host_out_f32, ch.out_f32,
                                               ch.peer_out_elems * sizeof(float),
                                               hipMemcpyDeviceToHost, ch.comp_stream),
                                "hipMemcpyAsync(stream_peer_d2h)", __FILE__, __LINE__);
             }
+            if (st.ok() && gcnt > 0u) {
+                st = hip_check(hipEventSynchronize(ch.comp_done[(gcnt - 1u) % kStreamSlots]),
+                               "hipEventSynchronize(stream_tail)", __FILE__, __LINE__);
+            }
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
             {
                 std::lock_guard<std::mutex> lk(ch.mu);
                 ch.elapsed_ms = ms;
@@ -847,7 +1053,7 @@ struct Executor::StreamPrefillState {
             if (ch->copy_stream != nullptr) {
                 record(hipStreamSynchronize(ch->copy_stream), "hipStreamSynchronize(stream_copy)");
             }
-            for (int s = 0; s < 2; ++s) {
+            for (int s = 0; s < kStreamSlots; ++s) {
                 if (ch->comp_done[s] != nullptr) {
                     record(hipEventDestroy(ch->comp_done[s]), "hipEventDestroy(stream_comp)");
                     ch->comp_done[s] = nullptr;
@@ -888,7 +1094,10 @@ Executor::Executor(Executor&& other) noexcept
       dyn_cache_(std::move(other.dyn_cache_)),
       stream_prefill_(std::move(other.stream_prefill_)),
       stream0_(other.stream0_),
+      d2h_stream_(other.d2h_stream_),
       router_done_ev_(other.router_done_ev_),
+      x_ready_ev_(other.x_ready_ev_),
+      x_d2h_done_ev_(other.x_d2h_done_ev_),
       ws_base_(other.ws_base_),
       ws_cap_(other.ws_cap_),
       kv_base_(other.kv_base_),
@@ -936,6 +1145,13 @@ Executor::Executor(Executor&& other) noexcept
       d_ex_gate_(other.d_ex_gate_),
       d_ex_up_(other.d_ex_up_),
       d_ex_mid_(other.d_ex_mid_),
+      d_ex_tok_idx_(other.d_ex_tok_idx_),
+      d_ex_weights_(other.d_ex_weights_),
+      d_ex_meta_experts_(other.d_ex_meta_experts_),
+      d_ex_meta_jobs_(other.d_ex_meta_jobs_),
+      ex_meta_expert_cap_(other.ex_meta_expert_cap_),
+      ex_meta_job_cap_(other.ex_meta_job_cap_),
+      ws_token_cap_(other.ws_token_cap_),
       d_scratch_fp8_(other.d_scratch_fp8_),
       d_scratch_scale_(other.d_scratch_scale_),
       d_logits_(other.d_logits_),
@@ -978,6 +1194,10 @@ Executor::Executor(Executor&& other) noexcept
       h_moe_cpu_f32_(other.h_moe_cpu_f32_),
       h_decode_tok_(other.h_decode_tok_),
       h_decode_pos_(other.h_decode_pos_),
+      h_ex_tok_idx_(other.h_ex_tok_idx_),
+      h_ex_weights_(other.h_ex_weights_),
+      h_ex_meta_experts_(other.h_ex_meta_experts_),
+      h_ex_meta_jobs_(other.h_ex_meta_jobs_),
       dev_routes_(std::move(other.dev_routes_)),
       cpu_routes_(std::move(other.cpu_routes_)),
       decode_pre_moe_graphs_(std::move(other.decode_pre_moe_graphs_)),
@@ -1012,7 +1232,10 @@ Executor::Executor(Executor&& other) noexcept
       recorded_decode_tokens_(other.recorded_decode_tokens_) {
     other.ckpt_ = nullptr;
     other.stream0_ = nullptr;
+    other.d2h_stream_ = nullptr;
     other.router_done_ev_ = nullptr;
+    other.x_ready_ev_ = nullptr;
+    other.x_d2h_done_ev_ = nullptr;
     other.ws_base_ = nullptr;
     other.kv_base_ = nullptr;
     other.dspark_buf_base_ = nullptr;
@@ -1028,6 +1251,17 @@ Executor::Executor(Executor&& other) noexcept
     other.h_moe_cpu_f32_ = nullptr;
     other.h_decode_tok_ = nullptr;
     other.h_decode_pos_ = nullptr;
+    other.h_ex_tok_idx_ = nullptr;
+    other.h_ex_weights_ = nullptr;
+    other.h_ex_meta_experts_ = nullptr;
+    other.h_ex_meta_jobs_ = nullptr;
+    other.d_ex_tok_idx_ = nullptr;
+    other.d_ex_weights_ = nullptr;
+    other.d_ex_meta_experts_ = nullptr;
+    other.d_ex_meta_jobs_ = nullptr;
+    other.ex_meta_expert_cap_ = 0u;
+    other.ex_meta_job_cap_ = 0u;
+    other.ws_token_cap_ = 1u;
     other.decode_pre_moe_graphs_.clear();
     other.decode_shared_graphs_.clear();
     other.decode_graphs_captured_ = false;
@@ -1106,6 +1340,22 @@ Status Executor::shutdown() noexcept {
         h_moe_in_bf16_ = nullptr;
         h_embed_staging_ = nullptr;
         h_moe_cpu_f32_ = nullptr;
+        h_ex_tok_idx_ = nullptr;
+        h_ex_weights_ = nullptr;
+        h_ex_meta_experts_ = nullptr;
+        h_ex_meta_jobs_ = nullptr;
+    }
+    if (x_d2h_done_ev_ != nullptr) {
+        record(hipEventDestroy(x_d2h_done_ev_), "hipEventDestroy(x_d2h_done)");
+        x_d2h_done_ev_ = nullptr;
+    }
+    if (x_ready_ev_ != nullptr) {
+        record(hipEventDestroy(x_ready_ev_), "hipEventDestroy(x_ready)");
+        x_ready_ev_ = nullptr;
+    }
+    if (d2h_stream_ != nullptr) {
+        record(hipStreamDestroy(d2h_stream_), "hipStreamDestroy(d2h)");
+        d2h_stream_ = nullptr;
     }
     if (router_done_ev_ != nullptr) {
         record(hipEventDestroy(router_done_ev_), "hipEventDestroy(router)");
@@ -1145,9 +1395,61 @@ std::size_t Executor::estimate_primary_vram_bytes(const Config& cfg,
         align_up(inter * (h >> 1)) + align_up(inter * (h >> 5)) +
         align_up(h * (inter >> 1)) + align_up(h * (inter >> 5)) +
         align_up(inter * (h >> 1)) + align_up(inter * (h >> 5));
-    const std::size_t stream_bytes = options.enable_stream_prefill ? (2u * one_exp) : 0u;
+    const std::size_t slot_bytes =
+        align_up(one_exp) +
+        align_up(static_cast<std::size_t>(d.T) * sizeof(std::uint32_t)) +
+        align_up(static_cast<std::size_t>(d.T) * sizeof(float));
+    const std::size_t stream_bytes = options.enable_stream_prefill ? (4u * slot_bytes) : 0u;
     const std::size_t safety_margin = std::size_t{256} << 20;
     return d.kv_bytes + d.ws_bytes + d.dspark_bytes + stream_bytes + safety_margin;
+}
+
+std::size_t Executor::estimate_peer_vram_bytes(const Config& cfg,
+                                               const ExecutorOptions& options) noexcept {
+    const std::uint32_t S = std::max<std::uint32_t>(1u, options.max_seq_len);
+    const std::uint32_t eff_prefill = std::min(std::max<std::uint32_t>(1u, options.max_prefill_tokens), S);
+    const std::uint32_t ng_drafts = std::clamp(options.ngram_max_drafts, 1u, 7u);
+    const bool want_verify = options.enable_dspark || options.enable_ngram;
+    const std::uint32_t max_v = want_verify
+                                    ? std::min(8u, std::max(options.enable_dspark ? (cfg.dspark_block_size + 1u) : 1u,
+                                                            options.enable_ngram ? (ng_drafts + 1u) : 1u))
+                                    : 0u;
+    const std::uint32_t T = std::max(eff_prefill, want_verify ? max_v : 1u);
+    const std::size_t H = cfg.hidden_size;
+    const std::size_t I = cfg.moe_intermediate_size;
+    const std::size_t p_mid_slots =
+        std::max<std::size_t>({static_cast<std::size_t>(T), GpuExpertBatch::kMaxExperts, GpuExpertGroupBatch::kMaxRoutes});
+    const std::size_t meta_exp_cap = std::max<std::size_t>(1u, cfg.n_routed_experts);
+    const std::size_t meta_job_cap = std::max<std::size_t>(1u, static_cast<std::size_t>(T) + meta_exp_cap);
+
+    std::size_t pbytes = 0u;
+    auto preq = [&](std::size_t cnt, std::size_t es) { pbytes += align_up(cnt * es); };
+    preq(static_cast<std::size_t>(T) * H, 2u);
+    preq(static_cast<std::size_t>(T) * H, 1u);
+    preq(static_cast<std::size_t>(T) * (H / 32u + 1u), 1u);
+    preq(static_cast<std::size_t>(T) * I, 2u);
+    preq(static_cast<std::size_t>(T) * I, 2u);
+    preq(static_cast<std::size_t>(T) * I, 2u);
+    preq(p_mid_slots * I, 1u);
+    preq(p_mid_slots * (I / 32u + 1u), 1u);
+    preq(static_cast<std::size_t>(T) * H, 4u);
+    preq(T, sizeof(std::uint32_t));
+    preq(T, sizeof(float));
+    preq(meta_exp_cap, sizeof(GpuMxfp4ExpertDesc));
+    preq(meta_job_cap, sizeof(GpuMxfp4Job));
+    pbytes += align_up(4096u);
+
+    const std::size_t one_exp =
+        align_up(I * (H >> 1)) + align_up(I * (H >> 5)) +
+        align_up(H * (I >> 1)) + align_up(H * (I >> 5)) +
+        align_up(I * (H >> 1)) + align_up(I * (H >> 5));
+    const std::size_t slot_bytes =
+        align_up(one_exp) +
+        align_up(static_cast<std::size_t>(T) * sizeof(std::uint32_t)) +
+        align_up(static_cast<std::size_t>(T) * sizeof(float));
+    const std::size_t stream_bytes = options.enable_stream_prefill ? (4u * slot_bytes) : 0u;
+    const std::size_t safety_margin = std::size_t{256} << 20;
+    return pbytes + stream_bytes + safety_margin;
 }
 
 Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions& options) {
@@ -1165,7 +1467,6 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
     }
     ex.kv_v41_ = ex.opt_.kv_cache_v41;
 
-    ex.cpu_moe_ = std::make_unique<CpuMxfp4Moe>(options.cpu_threads);
     ex.prefix_cache_.configure(options.enable_prefix_cache, options.prefix_cache_max_checkpoints,
                                options.prefix_cache_max_bytes);
     const std::uint32_t ng_drafts = std::clamp(options.ngram_max_drafts, 1u, 7u);
@@ -1207,8 +1508,17 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
     st = hip_check(hipStreamCreateWithFlags(&ex.stream0_, hipStreamNonBlocking), "hipStreamCreate",
                    __FILE__, __LINE__);
     if (!st.ok()) return st;
+    st = hip_check(hipStreamCreateWithFlags(&ex.d2h_stream_, hipStreamNonBlocking),
+                   "hipStreamCreate(d2h)", __FILE__, __LINE__);
+    if (!st.ok()) return st;
     st = hip_check(hipEventCreateWithFlags(&ex.router_done_ev_, hipEventDisableTiming),
                    "hipEventCreate(router)", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+    st = hip_check(hipEventCreateWithFlags(&ex.x_ready_ev_, hipEventDisableTiming),
+                   "hipEventCreate(x_ready)", __FILE__, __LINE__);
+    if (!st.ok()) return st;
+    st = hip_check(hipEventCreateWithFlags(&ex.x_d2h_done_ev_, hipEventDisableTiming),
+                   "hipEventCreate(x_d2h_done)", __FILE__, __LINE__);
     if (!st.ok()) return st;
 
     const std::size_t kv_bytes = ld.kv_bytes;
@@ -1251,7 +1561,13 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
         {static_cast<std::size_t>(H) + static_cast<std::size_t>(I), static_cast<std::size_t>(NH) * HD,
          static_cast<std::size_t>(o_total), static_cast<std::size_t>(eng_in), dspark_main_in});
     const std::size_t max_mid_slots =
-        std::max<std::size_t>(GpuExpertBatch::kMaxExperts, GpuExpertGroupBatch::kMaxRoutes);
+        std::max<std::size_t>({GpuExpertBatch::kMaxExperts, GpuExpertGroupBatch::kMaxRoutes,
+                               static_cast<std::size_t>(T)});
+    const std::uint32_t meta_expert_cap = std::max<std::uint32_t>(1u, c.n_routed_experts);
+    const std::uint32_t meta_job_cap = std::max<std::uint32_t>(1u, T + c.n_routed_experts);
+    ex.ws_token_cap_ = T;
+    ex.ex_meta_expert_cap_ = meta_expert_cap;
+    ex.ex_meta_job_cap_ = meta_job_cap;
     const std::size_t ws_bytes = ld.ws_bytes;
 
     void* ws_raw = nullptr;
@@ -1321,6 +1637,10 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
         ex.ws_base_, off, ex.ws_cap_,
         static_cast<std::size_t>(T) * (max_in_dim / 32u + 1u) +
             max_mid_slots * (I / 32u + 1u));
+    ex.d_ex_tok_idx_ = bump_alloc<std::uint32_t>(ex.ws_base_, off, ex.ws_cap_, T);
+    ex.d_ex_weights_ = bump_alloc<float>(ex.ws_base_, off, ex.ws_cap_, T);
+    ex.d_ex_meta_experts_ = bump_alloc<GpuMxfp4ExpertDesc>(ex.ws_base_, off, ex.ws_cap_, meta_expert_cap);
+    ex.d_ex_meta_jobs_ = bump_alloc<GpuMxfp4Job>(ex.ws_base_, off, ex.ws_cap_, meta_job_cap);
     ex.d_logits_ = bump_alloc<float>(ex.ws_base_, off, ex.ws_cap_, c.vocab_size);
 
     const std::size_t n_peers = checkpoint.devices().size() > 1u ? checkpoint.devices().size() - 1u : 0u;
@@ -1333,8 +1653,16 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
     hreq(static_cast<std::size_t>(T) * H, sizeof(float));
     hreq(1u, sizeof(std::uint32_t));
     hreq(1u, sizeof(std::uint32_t));
+    hreq(static_cast<std::size_t>(kMetaHostSlots) * T, sizeof(std::uint32_t));
+    hreq(static_cast<std::size_t>(kMetaHostSlots) * T, sizeof(float));
+    hreq(static_cast<std::size_t>(kMetaHostSlots) * meta_expert_cap, sizeof(GpuMxfp4ExpertDesc));
+    hreq(static_cast<std::size_t>(kMetaHostSlots) * meta_job_cap, sizeof(GpuMxfp4Job));
     for (std::size_t p = 0; p < n_peers; ++p) {
         hreq(static_cast<std::size_t>(T) * H, sizeof(float));
+        hreq(static_cast<std::size_t>(kMetaHostSlots) * T, sizeof(std::uint32_t));
+        hreq(static_cast<std::size_t>(kMetaHostSlots) * T, sizeof(float));
+        hreq(static_cast<std::size_t>(kMetaHostSlots) * meta_expert_cap, sizeof(GpuMxfp4ExpertDesc));
+        hreq(static_cast<std::size_t>(kMetaHostSlots) * meta_job_cap, sizeof(GpuMxfp4Job));
     }
     host_bytes += align_up(4096u);
 
@@ -1356,6 +1684,16 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
                                           static_cast<std::size_t>(T) * H);
     ex.h_decode_tok_ = bump_alloc<std::uint32_t>(ex.pinned_host_base_, hoff, ex.pinned_host_cap_, 1u);
     ex.h_decode_pos_ = bump_alloc<std::uint32_t>(ex.pinned_host_base_, hoff, ex.pinned_host_cap_, 1u);
+    ex.h_ex_tok_idx_ = bump_alloc<std::uint32_t>(
+        ex.pinned_host_base_, hoff, ex.pinned_host_cap_, static_cast<std::size_t>(kMetaHostSlots) * T);
+    ex.h_ex_weights_ = bump_alloc<float>(
+        ex.pinned_host_base_, hoff, ex.pinned_host_cap_, static_cast<std::size_t>(kMetaHostSlots) * T);
+    ex.h_ex_meta_experts_ = bump_alloc<GpuMxfp4ExpertDesc>(
+        ex.pinned_host_base_, hoff, ex.pinned_host_cap_,
+        static_cast<std::size_t>(kMetaHostSlots) * meta_expert_cap);
+    ex.h_ex_meta_jobs_ = bump_alloc<GpuMxfp4Job>(
+        ex.pinned_host_base_, hoff, ex.pinned_host_cap_,
+        static_cast<std::size_t>(kMetaHostSlots) * meta_job_cap);
     ex.dev_routes_.resize(checkpoint.devices().size());
     ex.cpu_routes_.reserve(static_cast<std::size_t>(T) * c.num_experts_per_tok);
     ex.decode_pre_moe_graphs_.assign(n_layers, nullptr);
@@ -1427,6 +1765,20 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
     }
     const bool has_split_experts =
         total_gpu_slots > 0u && total_gpu_slots < static_cast<std::size_t>(n_layers) * c.n_routed_experts;
+
+    cpu_set_t proc_avail;
+    CPU_ZERO(&proc_avail);
+    const bool have_proc_mask =
+        (pthread_getaffinity_np(pthread_self(), sizeof(proc_avail), &proc_avail) == 0);
+    const std::vector<std::uint32_t> phys_cpus =
+        have_proc_mask ? detect_physical_cpus(proc_avail) : std::vector<std::uint32_t>{};
+    const std::size_t n_devs_init = checkpoint.devices().size();
+    const bool will_stream = (options.enable_stream_prefill && has_split_experts);
+    std::uint32_t moe_threads = options.cpu_threads;
+    if (will_stream && phys_cpus.size() > n_devs_init + 2u) {
+        moe_threads = std::min(moe_threads, static_cast<std::uint32_t>(phys_cpus.size() - n_devs_init));
+    }
+    ex.cpu_moe_ = std::make_unique<CpuMxfp4Moe>(moe_threads);
 
     if (options.enable_dynamic_cache && has_split_experts) {
         auto dc = std::make_unique<DynCacheState>();
@@ -1500,6 +1852,10 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
         preq(p_mid_slots * I, 1u);
         preq(p_mid_slots * (I / 32u + 1u), 1u);
         preq(static_cast<std::size_t>(T) * H, 4u);
+        preq(T, sizeof(std::uint32_t));
+        preq(T, sizeof(float));
+        preq(meta_expert_cap, sizeof(GpuMxfp4ExpertDesc));
+        preq(meta_job_cap, sizeof(GpuMxfp4Job));
         pbytes += align_up(4096u);
         void* praw = nullptr;
         st = hip_check(hipMalloc(&praw, pbytes), "hipMalloc(peer)", __FILE__, __LINE__);
@@ -1516,16 +1872,50 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
         ps.mid_fp8 = bump_alloc<std::uint8_t>(ps.pool, poff, ps.capacity, p_mid_slots * I);
         ps.mid_scale = bump_alloc<std::uint8_t>(ps.pool, poff, ps.capacity, p_mid_slots * (I / 32u + 1u));
         ps.out_f32 = bump_alloc<float>(ps.pool, poff, ps.capacity, static_cast<std::size_t>(T) * H);
+        ps.tok_idx = bump_alloc<std::uint32_t>(ps.pool, poff, ps.capacity, T);
+        ps.weights = bump_alloc<float>(ps.pool, poff, ps.capacity, T);
+        ps.meta_experts = bump_alloc<GpuMxfp4ExpertDesc>(ps.pool, poff, ps.capacity, meta_expert_cap);
+        ps.meta_jobs = bump_alloc<GpuMxfp4Job>(ps.pool, poff, ps.capacity, meta_job_cap);
+        ps.meta_expert_cap = meta_expert_cap;
+        ps.meta_job_cap = meta_job_cap;
         ps.host_out_f32 = bump_alloc<float>(ex.pinned_host_base_, hoff, ex.pinned_host_cap_,
                                             static_cast<std::size_t>(T) * H);
+        ps.h_tok_idx = bump_alloc<std::uint32_t>(
+            ex.pinned_host_base_, hoff, ex.pinned_host_cap_, static_cast<std::size_t>(kMetaHostSlots) * T);
+        ps.h_weights = bump_alloc<float>(
+            ex.pinned_host_base_, hoff, ex.pinned_host_cap_, static_cast<std::size_t>(kMetaHostSlots) * T);
+        ps.h_meta_experts = bump_alloc<GpuMxfp4ExpertDesc>(
+            ex.pinned_host_base_, hoff, ex.pinned_host_cap_,
+            static_cast<std::size_t>(kMetaHostSlots) * meta_expert_cap);
+        ps.h_meta_jobs = bump_alloc<GpuMxfp4Job>(
+            ex.pinned_host_base_, hoff, ex.pinned_host_cap_,
+            static_cast<std::size_t>(kMetaHostSlots) * meta_job_cap);
         ex.peers_.push_back(ps);
     }
 
     if (options.enable_stream_prefill && has_split_experts) {
         auto sp = std::make_unique<StreamPrefillState>();
         sp->layout = checkpoint.expert_slot_layout();
+        sp->w1_codes_off = 0u;
+        sp->w2_codes_off = sp->layout.w1_codes_bytes;
+        sp->w3_codes_off = sp->w2_codes_off + sp->layout.w2_codes_bytes;
+        sp->all_codes_bytes = sp->w3_codes_off + sp->layout.w3_codes_bytes;
+        sp->w1_scales_off = align_up(sp->all_codes_bytes);
+        sp->w2_scales_off = sp->w1_scales_off + sp->layout.w1_scales_bytes;
+        sp->w3_scales_off = sp->w2_scales_off + sp->layout.w2_scales_bytes;
+        sp->all_scales_bytes = (sp->w3_scales_off - sp->w1_scales_off) + sp->layout.w3_scales_bytes;
+        sp->tok_idx_off = align_up(sp->w1_scales_off + sp->all_scales_bytes);
+        sp->weights_off = sp->tok_idx_off + align_up(static_cast<std::size_t>(T) * sizeof(std::uint32_t));
+        sp->stage_total_bytes = sp->weights_off + align_up(static_cast<std::size_t>(T) * sizeof(float));
+        sp->max_stage_tokens = T;
         sp->primary_device_id = checkpoint.devices()[0];
         const std::size_t n_devs = checkpoint.devices().size();
+        if (!phys_cpus.empty()) {
+            sp->worker_cpus.reserve(n_devs);
+            for (std::size_t d = 0; d < n_devs; ++d) {
+                sp->worker_cpus.push_back(phys_cpus[phys_cpus.size() - 1u - (d % phys_cpus.size())]);
+            }
+        }
         for (std::size_t d = 0; d < n_devs; ++d) {
             auto ch = std::make_unique<StreamPrefillState::Channel>();
             ch->device_id = checkpoint.devices()[d];
@@ -1542,10 +1932,13 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
                 (void)sp->shutdown();
                 return st;
             }
-            for (int s = 0; s < 2; ++s) {
+            for (int s = 0; s < StreamPrefillState::kStreamSlots; ++s) {
                 void* hraw_s = nullptr;
-                st = hip_check(hipHostMalloc(&hraw_s, sp->layout.total_bytes, hipHostMallocDefault),
-                               "hipHostMalloc(stream_stage)", __FILE__, __LINE__);
+                hipError_t herr = hipHostMalloc(&hraw_s, sp->stage_total_bytes, hipHostMallocWriteCombined);
+                if (herr != hipSuccess) {
+                    herr = hipHostMalloc(&hraw_s, sp->stage_total_bytes, hipHostMallocDefault);
+                }
+                st = hip_check(herr, "hipHostMalloc(stream_stage)", __FILE__, __LINE__);
                 if (!st.ok()) {
                     sp->channels.push_back(std::move(ch));
                     (void)sp->shutdown();
@@ -1553,7 +1946,7 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
                 }
                 ch->h_stage[s] = static_cast<std::uint8_t*>(hraw_s);
                 void* draw_s = nullptr;
-                st = hip_check(hipMalloc(&draw_s, sp->layout.total_bytes),
+                st = hip_check(hipMalloc(&draw_s, sp->stage_total_bytes),
                                "hipMalloc(stream_stage)", __FILE__, __LINE__);
                 if (!st.ok()) {
                     sp->channels.push_back(std::move(ch));
@@ -1967,8 +2360,10 @@ Status Executor::emit_decode_pre_moe(std::uint32_t l, std::uint8_t*& shared_comp
     if (!st.ok()) return st;
     st = launch_rope_tail(d_o_, 1u, NH, HD, RD, 0u, 1u, true, rp, stream0_, d_decode_pos_, 0u);
     if (!st.ok()) return st;
-    st = launch_act_quant_fp8_32_inplace(d_o_, 1u, NH * HD, stream0_);
-    if (!st.ok()) return st;
+    if (lw.wo_a.dtype != TensorDType::F8_E4M3) {
+        st = launch_act_quant_fp8_32_inplace(d_o_, 1u, NH * HD, stream0_);
+        if (!st.ok()) return st;
+    }
     st = launch_grouped_wo_a(lw.wo_a, d_o_, d_scratch_fp8_, d_scratch_scale_, d_oa_, 1u,
                              c.o_groups, c.o_lora_rank, o_group_in, stream0_);
     if (!st.ok()) return st;
@@ -2003,14 +2398,34 @@ Status Executor::run_layer_moe(std::uint32_t layer_idx, std::uint32_t tokens,
     Status st = hip_check(hipSetDevice(ckpt_->devices()[0]), "hipSetDevice", __FILE__, __LINE__);
     if (!st.ok()) return st;
 
+    const std::size_t total_routes = static_cast<std::size_t>(tokens) * topk;
+    const std::size_t elem_th = static_cast<std::size_t>(tokens) * H;
+    const bool async_x_d2h =
+        (tokens >= 16u && d2h_stream_ != nullptr && x_ready_ev_ != nullptr &&
+         x_d2h_done_ev_ != nullptr);
+
+    if (async_x_d2h) {
+        st = hip_check(hipEventRecord(x_ready_ev_, stream0_), "hipEventRecord(x_ready)",
+                       __FILE__, __LINE__);
+        if (!st.ok()) return st;
+        st = hip_check(hipStreamWaitEvent(d2h_stream_, x_ready_ev_, 0),
+                       "hipStreamWaitEvent(d2h)", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+        st = hip_check(hipMemcpyAsync(h_moe_in_bf16_, d_x_,
+                                      elem_th * sizeof(std::uint16_t),
+                                      hipMemcpyDeviceToHost, d2h_stream_),
+                       "hipMemcpyAsync(moe_in_async)", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+        st = hip_check(hipEventRecord(x_d2h_done_ev_, d2h_stream_),
+                       "hipEventRecord(x_d2h_done)", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+    }
+
     st = launch_moe_router(d_x_, lw.gate_weight, lw.gate_weight_dtype, lw.gate_bias,
                            d_router_scores_, d_route_ids_, d_route_weights_, tokens, H,
                            c.n_routed_experts, topk, c.norm_topk_prob, c.routed_scaling_factor,
                            stream0_);
     if (!st.ok()) return st;
-
-    const std::size_t total_routes = static_cast<std::size_t>(tokens) * topk;
-    const std::size_t elem_th = static_cast<std::size_t>(tokens) * H;
 
     st = hip_check(hipMemcpyAsync(h_route_ids_, d_route_ids_,
                                   total_routes * sizeof(std::int32_t), hipMemcpyDeviceToHost, stream0_),
@@ -2020,11 +2435,13 @@ Status Executor::run_layer_moe(std::uint32_t layer_idx, std::uint32_t tokens,
                                   total_routes * sizeof(float), hipMemcpyDeviceToHost, stream0_),
                    "hipMemcpyAsync(route_weights)", __FILE__, __LINE__);
     if (!st.ok()) return st;
-    st = hip_check(hipMemcpyAsync(h_moe_in_bf16_, d_x_,
-                                  elem_th * sizeof(std::uint16_t),
-                                  hipMemcpyDeviceToHost, stream0_),
-                   "hipMemcpyAsync(moe_in)", __FILE__, __LINE__);
-    if (!st.ok()) return st;
+    if (!async_x_d2h) {
+        st = hip_check(hipMemcpyAsync(h_moe_in_bf16_, d_x_,
+                                      elem_th * sizeof(std::uint16_t),
+                                      hipMemcpyDeviceToHost, stream0_),
+                       "hipMemcpyAsync(moe_in)", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+    }
     st = hip_check(hipEventRecord(router_done_ev_, stream0_), "hipEventRecord(router)", __FILE__, __LINE__);
     if (!st.ok()) return st;
 
@@ -2057,12 +2474,13 @@ Status Executor::run_layer_moe(std::uint32_t layer_idx, std::uint32_t tokens,
                    "hipMemsetAsync(moe_out)", __FILE__, __LINE__);
     if (!st.ok()) return st;
 
-    return run_layer_moe_body(layer_idx, tokens, shared_fp8, cur_h, alt_h, t_rs0);
+    return run_layer_moe_body(layer_idx, tokens, shared_fp8, cur_h, alt_h, t_rs0, async_x_d2h);
 }
 
 Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t tokens, bool shared_fp8,
                                     const std::uint16_t* cur_h, std::uint16_t* alt_h,
-                                    std::chrono::steady_clock::time_point t_rs0) {
+                                    std::chrono::steady_clock::time_point t_rs0,
+                                    bool async_x_d2h) {
     const auto& c = ckpt_->config();
     const auto& lw = ckpt_->layer(layer_idx);
     const std::uint32_t H = c.hidden_size;
@@ -2144,6 +2562,7 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
     double cpu_rem_work = 0.0;
 
     if (use_stream) {
+        constexpr double kCpuExpertFixedWork = 6.0;
         std::sort(cpu_routes_.begin(), cpu_routes_.end(),
                   [](const CpuMoeRoute& a, const CpuMoeRoute& b) {
                       return a.expert != b.expert ? (a.expert < b.expert) : (a.token < b.token);
@@ -2155,7 +2574,7 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
             while (j < cpu_routes_.size() && cpu_routes_[j].expert == cpu_routes_[i].expert) ++j;
             const std::uint32_t cnt = static_cast<std::uint32_t>(j - i);
             sgroups.push_back(StreamGroup{cpu_routes_[i].expert, i, cnt});
-            cpu_rem_work += 2.0 + static_cast<double>(cnt);
+            cpu_rem_work += kCpuExpertFixedWork + static_cast<double>(cnt);
             i = j;
         }
         std::sort(sgroups.begin(), sgroups.end(),
@@ -2169,10 +2588,10 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
         for (std::size_t gi = 0u; gi < sgroups.size(); ++gi) {
             const auto& sg = sgroups[gi];
             if (sg.count < 4u) break;
-            const double work = 2.0 + static_cast<double>(sg.count);
+            const double work = kCpuExpertFixedWork + static_cast<double>(sg.count);
             const std::size_t d = next_dev;
             const std::uint32_t max_after = std::max(max_gpu_cnt, dev_grp_cnt[d] + 1u);
-            if (static_cast<double>(max_after) * stream_cost_ratio_ > (cpu_rem_work - work) * 1.05) {
+            if (static_cast<double>(max_after) * stream_cost_ratio_ > (cpu_rem_work - work) * 0.96) {
                 break;
             }
             is_streamed[gi] = 1u;
@@ -2207,12 +2626,16 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
         }
     }
 
-    bool any_peer = false;
+    if (async_x_d2h) {
+        st = hip_check(hipEventSynchronize(x_d2h_done_ev_), "hipEventSynchronize(x_d2h)",
+                       __FILE__, __LINE__);
+        if (!st.ok()) return st;
+    }
+
     for (std::size_t d = 1; d < n_devs; ++d) {
         const bool has_res = !dev_routes_[d].empty();
         const bool has_str = dev_has_stream[d];
         if (!has_res && !has_str) continue;
-        any_peer = true;
         auto& ps = peers_[d - 1];
         st = hip_check(hipSetDevice(ps.device_id), "hipSetDevice(peer)", __FILE__, __LINE__);
         if (!st.ok()) return st;
@@ -2228,8 +2651,11 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
         if (!st.ok()) return st;
         if (has_res) {
             st = launch_gpu_moe_routes(lw, d, dev_routes_[d], tokens, H, I, c.swiglu_limit,
-                                       ps.x_fp8, ps.x_scale, ps.mid_fp8, ps.mid_scale, ps.out_f32,
-                                       ps.stream);
+                                       ps.x_fp8, ps.x_scale, ps.gate_bf16, ps.up_bf16,
+                                       ps.mid_fp8, ps.mid_scale, ps.out_f32, ws_token_cap_,
+                                       ps.tok_idx, ps.weights, ps.meta_experts, ps.meta_jobs,
+                                       ps.h_tok_idx, ps.h_weights, ps.h_meta_experts, ps.h_meta_jobs,
+                                       ps.meta_expert_cap, ps.meta_job_cap, ps.stream);
             if (!st.ok()) return st;
         }
         if (!has_str) {
@@ -2250,8 +2676,12 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
         }
         if (!dev_routes_[0].empty()) {
             st = launch_gpu_moe_routes(lw, 0u, dev_routes_[0], tokens, H, I, c.swiglu_limit,
-                                       d_scratch_fp8_, d_scratch_scale_, mid_fp8_buf, mid_sc_buf,
-                                       d_moe_out_f32_, stream0_);
+                                       d_scratch_fp8_, d_scratch_scale_, d_ex_gate_, d_ex_up_,
+                                       mid_fp8_buf, mid_sc_buf, d_moe_out_f32_, ws_token_cap_,
+                                       d_ex_tok_idx_, d_ex_weights_, d_ex_meta_experts_,
+                                       d_ex_meta_jobs_, h_ex_tok_idx_, h_ex_weights_,
+                                       h_ex_meta_experts_, h_ex_meta_jobs_,
+                                       ex_meta_expert_cap_, ex_meta_job_cap_, stream0_);
             if (!st.ok()) return st;
         }
     }
@@ -2272,6 +2702,8 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
             if (d == 0u) {
                 ch.x_fp8 = d_scratch_fp8_;
                 ch.x_scale = d_scratch_scale_;
+                ch.gate_bf16 = d_ex_gate_;
+                ch.up_bf16 = d_ex_up_;
                 ch.mid_fp8 = mid_fp8_buf;
                 ch.mid_scale = mid_sc_buf;
                 ch.out_f32 = d_moe_out_f32_;
@@ -2281,6 +2713,8 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
                 auto& ps = peers_[d - 1u];
                 ch.x_fp8 = ps.x_fp8;
                 ch.x_scale = ps.x_scale;
+                ch.gate_bf16 = ps.gate_bf16;
+                ch.up_bf16 = ps.up_bf16;
                 ch.mid_fp8 = ps.mid_fp8;
                 ch.mid_scale = ps.mid_scale;
                 ch.out_f32 = ps.out_f32;
@@ -2298,7 +2732,6 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
     }
 
     const auto t_cpu0 = std::chrono::steady_clock::now();
-    std::memset(h_moe_cpu_f32_, 0, elem_th * sizeof(float));
     if (cpu_run_count > 0u) {
         st = cpu_moe_->run(lw.host_experts.data(), c.n_routed_experts, cpu_run_ptr,
                            cpu_run_count, h_moe_in_bf16_, tokens, H, I, c.swiglu_limit,
@@ -2326,12 +2759,13 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
             cpu_ms > 0.5 && max_gpu_ms > 0.5) {
             const double obs = (max_gpu_ms / static_cast<double>(max_gpu_cnt)) /
                                (cpu_ms / cpu_rem_work);
-            const double clamped = std::clamp(obs, 2.0, 200.0);
+            const double clamped = std::clamp(obs, 1.0, 200.0);
             stream_cost_ratio_ = 0.6 * stream_cost_ratio_ + 0.4 * clamped;
         }
     }
     if (!st.ok()) return st;
 
+    const float* host_h2d_src = (cpu_run_count > 0u) ? h_moe_cpu_f32_ : nullptr;
     for (std::size_t d = 1; d < n_devs; ++d) {
         if (dev_routes_[d].empty() && !dev_has_stream[d]) continue;
         auto& ps = peers_[d - 1];
@@ -2339,28 +2773,38 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
         if (!st.ok()) return st;
         st = hip_check(hipStreamSynchronize(ps.stream), "hipStreamSynchronize(peer)", __FILE__, __LINE__);
         if (!st.ok()) return st;
-        for (std::size_t i = 0; i < elem_th; ++i) {
-            h_moe_cpu_f32_[i] += ps.host_out_f32[i];
+        if (host_h2d_src == nullptr) {
+            host_h2d_src = ps.host_out_f32;
+        } else {
+            if (host_h2d_src != h_moe_cpu_f32_) {
+                std::memcpy(h_moe_cpu_f32_, host_h2d_src, elem_th * sizeof(float));
+                host_h2d_src = h_moe_cpu_f32_;
+            }
+            st = cpu_moe_->add_f32_inplace(h_moe_cpu_f32_, ps.host_out_f32, elem_th);
+            if (!st.ok()) return st;
         }
     }
 
     st = hip_check(hipSetDevice(ckpt_->devices()[0]), "hipSetDevice(0_merge)", __FILE__, __LINE__);
     if (!st.ok()) return st;
-    if (cpu_run_count > 0u || any_peer) {
-        st = hip_check(hipMemcpyAsync(d_moe_peer_f32_, h_moe_cpu_f32_,
+    if (host_h2d_src != nullptr) {
+        st = hip_check(hipMemcpyAsync(d_moe_peer_f32_, host_h2d_src,
                                       elem_th * sizeof(float), hipMemcpyHostToDevice,
                                       stream0_),
                        "hipMemcpyAsync(cpu_to_gpu0)", __FILE__, __LINE__);
         if (!st.ok()) return st;
-        st = launch_add_f32_inplace(d_moe_out_f32_, d_moe_peer_f32_, tokens * H, stream0_);
-        if (!st.ok()) return st;
     }
-
     if ((H & 7u) == 0u && c.hc_mult <= 8u) {
-        st = launch_add_moe_and_mhc_post(d_moe_out_f32_, d_sh_out_, cur_h, d_post_, d_comb_, alt_h,
-                                         tokens, c.hc_mult, H, stream0_);
+        st = launch_add_moe_peer_and_mhc_post(
+            d_moe_out_f32_,
+            host_h2d_src != nullptr ? static_cast<const void*>(d_moe_peer_f32_) : nullptr,
+            false, d_sh_out_, cur_h, d_post_, d_comb_, alt_h, tokens, c.hc_mult, H, stream0_);
         if (!st.ok()) return st;
     } else {
+        if (host_h2d_src != nullptr) {
+            st = launch_add_f32_inplace(d_moe_out_f32_, d_moe_peer_f32_, tokens * H, stream0_);
+            if (!st.ok()) return st;
+        }
         st = launch_add_bf16_f32_to_bf16(d_moe_out_f32_, d_sh_out_, d_sub_out_, tokens * H, stream0_);
         if (!st.ok()) return st;
         st = launch_mhc_post(d_sub_out_, cur_h, d_post_, d_comb_, alt_h, tokens, c.hc_mult, H, stream0_);
@@ -2884,8 +3328,10 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
         }
         st = launch_rope_tail(d_o_, count, NH, HD, RD, start_pos, 1u, true, rp, stream0_);
         if (!st.ok()) return st;
-        st = launch_act_quant_fp8_32_inplace(d_o_, count, NH * HD, stream0_);
-        if (!st.ok()) return st;
+        if (lw.wo_a.dtype != TensorDType::F8_E4M3) {
+            st = launch_act_quant_fp8_32_inplace(d_o_, count, NH * HD, stream0_);
+            if (!st.ok()) return st;
+        }
         st = launch_grouped_wo_a(lw.wo_a, d_o_, d_scratch_fp8_, d_scratch_scale_, d_oa_, count,
                                  c.o_groups, c.o_lora_rank, o_group_in, stream0_);
         if (!st.ok()) return st;
@@ -3525,15 +3971,21 @@ Status Executor::run_dspark_layer_moe(std::uint32_t mtp_idx, std::uint32_t token
                                           hipMemcpyHostToDevice, stream0_),
                            "hipMemcpyAsync(ds_cpu_moe2)", __FILE__, __LINE__);
             if (!st.ok()) return st;
-            st = launch_add_f32_inplace(d_moe_out_f32_, d_moe_peer_f32_,
-                                        static_cast<std::uint32_t>(elem_th), stream0_);
-            if (!st.ok()) return st;
         }
     }
 
     if ((H & 7u) == 0u && c.hc_mult <= 8u) {
-        return launch_add_moe_and_mhc_post(d_moe_out_f32_, d_sh_out_, cur_h, d_post_, d_comb_,
-                                           alt_h, tokens, c.hc_mult, H, stream0_);
+        const void* peer_ptr = (host_has_data && !dev_routes_[0].empty())
+                                   ? static_cast<const void*>(d_moe_peer_f32_)
+                                   : nullptr;
+        return launch_add_moe_peer_and_mhc_post(d_moe_out_f32_, peer_ptr, false, d_sh_out_, cur_h,
+                                                d_post_, d_comb_, alt_h, tokens, c.hc_mult, H,
+                                                stream0_);
+    }
+    if (host_has_data && !dev_routes_[0].empty()) {
+        st = launch_add_f32_inplace(d_moe_out_f32_, d_moe_peer_f32_,
+                                    static_cast<std::uint32_t>(elem_th), stream0_);
+        if (!st.ok()) return st;
     }
     st = launch_add_bf16_f32_to_bf16(d_moe_out_f32_, d_sh_out_, d_sub_out_,
                                      static_cast<std::uint32_t>(elem_th), stream0_);
@@ -3620,8 +4072,10 @@ Status Executor::run_dspark_draft(std::uint32_t cur_pos, std::uint32_t anchor_to
         if (!st.ok()) return st;
         st = launch_rope_tail(d_o_, B, NH, HD, RD, cur_pos, 1u, true, rp, stream0_);
         if (!st.ok()) return st;
-        st = launch_act_quant_fp8_32_inplace(d_o_, B, NH * HD, stream0_);
-        if (!st.ok()) return st;
+        if (lw.wo_a.dtype != TensorDType::F8_E4M3) {
+            st = launch_act_quant_fp8_32_inplace(d_o_, B, NH * HD, stream0_);
+            if (!st.ok()) return st;
+        }
         st = launch_grouped_wo_a(lw.wo_a, d_o_, d_scratch_fp8_, d_scratch_scale_, d_oa_, B,
                                  c.o_groups, c.o_lora_rank, o_group_in, stream0_);
         if (!st.ok()) return st;

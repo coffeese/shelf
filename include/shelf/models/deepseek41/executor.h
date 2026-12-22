@@ -117,6 +117,16 @@ struct PeerScratch {
     std::uint8_t* mid_scale = nullptr;
     float* out_f32 = nullptr;
     float* host_out_f32 = nullptr;
+    std::uint32_t* tok_idx = nullptr;
+    float* weights = nullptr;
+    GpuMxfp4ExpertDesc* meta_experts = nullptr;
+    GpuMxfp4Job* meta_jobs = nullptr;
+    std::uint32_t meta_expert_cap = 0;
+    std::uint32_t meta_job_cap = 0;
+    std::uint32_t* h_tok_idx = nullptr;
+    float* h_weights = nullptr;
+    GpuMxfp4ExpertDesc* h_meta_experts = nullptr;
+    GpuMxfp4Job* h_meta_jobs = nullptr;
 };
 
 class Executor {
@@ -137,6 +147,9 @@ class Executor {
                                                    bool has_engram,
                                                    std::uint32_t engram_hash_cols,
                                                    const ExecutorOptions& options) noexcept;
+
+    static std::size_t estimate_peer_vram_bytes(const Config& cfg,
+                                                const ExecutorOptions& options) noexcept;
 
     Status shutdown() noexcept;
     Status reset();
@@ -206,7 +219,8 @@ class Executor {
                          const std::uint16_t* cur_h, std::uint16_t* alt_h);
     Status run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t tokens, bool shared_fp8,
                               const std::uint16_t* cur_h, std::uint16_t* alt_h,
-                              std::chrono::steady_clock::time_point t_rs0);
+                              std::chrono::steady_clock::time_point t_rs0,
+                              bool async_x_d2h = false);
     Status emit_decode_pre_moe(std::uint32_t layer_idx, std::uint8_t*& shared_comp_kv,
                                std::uint8_t*& shared_idx_k, bool& has_candidates);
     Status emit_decode_shared(std::uint32_t layer_idx);
@@ -223,7 +237,10 @@ class Executor {
     std::unique_ptr<DynCacheState> dyn_cache_;
     std::unique_ptr<StreamPrefillState> stream_prefill_;
     hipStream_t stream0_ = nullptr;
+    hipStream_t d2h_stream_ = nullptr;
     hipEvent_t router_done_ev_ = nullptr;
+    hipEvent_t x_ready_ev_ = nullptr;
+    hipEvent_t x_d2h_done_ev_ = nullptr;
 
     std::uint8_t* ws_base_ = nullptr;
     std::size_t ws_cap_ = 0;
@@ -279,6 +296,13 @@ class Executor {
     std::uint16_t* d_ex_gate_ = nullptr;
     std::uint16_t* d_ex_up_ = nullptr;
     std::uint16_t* d_ex_mid_ = nullptr;
+    std::uint32_t* d_ex_tok_idx_ = nullptr;
+    float* d_ex_weights_ = nullptr;
+    GpuMxfp4ExpertDesc* d_ex_meta_experts_ = nullptr;
+    GpuMxfp4Job* d_ex_meta_jobs_ = nullptr;
+    std::uint32_t ex_meta_expert_cap_ = 0;
+    std::uint32_t ex_meta_job_cap_ = 0;
+    std::uint32_t ws_token_cap_ = 1u;
 
     std::uint8_t* d_scratch_fp8_ = nullptr;
     std::uint8_t* d_scratch_scale_ = nullptr;
@@ -325,6 +349,10 @@ class Executor {
     float* h_moe_cpu_f32_ = nullptr;
     std::uint32_t* h_decode_tok_ = nullptr;
     std::uint32_t* h_decode_pos_ = nullptr;
+    std::uint32_t* h_ex_tok_idx_ = nullptr;
+    float* h_ex_weights_ = nullptr;
+    GpuMxfp4ExpertDesc* h_ex_meta_experts_ = nullptr;
+    GpuMxfp4Job* h_ex_meta_jobs_ = nullptr;
     std::vector<std::vector<GpuMoeRoute>> dev_routes_;
     std::vector<CpuMoeRoute> cpu_routes_;
     std::vector<hipGraphExec_t> decode_pre_moe_graphs_;
@@ -336,7 +364,7 @@ class Executor {
     std::uint64_t stat_cpu_routes_ = 0;
     std::uint64_t stat_stream_routes_ = 0;
     std::uint64_t stat_cache_promotes_ = 0;
-    double stream_cost_ratio_ = 18.0;
+    double stream_cost_ratio_ = 56.0;
     double stat_engram_ms_ = 0.0;
     double prof_engram_gpu_ms_ = 0.0;
     double prof_mhc_ms_ = 0.0;
