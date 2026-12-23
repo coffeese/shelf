@@ -152,12 +152,22 @@ class DeepSeek41ServerTest(unittest.TestCase):
         opts = server.parse_args([
             "--model-dir", str(self.model_dir),
             "--gpu-moe-small-mode", "2",
+            "--gpu-moe-decode", "5",
+            "--gpu-moe-verify", "4",
+            "--prefix-cache-mode", "1",
+            "--sparse-opt", "1",
+            "--sampling-opt", "1",
             "--verify-async-d2h", "1",
             "--peer-sync-mode", "3",
         ])
         opts.compute = "/bin/shelf-compute"
         argv = server.build_compute_argv(opts)
         self.assertEqual(argv[argv.index("--gpu-moe-small-mode") + 1], "2")
+        self.assertEqual(argv[argv.index("--gpu-moe-decode") + 1], "5")
+        self.assertEqual(argv[argv.index("--gpu-moe-verify") + 1], "4")
+        self.assertEqual(argv[argv.index("--prefix-cache-mode") + 1], "1")
+        self.assertEqual(argv[argv.index("--sparse-opt") + 1], "1")
+        self.assertEqual(argv[argv.index("--sampling-opt") + 1], "1")
         self.assertEqual(argv[argv.index("--verify-async-d2h") + 1], "1")
         self.assertEqual(argv[argv.index("--peer-sync-mode") + 1], "3")
 
@@ -170,6 +180,11 @@ class DeepSeek41ServerTest(unittest.TestCase):
             )
             for args in (
                 ["--gpu-moe-small-mode", "1"],
+                ["--gpu-moe-decode", "5"],
+                ["--gpu-moe-verify", "4"],
+                ["--prefix-cache-mode", "1"],
+                ["--sparse-opt", "1"],
+                ["--sampling-opt", "1"],
                 ["--verify-async-d2h", "1"],
                 ["--peer-sync-mode", "1"],
             ):

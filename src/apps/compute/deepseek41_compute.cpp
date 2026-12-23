@@ -94,12 +94,18 @@ void print_usage(FILE* fp) {
         "  --gpu-argmax 0|1|2 (default 0)\n"
         "  --gpu-moe-small-mode 0|1|2 (default 0)\n"
         "  --gpu-moe-highprec 0|1|2|3|4|5 (default 0)\n"
+        "  --gpu-moe-decode 0|4|5 (default inherit highprec)\n"
+        "  --gpu-moe-verify 0|4|5 (default inherit highprec)\n"
+        "  --gpu-moe-q85-prefill 0|1|2 (default 0)\n"
         "  --verify-async-d2h 0|1 (default 0)\n"
         "  --peer-sync-mode 0|1|2|3 (default 0)\n"
         "  --lm-head-int8 0|1 (default 1)\n"
         "  --embed-on-host 0|1 (default 1)\n"
         "  --stream-prefill 0|1 (default 1)\n"
         "  --prefix-cache 0|1 (default 1)\n"
+        "  --prefix-cache-mode 0|1 (default 0)\n"
+        "  --sparse-opt 0|1 (default 0)\n"
+        "  --sampling-opt 0|1 (default 0)\n"
         "  --prefix-cache-checkpoints N|auto (default auto)\n"
         "  --ngram / --no-ngram (default on)\n"
         "  --ngram-drafts N (default 7)\n"
@@ -107,6 +113,9 @@ void print_usage(FILE* fp) {
         "  --dump-logits FILE\n"
         "  --eval-nll-json FILE\n"
         "  --eval-nll-out FILE\n"
+        "  --eval-nll-tail-mode prefill|decode|verify\n"
+        "  --eval-nll-prefix-tokens N\n"
+        "  --eval-nll-verify-width N (default 4)\n"
         "  --profile\n");
 }
 
@@ -568,6 +577,38 @@ int run_serve_stdio(Executor& exec, const Checkpoint& ckpt, bool prefix_cache_au
                     {"ngram_accepted", out.stats.ngram_accepted},
                 };
             }
+            if (exec.prefix_cache_enabled()) {
+                done_ev["prefix_cache_stats"] = {
+                    {"mode", exec.prefix_cache_mode()},
+                    {"search_ms", out.stats.prefix_search_ms},
+                    {"restore_ms", out.stats.prefix_restore_ms},
+                    {"save_hint_ms", out.stats.prefix_save_hint_ms},
+                    {"save_prompt_ms", out.stats.prefix_save_prompt_ms},
+                    {"save_final_ms", out.stats.prefix_save_final_ms},
+                    {"d2h_bytes", out.stats.prefix_d2h_bytes},
+                    {"h2d_bytes", out.stats.prefix_h2d_bytes},
+                    {"reused_rows", out.stats.prefix_reused_rows},
+                    {"saved_rows", out.stats.prefix_saved_rows},
+                    {"gpu_reused_rows", out.stats.prefix_gpu_reused_rows},
+                    {"save_count", out.stats.prefix_save_count},
+                    {"used_bytes", out.stats.prefix_used_bytes},
+                    {"logical_bytes", out.stats.prefix_logical_bytes},
+                    {"evictions", out.stats.prefix_evictions},
+                    {"entries", out.stats.prefix_entries},
+                    {"pages", out.stats.prefix_pages},
+                };
+            }
+            if (out.stats.sampling_cpu_ms > 0.0 || out.stats.sampling_q_reused > 0u ||
+                out.stats.sampling_rejects > 0u) {
+                done_ev["sampling_stats"] = {
+                    {"opt", exec.sampling_opt()},
+                    {"cpu_ms", out.stats.sampling_cpu_ms},
+                    {"q_reused", out.stats.sampling_q_reused},
+                    {"draft_logits_saved_bytes", out.stats.sampling_draft_logits_saved_bytes},
+                    {"reject_ops", out.stats.sampling_reject_ops},
+                    {"rejects", out.stats.sampling_rejects},
+                };
+            }
             emit_json(done_ev);
         } catch (const Json::exception& e) {
             emit_error(req_id, "invalid_argument", e.what());
@@ -590,6 +631,9 @@ int run_compute(int argc, char** argv) {
     std::string dump_dspark_profile_path;
     std::string eval_nll_json_path;
     std::string eval_nll_out_path;
+    std::uint32_t eval_nll_tail_mode = 0u;
+    std::uint32_t eval_nll_prefix_tokens = 0u;
+    std::uint32_t eval_nll_verify_width = 4u;
     LoadOptions load_opt{};
     ExecutorOptions exec_opt{};
     bool serve_mode = false;
@@ -771,6 +815,26 @@ int run_compute(int argc, char** argv) {
                 exec_opt.gpu_moe_highprec > 5u) {
                 return 2;
             }
+        } else if (arg == "--gpu-moe-decode") {
+            std::string_view v;
+            std::uint32_t m = 0u;
+            if (!need_val(v) || !parse_u32(v, m) || (m != 0u && m != 4u && m != 5u)) {
+                return 2;
+            }
+            exec_opt.gpu_moe_decode = static_cast<std::int32_t>(m);
+        } else if (arg == "--gpu-moe-verify") {
+            std::string_view v;
+            std::uint32_t m = 0u;
+            if (!need_val(v) || !parse_u32(v, m) || (m != 0u && m != 4u && m != 5u)) {
+                return 2;
+            }
+            exec_opt.gpu_moe_verify = static_cast<std::int32_t>(m);
+        } else if (arg == "--gpu-moe-q85-prefill") {
+            std::string_view v;
+            if (!need_val(v) || !parse_u32(v, exec_opt.gpu_moe_q85_prefill) ||
+                exec_opt.gpu_moe_q85_prefill > 2u) {
+                return 2;
+            }
         } else if (arg == "--verify-async-d2h") {
             std::string_view v;
             std::uint32_t flag = 0u;
@@ -812,6 +876,24 @@ int run_compute(int argc, char** argv) {
             std::uint32_t flag = 0u;
             if (!need_val(v) || !parse_u32(v, flag) || flag > 1u) return 2;
             exec_opt.enable_prefix_cache = (flag != 0u);
+        } else if (arg == "--prefix-cache-mode") {
+            std::string_view v;
+            if (!need_val(v) || !parse_u32(v, exec_opt.prefix_cache_mode) ||
+                exec_opt.prefix_cache_mode > 1u) {
+                return 2;
+            }
+        } else if (arg == "--sparse-opt") {
+            std::string_view v;
+            if (!need_val(v) || !parse_u32(v, exec_opt.sparse_opt) ||
+                exec_opt.sparse_opt > 1u) {
+                return 2;
+            }
+        } else if (arg == "--sampling-opt") {
+            std::string_view v;
+            if (!need_val(v) || !parse_u32(v, exec_opt.sampling_opt) ||
+                exec_opt.sampling_opt > 1u) {
+                return 2;
+            }
         } else if (arg == "--prefix-cache-checkpoints") {
             std::string_view v;
             if (!need_val(v)) return 2;
@@ -852,6 +934,22 @@ int run_compute(int argc, char** argv) {
             std::string_view v;
             if (!need_val(v)) return 2;
             eval_nll_out_path = std::string(v);
+        } else if (arg == "--eval-nll-tail-mode") {
+            std::string_view v;
+            if (!need_val(v)) return 2;
+            if (v == "prefill") eval_nll_tail_mode = 0u;
+            else if (v == "decode") eval_nll_tail_mode = 1u;
+            else if (v == "verify") eval_nll_tail_mode = 2u;
+            else return 2;
+        } else if (arg == "--eval-nll-prefix-tokens") {
+            std::string_view v;
+            if (!need_val(v) || !parse_u32(v, eval_nll_prefix_tokens)) return 2;
+        } else if (arg == "--eval-nll-verify-width") {
+            std::string_view v;
+            if (!need_val(v) || !parse_u32(v, eval_nll_verify_width) ||
+                eval_nll_verify_width < 2u || eval_nll_verify_width > 8u) {
+                return 2;
+            }
         } else if (arg == "--profile") {
             exec_opt.profile = true;
         } else {
@@ -1032,7 +1130,8 @@ int run_compute(int argc, char** argv) {
                 }
                 tids.push_back(static_cast<std::uint32_t>(tid));
             }
-            auto lp_res = exec.eval_logprobs(tids);
+            auto lp_res = exec.eval_logprobs_phased(tids, eval_nll_prefix_tokens,
+                                                    eval_nll_tail_mode, eval_nll_verify_width);
             if (!lp_res.ok()) {
                 std::fprintf(stderr, "deepseek41 eval_logprobs piece %zu failed: %s\n",
                              pi, lp_res.status().message().c_str());
@@ -1258,6 +1357,29 @@ int run_compute(int argc, char** argv) {
                              static_cast<unsigned long long>(stats.hp_seq_calls),
                              static_cast<unsigned long long>(stats.hp_grp_calls),
                              static_cast<unsigned long long>(stats.hp_q85_calls));
+                std::fprintf(stderr,
+                             "deepseek41 phase_moe: pf(fp8=%llu,hp4=%llu,hp5=%llu,fb=%llu) "
+                             "dec(fp8=%llu,hp4=%llu,hp5=%llu,fb=%llu) "
+                             "ver(fp8=%llu,hp4=%llu,hp5=%llu,fb=%llu) "
+                             "q85_wmma=%llu dev_hp=%llu,%llu,%llu\n",
+                             static_cast<unsigned long long>(stats.moe_phase_fp8_calls[0]),
+                             static_cast<unsigned long long>(stats.moe_phase_hp4_calls[0]),
+                             static_cast<unsigned long long>(stats.moe_phase_hp5_calls[0]),
+                             static_cast<unsigned long long>(stats.moe_phase_hp_fallback[0]),
+                             static_cast<unsigned long long>(stats.moe_phase_fp8_calls[1]),
+                             static_cast<unsigned long long>(stats.moe_phase_hp4_calls[1]),
+                             static_cast<unsigned long long>(stats.moe_phase_hp5_calls[1]),
+                             static_cast<unsigned long long>(stats.moe_phase_hp_fallback[1]),
+                             static_cast<unsigned long long>(stats.moe_phase_fp8_calls[2]),
+                             static_cast<unsigned long long>(stats.moe_phase_hp4_calls[2]),
+                             static_cast<unsigned long long>(stats.moe_phase_hp5_calls[2]),
+                             static_cast<unsigned long long>(stats.moe_phase_hp_fallback[2]),
+                             static_cast<unsigned long long>(stats.moe_phase_q85_wmma_calls[0] +
+                                                             stats.moe_phase_q85_wmma_calls[1] +
+                                                             stats.moe_phase_q85_wmma_calls[2]),
+                             static_cast<unsigned long long>(stats.moe_dev_hp_calls[0]),
+                             static_cast<unsigned long long>(stats.moe_dev_hp_calls[1]),
+                             static_cast<unsigned long long>(stats.moe_dev_hp_calls[2]));
                 std::fprintf(stderr, "deepseek41 verify_widths:");
                 for (std::uint32_t w = 1u; w <= 8u; ++w) {
                     if (stats.verify_w_rounds[w] > 0u) {
@@ -1269,6 +1391,19 @@ int run_compute(int argc, char** argv) {
                     }
                 }
                 std::fprintf(stderr, "\n");
+                std::fprintf(stderr,
+                             "deepseek41 attn_diag: score=%.1f(calls=%llu) cand=%.1f topk=%.1f(calls=%llu,large=%llu,avg_clen=%.0f) sparse_attn=%.1f\n",
+                             stats.prof_idx_score_ms,
+                             static_cast<unsigned long long>(stats.prof_idx_score_calls),
+                             stats.prof_idx_cand_ms,
+                             stats.prof_idx_topk_ms,
+                             static_cast<unsigned long long>(stats.prof_idx_topk_calls),
+                             static_cast<unsigned long long>(stats.prof_idx_topk_large),
+                             stats.prof_idx_topk_calls > 0u
+                                 ? (static_cast<double>(stats.prof_idx_comp_len_sum) /
+                                    static_cast<double>(stats.prof_idx_topk_calls))
+                                 : 0.0,
+                             stats.prof_sparse_attn_ms);
             }
         }
     }

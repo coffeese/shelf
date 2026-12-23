@@ -479,6 +479,145 @@ std::uint32_t sample_from_probs(const std::vector<float>& probs, std::mt19937_64
     return static_cast<std::uint32_t>(probs.size() - 1u);
 }
 
+}
+
+void build_filtered_sparse_dist(const float* logits, std::size_t vocab, float temperature,
+                                float top_p, float min_p, std::uint32_t top_k,
+                                SamplingScratch& scratch, SparseDist& out) {
+    out.probs.clear();
+    out.sample_idx = 0u;
+    out.sample_prob = 0.0f;
+    std::uint32_t best_idx = 0u;
+    float max_logit = -INFINITY;
+    for (std::size_t i = 0; i < vocab; ++i) {
+        const float v = logits[i];
+        if (std::isfinite(v) && v > max_logit) {
+            max_logit = v;
+            best_idx = static_cast<std::uint32_t>(i);
+        }
+    }
+    out.best_idx = best_idx;
+    if (!std::isfinite(max_logit) || temperature <= 0.0f) {
+        out.probs.push_back({best_idx, 1.0f});
+        return;
+    }
+    const float inv_t = 1.0f / temperature;
+    auto& cands = scratch.cands;
+    cands.clear();
+    if (top_k > 0u && top_k < vocab) {
+        cands.resize(vocab);
+        for (std::size_t i = 0; i < vocab; ++i) {
+            const float v = logits[i];
+            cands[i] = {std::isfinite(v) ? v : -INFINITY, static_cast<std::uint32_t>(i)};
+        }
+        std::nth_element(cands.begin(), cands.begin() + top_k, cands.end(),
+                         [](const SamplingScratch::Cand& a, const SamplingScratch::Cand& b) {
+                             return a.val > b.val || (a.val == b.val && a.idx < b.idx);
+                         });
+        cands.resize(top_k);
+        for (auto& c : cands) {
+            c.val = std::isfinite(c.val) ? std::exp((c.val - max_logit) * inv_t) : 0.0f;
+        }
+        if (min_p > 0.0f) {
+            cands.erase(std::remove_if(cands.begin(), cands.end(),
+                                       [min_p](const SamplingScratch::Cand& c) { return c.val < min_p; }),
+                        cands.end());
+        }
+    } else {
+        const float min_keep_logit =
+            (min_p > 0.0f) ? (max_logit + temperature * std::log(min_p)) : (max_logit - 24.0f * temperature);
+        if (cands.capacity() < 256u) cands.reserve(256u);
+        for (std::size_t i = 0; i < vocab; ++i) {
+            const float v = logits[i];
+            if (!std::isfinite(v) || v < min_keep_logit) continue;
+            const float p = std::exp((v - max_logit) * inv_t);
+            if (p > 0.0f) cands.push_back({p, static_cast<std::uint32_t>(i)});
+        }
+    }
+    if (cands.empty()) {
+        out.probs.push_back({best_idx, 1.0f});
+        return;
+    }
+    if (top_p < 1.0f && cands.size() > 1u) {
+        std::sort(cands.begin(), cands.end(),
+                  [](const SamplingScratch::Cand& a, const SamplingScratch::Cand& b) {
+                      return a.val > b.val || (a.val == b.val && a.idx < b.idx);
+                  });
+        double total = 0.0;
+        for (const auto& c : cands) total += static_cast<double>(c.val);
+        const double cutoff = static_cast<double>(top_p) * total;
+        double acc = 0.0;
+        std::size_t keep = 0u;
+        for (std::size_t i = 0; i < cands.size(); ++i) {
+            acc += static_cast<double>(cands[i].val);
+            keep = i + 1u;
+            if (acc >= cutoff) break;
+        }
+        cands.resize(keep);
+    }
+    double total = 0.0;
+    for (const auto& c : cands) total += static_cast<double>(c.val);
+    if (!(total > 0.0)) {
+        out.probs.push_back({best_idx, 1.0f});
+        return;
+    }
+    const double inv_total = 1.0 / total;
+    out.probs.reserve(cands.size());
+    for (const auto& c : cands) {
+        const float pr = static_cast<float>(static_cast<double>(c.val) * inv_total);
+        if (pr > 0.0f) out.probs.push_back({c.idx, pr});
+    }
+    if (out.probs.empty()) {
+        out.probs.push_back({best_idx, 1.0f});
+        return;
+    }
+    if (out.probs.size() > 1u) {
+        std::sort(out.probs.begin(), out.probs.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
+}
+
+std::uint32_t sample_from_sparse_probs(const std::vector<std::pair<std::uint32_t, float>>& probs,
+                                       std::uint32_t fallback_idx,
+                                       std::mt19937_64& rng) {
+    double total = 0.0;
+    for (const auto& kv : probs) total += static_cast<double>(kv.second);
+    if (!(total > 0.0)) return fallback_idx;
+    std::uniform_real_distribution<double> dist(0.0, total);
+    double r = dist(rng);
+    for (const auto& kv : probs) {
+        r -= static_cast<double>(kv.second);
+        if (r <= 0.0) return kv.first;
+    }
+    return probs.back().first;
+}
+
+bool build_sparse_residual_dist(const SparseDist& p_dist, const SparseDist& q_dist,
+                                SamplingScratch& scratch, double& out_sum) {
+    auto& r = scratch.resid;
+    r.clear();
+    out_sum = 0.0;
+    std::size_t ip = 0u;
+    std::size_t iq = 0u;
+    const std::size_t np = p_dist.probs.size();
+    const std::size_t nq = q_dist.probs.size();
+    while (ip < np) {
+        const std::uint32_t pid = p_dist.probs[ip].first;
+        const float pv = p_dist.probs[ip].second;
+        while (iq < nq && q_dist.probs[iq].first < pid) ++iq;
+        const float qv = (iq < nq && q_dist.probs[iq].first == pid) ? q_dist.probs[iq].second : 0.0f;
+        const float rv = pv - qv;
+        if (rv > 0.0f) {
+            r.push_back({pid, rv});
+            out_sum += static_cast<double>(rv);
+        }
+        ++ip;
+    }
+    return out_sum > 0.0;
+}
+
+namespace {
+
 Status launch_single_gpu_expert_routes(const DevMxfp4Expert& ex, const GpuMoeRoute* routes,
                                        std::size_t count, std::uint32_t hidden_size,
                                        std::uint32_t inter_size, float swiglu_limit,
@@ -530,7 +669,8 @@ Status launch_gpu_moe_routes(const LayerWeights& lw, std::size_t dev_slot,
                              std::uint32_t hidden_size, std::uint32_t inter_size,
                              float swiglu_limit, const std::uint8_t* x_fp8,
                              const std::uint8_t* x_scale, std::uint16_t* gate_bf16,
-                             std::uint16_t* up_bf16, std::uint8_t* mid_fp8,
+                             std::uint16_t* up_bf16, std::uint16_t* mid_bf16,
+                             std::uint8_t* mid_fp8,
                              std::uint8_t* mid_scale, float* out_f32,
                              std::uint32_t max_wmma_rows,
                              std::uint32_t* d_tok_idx, float* d_weights,
@@ -541,10 +681,15 @@ Status launch_gpu_moe_routes(const LayerWeights& lw, std::size_t dev_slot,
                              std::uint32_t gpu_moe_small_mode,
                              const std::uint16_t* x_bf16,
                              std::uint32_t gpu_moe_highprec,
+                             std::uint32_t gpu_moe_q85_prefill,
                              hipStream_t stream,
                              std::uint64_t* hp_seq_calls = nullptr,
                              std::uint64_t* hp_grp_calls = nullptr,
-                             std::uint64_t* hp_q85_calls = nullptr) {
+                             std::uint64_t* hp_q85_calls = nullptr,
+                             std::uint64_t* hp_fallback_calls = nullptr,
+                             std::uint64_t* fp8_calls = nullptr,
+                             std::uint64_t* dev_hp_calls = nullptr,
+                             std::uint64_t* q85_wmma_calls = nullptr) {
     if (routes.empty()) return Status::make_ok();
     auto align_up_256 = [](std::size_t v) -> std::size_t { return (v + 255u) & ~static_cast<std::size_t>(255u); };
     auto run_hp_seq = [&](std::uint32_t mode) -> Status {
@@ -573,6 +718,128 @@ Status launch_gpu_moe_routes(const LayerWeights& lw, std::size_t dev_slot,
         }
         return Status::make_ok();
     };
+    if (gpu_moe_highprec == 5u && gpu_moe_q85_prefill == 2u &&
+        tokens >= 8u && routes.size() >= 8u && max_wmma_rows >= 32u &&
+        x_bf16 != nullptr && x_fp8 != nullptr && mid_fp8 != nullptr &&
+        gate_bf16 != nullptr && up_bf16 != nullptr && mid_bf16 != nullptr &&
+        d_tok_idx != nullptr && d_weights != nullptr &&
+        d_experts != nullptr && d_jobs != nullptr &&
+        h_tok_idx_ring != nullptr && h_weights_ring != nullptr &&
+        h_experts_ring != nullptr && h_jobs_ring != nullptr &&
+        meta_expert_cap > 0u && meta_job_cap > 0u &&
+        hidden_size >= 128u && (hidden_size & 127u) == 0u &&
+        inter_size >= 128u && (inter_size & 127u) == 0u) {
+        const std::size_t mid_bf16_bytes =
+            static_cast<std::size_t>(max_wmma_rows) * inter_size * sizeof(std::uint16_t);
+        const std::size_t x_meta_bytes =
+            align_up_256(static_cast<std::size_t>(tokens) * (hidden_size >> 5) * sizeof(float));
+        const std::size_t m_meta_bytes =
+            align_up_256(static_cast<std::size_t>(max_wmma_rows) * (inter_size >> 5) * sizeof(float));
+        if (2u * x_meta_bytes + 2u * m_meta_bytes <= mid_bf16_bytes) {
+            std::uint8_t* meta_raw = reinterpret_cast<std::uint8_t*>(mid_bf16);
+            std::int8_t* x_q85_p = const_cast<std::int8_t*>(reinterpret_cast<const std::int8_t*>(x_fp8));
+            float* x_sc_p = reinterpret_cast<float*>(meta_raw);
+            std::int32_t* x_neg_p = reinterpret_cast<std::int32_t*>(meta_raw + x_meta_bytes);
+            std::int8_t* mid_q85_p = reinterpret_cast<std::int8_t*>(mid_fp8);
+            float* mid_sc_p = reinterpret_cast<float*>(meta_raw + 2u * x_meta_bytes);
+            std::int32_t* mid_neg_p = reinterpret_cast<std::int32_t*>(meta_raw + 2u * x_meta_bytes + m_meta_bytes);
+            Status qst = launch_act_quant_q85_32(x_bf16, x_q85_p, x_sc_p, x_neg_p,
+                                                 tokens, hidden_size, stream);
+            if (!qst.ok()) return qst;
+            if (q85_wmma_calls != nullptr) ++(*q85_wmma_calls);
+            if (hp_q85_calls != nullptr) ++(*hp_q85_calls);
+            if (dev_hp_calls != nullptr) ++(*dev_hp_calls);
+            std::sort(routes.begin(), routes.end(),
+                      [](const GpuMoeRoute& a, const GpuMoeRoute& b) {
+                          return a.local_expert != b.local_expert ? (a.local_expert < b.local_expert)
+                                                                  : (a.token < b.token);
+                      });
+            std::size_t idx = 0u;
+            std::uint32_t pass_idx = 0u;
+            while (idx < routes.size()) {
+                const std::uint32_t slot = pass_idx % kMetaHostSlots;
+                if (pass_idx >= kMetaHostSlots) {
+                    Status sync_st = hip_check(hipStreamSynchronize(stream), "hipStreamSynchronize(q85_wmma_meta)",
+                                               __FILE__, __LINE__);
+                    if (!sync_st.ok()) return sync_st;
+                }
+                std::uint32_t* h_tok_idx = h_tok_idx_ring + static_cast<std::size_t>(slot) * max_wmma_rows;
+                float* h_weights = h_weights_ring + static_cast<std::size_t>(slot) * max_wmma_rows;
+                GpuMxfp4ExpertDesc* h_experts =
+                    h_experts_ring + static_cast<std::size_t>(slot) * meta_expert_cap;
+                GpuMxfp4Job* h_jobs = h_jobs_ring + static_cast<std::size_t>(slot) * meta_job_cap;
+                std::uint32_t pass_rows = 0u;
+                std::uint32_t exp_cnt = 0u;
+                std::uint32_t job_cnt = 0u;
+                while (idx < routes.size() && exp_cnt < meta_expert_cap) {
+                    std::size_t j = idx + 1u;
+                    while (j < routes.size() && routes[j].local_expert == routes[idx].local_expert) ++j;
+                    const std::uint32_t full_cnt = static_cast<std::uint32_t>(j - idx);
+                    const std::uint32_t take_cnt = std::min(full_cnt, max_wmma_rows - pass_rows);
+                    if (take_cnt == 0u) break;
+                    const std::uint32_t need_jobs = (take_cnt + 31u) >> 5;
+                    if (job_cnt + need_jobs > meta_job_cap && exp_cnt > 0u) break;
+                    const std::uint32_t actual_cnt = std::min(take_cnt, (meta_job_cap - job_cnt) << 5);
+                    if (actual_cnt == 0u) break;
+                    const auto& ex = lw.gpu_experts[dev_slot][routes[idx].local_expert];
+                    GpuMxfp4ExpertDesc& desc = h_experts[exp_cnt];
+                    desc.w1_codes = ex.w1.codes;
+                    desc.w1_scales = ex.w1.scales;
+                    desc.w2_codes = ex.w2.codes;
+                    desc.w2_scales = ex.w2.scales;
+                    desc.w3_codes = ex.w3.codes;
+                    desc.w3_scales = ex.w3.scales;
+                    desc.row_begin = pass_rows;
+                    desc.row_end = pass_rows + actual_cnt;
+                    desc._pad0 = 0u;
+                    desc._pad1 = 0u;
+                    for (std::uint32_t k = 0u; k < actual_cnt; ++k) {
+                        h_tok_idx[pass_rows + k] = routes[idx + k].token;
+                        h_weights[pass_rows + k] = routes[idx + k].weight;
+                    }
+                    for (std::uint32_t m_off = 0u; m_off < actual_cnt; m_off += 32u) {
+                        h_jobs[job_cnt++] = GpuMxfp4Job{exp_cnt, m_off};
+                    }
+                    pass_rows += actual_cnt;
+                    ++exp_cnt;
+                    idx += actual_cnt;
+                    if (pass_rows >= max_wmma_rows || job_cnt >= meta_job_cap) break;
+                }
+                Status st = hip_check(
+                    hipMemcpyAsync(d_tok_idx, h_tok_idx,
+                                   static_cast<std::size_t>(pass_rows) * sizeof(std::uint32_t),
+                                   hipMemcpyHostToDevice, stream),
+                    "hipMemcpyAsync(q85_wmma_tok)", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(
+                    hipMemcpyAsync(d_weights, h_weights,
+                                   static_cast<std::size_t>(pass_rows) * sizeof(float),
+                                   hipMemcpyHostToDevice, stream),
+                    "hipMemcpyAsync(q85_wmma_wt)", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(
+                    hipMemcpyAsync(d_experts, h_experts,
+                                   static_cast<std::size_t>(exp_cnt) * sizeof(GpuMxfp4ExpertDesc),
+                                   hipMemcpyHostToDevice, stream),
+                    "hipMemcpyAsync(q85_wmma_exp)", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = hip_check(
+                    hipMemcpyAsync(d_jobs, h_jobs,
+                                   static_cast<std::size_t>(job_cnt) * sizeof(GpuMxfp4Job),
+                                   hipMemcpyHostToDevice, stream),
+                    "hipMemcpyAsync(q85_wmma_jobs)", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                st = launch_mxfp4_multi_expert_q85_wmma(
+                    d_experts, exp_cnt, d_jobs, job_cnt,
+                    x_q85_p, x_sc_p, x_neg_p, d_tok_idx, d_weights,
+                    gate_bf16, up_bf16, mid_q85_p, mid_sc_p, mid_neg_p,
+                    out_f32, pass_rows, hidden_size, inter_size, swiglu_limit, stream);
+                if (!st.ok()) return st;
+                ++pass_idx;
+            }
+            return Status::make_ok();
+        }
+    }
     if ((gpu_moe_highprec == 4u || gpu_moe_highprec == 5u) &&
         tokens <= 65535u && max_wmma_rows >= 2u &&
         gate_bf16 != nullptr && up_bf16 != nullptr && x_bf16 != nullptr) {
@@ -597,6 +864,25 @@ Status launch_gpu_moe_routes(const LayerWeights& lw, std::size_t dev_slot,
                 gate_bytes / (static_cast<std::size_t>(inter_size) * sizeof(float));
             max_batch_routes = std::min<std::size_t>(
                 {GpuExpertGroupBatch::kMaxRoutes, mid_cap_routes, tmp_cap_routes});
+        } else if (gpu_moe_q85_prefill == 1u && x_fp8 != nullptr && mid_bf16 != nullptr) {
+            const std::size_t mid_bf16_bytes =
+                static_cast<std::size_t>(max_wmma_rows) * inter_size * sizeof(std::uint16_t);
+            const std::size_t x_meta_bytes =
+                align_up_256(static_cast<std::size_t>(tokens) * (hidden_size >> 5) * sizeof(float));
+            const std::size_t max_mid_r = GpuExpertGroupBatch::kMaxRoutes;
+            const std::size_t m_meta_bytes =
+                align_up_256(max_mid_r * (inter_size >> 5) * sizeof(float));
+            if (2u * x_meta_bytes + 2u * m_meta_bytes <= mid_bf16_bytes &&
+                mid_fp8 != nullptr) {
+                std::uint8_t* meta_raw = reinterpret_cast<std::uint8_t*>(mid_bf16);
+                x_q85 = const_cast<std::int8_t*>(reinterpret_cast<const std::int8_t*>(x_fp8));
+                x_q_sc = reinterpret_cast<float*>(meta_raw);
+                x_q_neg = reinterpret_cast<std::int32_t*>(meta_raw + x_meta_bytes);
+                mid_q85 = reinterpret_cast<std::int8_t*>(mid_fp8);
+                mid_q_sc = reinterpret_cast<float*>(meta_raw + 2u * x_meta_bytes);
+                mid_q_neg = reinterpret_cast<std::int32_t*>(meta_raw + 2u * x_meta_bytes + m_meta_bytes);
+                max_batch_routes = std::min<std::size_t>(max_mid_r, tmp_cap_routes);
+            }
         } else {
             const std::size_t x_q_bytes = align_up_256(static_cast<std::size_t>(tokens) * hidden_size);
             const std::size_t x_meta_bytes =
@@ -622,10 +908,12 @@ Status launch_gpu_moe_routes(const LayerWeights& lw, std::size_t dev_slot,
             }
         }
         if (max_batch_routes == 0u) {
+            if (hp_fallback_calls != nullptr) ++(*hp_fallback_calls);
             return run_hp_seq(1u);
         }
         if (gpu_moe_highprec == 4u && hp_grp_calls != nullptr) ++(*hp_grp_calls);
         if (gpu_moe_highprec == 5u && hp_q85_calls != nullptr) ++(*hp_q85_calls);
+        if (dev_hp_calls != nullptr) ++(*dev_hp_calls);
         if (gpu_moe_highprec == 5u) {
             Status qst = launch_act_quant_q85_32(x_bf16, x_q85, x_q_sc, x_q_neg,
                                                  tokens, hidden_size, stream);
@@ -745,8 +1033,10 @@ Status launch_gpu_moe_routes(const LayerWeights& lw, std::size_t dev_slot,
     }
     if (gpu_moe_highprec > 0u && max_wmma_rows >= 2u && gate_bf16 != nullptr &&
         (gpu_moe_highprec == 3u || x_bf16 != nullptr)) {
+        if (dev_hp_calls != nullptr) ++(*dev_hp_calls);
         return run_hp_seq(gpu_moe_highprec);
     }
+    if (fp8_calls != nullptr) ++(*fp8_calls);
     if (tokens == 1u && routes.size() <= GpuExpertBatch::kMaxExperts) {
         GpuExpertBatch batch{};
         batch.count = static_cast<std::uint32_t>(routes.size());
@@ -1479,6 +1769,19 @@ Executor::Executor(Executor&& other) noexcept
       decode_shared_graphs_(std::move(other.decode_shared_graphs_)),
       decode_graphs_captured_(other.decode_graphs_captured_),
       pos_(other.pos_),
+      gpu_tokens_(std::move(other.gpu_tokens_)),
+      gpu_kv_valid_len_(other.gpu_kv_valid_len_),
+      gpu_kv_clean_(other.gpu_kv_clean_),
+      gpu_kv_gen_(other.gpu_kv_gen_),
+      stat_prefix_save_hint_ms_(other.stat_prefix_save_hint_ms_),
+      stat_prefix_save_prompt_ms_(other.stat_prefix_save_prompt_ms_),
+      stat_prefix_save_final_ms_(other.stat_prefix_save_final_ms_),
+      stat_prefix_d2h_bytes_(other.stat_prefix_d2h_bytes_),
+      stat_prefix_h2d_bytes_(other.stat_prefix_h2d_bytes_),
+      stat_prefix_reused_rows_(other.stat_prefix_reused_rows_),
+      stat_prefix_saved_rows_(other.stat_prefix_saved_rows_),
+      stat_prefix_gpu_reused_rows_(other.stat_prefix_gpu_reused_rows_),
+      stat_prefix_save_count_(other.stat_prefix_save_count_),
       stat_gpu_routes_(other.stat_gpu_routes_),
       stat_gpu_dev_routes_(std::move(other.stat_gpu_dev_routes_)),
       stat_cpu_routes_(other.stat_cpu_routes_),
@@ -1560,6 +1863,12 @@ Executor::Executor(Executor&& other) noexcept
     std::memcpy(stat_verify_w_committed_, other.stat_verify_w_committed_, sizeof(stat_verify_w_committed_));
     std::memcpy(stat_verify_w_ms_, other.stat_verify_w_ms_, sizeof(stat_verify_w_ms_));
     std::memcpy(stat_moe_group_tok_hist_, other.stat_moe_group_tok_hist_, sizeof(stat_moe_group_tok_hist_));
+    std::memcpy(stat_moe_phase_fp8_calls_, other.stat_moe_phase_fp8_calls_, sizeof(stat_moe_phase_fp8_calls_));
+    std::memcpy(stat_moe_phase_hp4_calls_, other.stat_moe_phase_hp4_calls_, sizeof(stat_moe_phase_hp4_calls_));
+    std::memcpy(stat_moe_phase_hp5_calls_, other.stat_moe_phase_hp5_calls_, sizeof(stat_moe_phase_hp5_calls_));
+    std::memcpy(stat_moe_phase_hp_fallback_, other.stat_moe_phase_hp_fallback_, sizeof(stat_moe_phase_hp_fallback_));
+    std::memcpy(stat_moe_phase_q85_wmma_calls_, other.stat_moe_phase_q85_wmma_calls_, sizeof(stat_moe_phase_q85_wmma_calls_));
+    std::memcpy(stat_moe_dev_hp_calls_, other.stat_moe_dev_hp_calls_, sizeof(stat_moe_dev_hp_calls_));
     std::memcpy(stat_dspark_len_hist_, other.stat_dspark_len_hist_, sizeof(stat_dspark_len_hist_));
     std::memcpy(stat_dspark_conf_stop_hist_, other.stat_dspark_conf_stop_hist_, sizeof(stat_dspark_conf_stop_hist_));
     std::memcpy(stat_dspark_pos_proposed_, other.stat_dspark_pos_proposed_, sizeof(stat_dspark_pos_proposed_));
@@ -2378,6 +2687,19 @@ Status Executor::reset() {
     }
     drain_dynamic_cache();
     pos_ = 0u;
+    gpu_tokens_.clear();
+    gpu_kv_valid_len_ = 0u;
+    gpu_kv_clean_ = true;
+    ++gpu_kv_gen_;
+    stat_prefix_save_hint_ms_ = 0.0;
+    stat_prefix_save_prompt_ms_ = 0.0;
+    stat_prefix_save_final_ms_ = 0.0;
+    stat_prefix_d2h_bytes_ = 0u;
+    stat_prefix_h2d_bytes_ = 0u;
+    stat_prefix_reused_rows_ = 0u;
+    stat_prefix_saved_rows_ = 0u;
+    stat_prefix_gpu_reused_rows_ = 0u;
+    stat_prefix_save_count_ = 0u;
     stat_gpu_routes_ = 0u;
     std::fill(stat_gpu_dev_routes_.begin(), stat_gpu_dev_routes_.end(), 0u);
     stat_cpu_routes_ = 0u;
@@ -2421,12 +2743,26 @@ Status Executor::reset() {
     stat_hp_seq_calls_ = 0;
     stat_hp_grp_calls_ = 0;
     stat_hp_q85_calls_ = 0;
+    std::memset(stat_moe_phase_fp8_calls_, 0, sizeof(stat_moe_phase_fp8_calls_));
+    std::memset(stat_moe_phase_hp4_calls_, 0, sizeof(stat_moe_phase_hp4_calls_));
+    std::memset(stat_moe_phase_hp5_calls_, 0, sizeof(stat_moe_phase_hp5_calls_));
+    std::memset(stat_moe_phase_hp_fallback_, 0, sizeof(stat_moe_phase_hp_fallback_));
+    std::memset(stat_moe_phase_q85_wmma_calls_, 0, sizeof(stat_moe_phase_q85_wmma_calls_));
+    std::memset(stat_moe_dev_hp_calls_, 0, sizeof(stat_moe_dev_hp_calls_));
     prof_verify_mhc_ms_ = 0.0;
     prof_verify_attn_ms_ = 0.0;
     prof_verify_router_ms_ = 0.0;
     prof_verify_moe_cpu_ms_ = 0.0;
     prof_verify_moe_gpu_ms_ = 0.0;
     prof_verify_head_ms_ = 0.0;
+    prof_idx_score_ms_ = 0.0;
+    prof_idx_cand_ms_ = 0.0;
+    prof_idx_topk_ms_ = 0.0;
+    prof_sparse_attn_ms_ = 0.0;
+    prof_idx_score_calls_ = 0u;
+    prof_idx_topk_calls_ = 0u;
+    prof_idx_topk_large_ = 0u;
+    prof_idx_comp_len_sum_ = 0u;
     stat_spec_rounds_ = 0;
     stat_spec_proposed_ = 0;
     stat_spec_accepted_ = 0;
@@ -2962,6 +3298,15 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
     const std::size_t n_devs = ckpt_->devices().size();
     const bool is_prefill_step = (moe_phase == MoePhase::Prefill);
     const bool is_verify_step = (moe_phase == MoePhase::Verify);
+    const std::size_t phase_idx = static_cast<std::size_t>(moe_phase) < 3u
+                                      ? static_cast<std::size_t>(moe_phase)
+                                      : 0u;
+    const std::uint32_t eff_moe_mode =
+        (moe_phase == MoePhase::Decode && opt_.gpu_moe_decode >= 0)
+            ? static_cast<std::uint32_t>(opt_.gpu_moe_decode)
+            : ((moe_phase == MoePhase::Verify && opt_.gpu_moe_verify >= 0)
+                   ? static_cast<std::uint32_t>(opt_.gpu_moe_verify)
+                   : opt_.gpu_moe_highprec);
     const bool eff_verify_prelaunch =
         (opt_.peer_sync_mode == 3u && is_verify_step && tokens >= 2u && tokens <= 8u &&
          n_devs > 1u && !async_x_d2h);
@@ -3218,15 +3563,22 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
         }
         if (has_res) {
             st = launch_gpu_moe_routes(lw, d, dev_routes_[d], tokens, H, I, c.swiglu_limit,
-                                       ps.x_fp8, ps.x_scale, ps.gate_bf16, ps.up_bf16,
+                                       ps.x_fp8, ps.x_scale, ps.gate_bf16, ps.up_bf16, ps.mid_bf16,
                                        ps.mid_fp8, ps.mid_scale, ps.out_f32, ws_token_cap_,
                                        ps.tok_idx, ps.weights, ps.meta_experts, ps.meta_jobs,
                                        ps.h_tok_idx, ps.h_weights, ps.h_meta_experts, ps.h_meta_jobs,
                                        ps.meta_expert_cap, ps.meta_job_cap,
                                        opt_.gpu_moe_small_mode, ps.x_bf16,
-                                       opt_.gpu_moe_highprec, ps.stream,
-                                       &stat_hp_seq_calls_, &stat_hp_grp_calls_,
-                                       &stat_hp_q85_calls_);
+                                       eff_moe_mode, opt_.gpu_moe_q85_prefill, ps.stream,
+                                       &stat_hp_seq_calls_,
+                                       eff_moe_mode == 4u ? &stat_moe_phase_hp4_calls_[phase_idx]
+                                                          : &stat_hp_grp_calls_,
+                                       eff_moe_mode == 5u ? &stat_moe_phase_hp5_calls_[phase_idx]
+                                                          : &stat_hp_q85_calls_,
+                                       &stat_moe_phase_hp_fallback_[phase_idx],
+                                       &stat_moe_phase_fp8_calls_[phase_idx],
+                                       d < 4u ? &stat_moe_dev_hp_calls_[d] : nullptr,
+                                       &stat_moe_phase_q85_wmma_calls_[phase_idx]);
             if (!st.ok()) return st;
         }
         if (!has_str) {
@@ -3280,16 +3632,23 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
                 }
             }
             st = launch_gpu_moe_routes(lw, 0u, dev_routes_[0], tokens, H, I, c.swiglu_limit,
-                                       d_scratch_fp8_, d_scratch_scale_, d_ex_gate_, d_ex_up_,
+                                       d_scratch_fp8_, d_scratch_scale_, d_ex_gate_, d_ex_up_, d_ex_mid_,
                                        mid_fp8_buf, mid_sc_buf, d_moe_out_f32_, ws_token_cap_,
                                        d_ex_tok_idx_, d_ex_weights_, d_ex_meta_experts_,
                                        d_ex_meta_jobs_, h_ex_tok_idx_, h_ex_weights_,
                                        h_ex_meta_experts_, h_ex_meta_jobs_,
                                        ex_meta_expert_cap_, ex_meta_job_cap_,
                                        opt_.gpu_moe_small_mode, d_x_,
-                                       opt_.gpu_moe_highprec, stream0_,
-                                       &stat_hp_seq_calls_, &stat_hp_grp_calls_,
-                                       &stat_hp_q85_calls_);
+                                       eff_moe_mode, opt_.gpu_moe_q85_prefill, stream0_,
+                                       &stat_hp_seq_calls_,
+                                       eff_moe_mode == 4u ? &stat_moe_phase_hp4_calls_[phase_idx]
+                                                          : &stat_hp_grp_calls_,
+                                       eff_moe_mode == 5u ? &stat_moe_phase_hp5_calls_[phase_idx]
+                                                          : &stat_hp_q85_calls_,
+                                       &stat_moe_phase_hp_fallback_[phase_idx],
+                                       &stat_moe_phase_fp8_calls_[phase_idx],
+                                       &stat_moe_dev_hp_calls_[0],
+                                       &stat_moe_phase_q85_wmma_calls_[phase_idx]);
             if (!st.ok()) return st;
         }
     }
@@ -3536,6 +3895,12 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
     const std::uint32_t RD = c.qk_rope_head_dim;
     const std::uint32_t o_group_in = (NH * HD) / c.o_groups;
     const std::uint32_t start_pos = pos_;
+    if (verify_mode) {
+        if (gpu_kv_clean_ && gpu_kv_valid_len_ > start_pos) {
+            gpu_kv_valid_len_ = start_pos;
+            if (gpu_tokens_.size() > start_pos) gpu_tokens_.resize(start_pos);
+        }
+    }
     const bool prefill_direct = (start_pos == 0u && !verify_mode);
     const bool split_win = verify_mode || (!prefill_direct && count > 1u);
     const std::uint32_t n_targets = static_cast<std::uint32_t>(c.dspark_target_layer_ids.size());
@@ -3936,11 +4301,21 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
                         const std::uint16_t* iw_tile = d_iw_ + static_cast<std::size_t>(tb) * c.index_n_heads;
                         const std::uint32_t* cand_in =
                             uses_cand ? (d_cand_mask_ + static_cast<std::size_t>(tb) * cand_words_stride_) : nullptr;
+                        hipEvent_t pe0 = nullptr, pe1 = nullptr, pe2 = nullptr, pe3 = nullptr;
+                        if (opt_.profile) {
+                            (void)hipEventCreate(&pe0);
+                            (void)hipEventCreate(&pe1);
+                            (void)hipEventCreate(&pe2);
+                            (void)hipEventCreate(&pe3);
+                            (void)hipEventRecord(pe0, stream0_);
+                        }
                         st = launch_index_score(iq_tile, shared_idx_k, kv_v41_, idx_k_row_bytes_, iw_tile,
                                                 cand_in, cand_blk, cand_words_stride_, d_idx_scores_,
                                                 b_toks, start_pos + tb, ratio, comp_len,
-                                                c.index_n_heads, c.index_head_dim, stream0_);
+                                                c.index_n_heads, c.index_head_dim, stream0_, nullptr,
+                                                opt_.sparse_opt != 0u);
                         if (!st.ok()) return st;
+                        if (opt_.profile) (void)hipEventRecord(pe1, stream0_);
                         if (is_cand_src) {
                             std::uint32_t* cand_out =
                                 d_cand_mask_ + static_cast<std::size_t>(tb) * cand_words_stride_;
@@ -3949,11 +4324,32 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
                                                                 cand_blk, c.candidate_topk_blocks, stream0_);
                             if (!st.ok()) return st;
                         }
+                        if (opt_.profile) (void)hipEventRecord(pe2, stream0_);
                         std::int32_t* topk_tile =
                             d_topk_idxs_ + static_cast<std::size_t>(tb) * shared_comp_topk;
                         st = launch_index_topk(d_idx_scores_, topk_tile, b_toks, start_pos + tb, ratio,
-                                               comp_len, shared_comp_topk, shared_comp_offset, stream0_);
+                                               comp_len, shared_comp_topk, shared_comp_offset, stream0_, nullptr,
+                                               opt_.sparse_opt != 0u);
                         if (!st.ok()) return st;
+                        if (opt_.profile) {
+                            (void)hipEventRecord(pe3, stream0_);
+                            (void)hipEventSynchronize(pe3);
+                            float ms0 = 0.0f, ms1 = 0.0f, ms2 = 0.0f;
+                            (void)hipEventElapsedTime(&ms0, pe0, pe1);
+                            (void)hipEventElapsedTime(&ms1, pe1, pe2);
+                            (void)hipEventElapsedTime(&ms2, pe2, pe3);
+                            prof_idx_score_ms_ += static_cast<double>(ms0);
+                            prof_idx_cand_ms_ += static_cast<double>(ms1);
+                            prof_idx_topk_ms_ += static_cast<double>(ms2);
+                            ++prof_idx_score_calls_;
+                            ++prof_idx_topk_calls_;
+                            if (comp_len > 8192u) ++prof_idx_topk_large_;
+                            prof_idx_comp_len_sum_ += comp_len;
+                            (void)hipEventDestroy(pe0);
+                            (void)hipEventDestroy(pe1);
+                            (void)hipEventDestroy(pe2);
+                            (void)hipEventDestroy(pe3);
+                        }
                     }
                     if (is_cand_src) has_candidates = true;
                     shared_topk_idxs = d_topk_idxs_;
@@ -3987,6 +4383,12 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
             }
         }
 
+        hipEvent_t sa0 = nullptr, sa1 = nullptr;
+        if (opt_.profile) {
+            (void)hipEventCreate(&sa0);
+            (void)hipEventCreate(&sa1);
+            (void)hipEventRecord(sa0, stream0_);
+        }
         if (kv_v41_) {
             st = launch_sparse_attn_v41(d_q_, win_ptr, win_row_bytes_,
                                         ratio > 0u ? shared_comp_kv : nullptr, comp_row_bytes_,
@@ -3996,6 +4398,15 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
                                         ratio > 0u ? shared_comp_offset : 0u, NH, HD, stream0_,
                                         nullptr, 0u, split_win ? d_kv_packed_ : nullptr, false);
             if (!st.ok()) return st;
+            if (opt_.profile) {
+                (void)hipEventRecord(sa1, stream0_);
+                (void)hipEventSynchronize(sa1);
+                float msa = 0.0f;
+                (void)hipEventElapsedTime(&msa, sa0, sa1);
+                prof_sparse_attn_ms_ += static_cast<double>(msa);
+                (void)hipEventDestroy(sa0);
+                (void)hipEventDestroy(sa1);
+            }
             if (!verify_mode && split_win) {
                 st = launch_window_kv_store_bytes(d_kv_packed_, d_win_kv_[l], count, start_pos,
                                                   c.sliding_window, win_row_bytes_, stream0_);
@@ -4010,6 +4421,15 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
                                     ratio > 0u ? shared_comp_offset : 0u, NH, HD, stream0_,
                                     nullptr, 0u, split_win ? d_kv_ : nullptr, false);
             if (!st.ok()) return st;
+            if (opt_.profile) {
+                (void)hipEventRecord(sa1, stream0_);
+                (void)hipEventSynchronize(sa1);
+                float msa = 0.0f;
+                (void)hipEventElapsedTime(&msa, sa0, sa1);
+                prof_sparse_attn_ms_ += static_cast<double>(msa);
+                (void)hipEventDestroy(sa0);
+                (void)hipEventDestroy(sa1);
+            }
             if (!verify_mode && split_win) {
                 st = launch_window_kv_store(d_kv_, reinterpret_cast<std::uint16_t*>(d_win_kv_[l]),
                                             count, start_pos, c.sliding_window, HD, stream0_);
@@ -4066,6 +4486,12 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
         (void)ckpt_->engram().wait_prefetch();
     }
     if (!verify_mode) {
+        if (gpu_kv_clean_ && gpu_kv_valid_len_ == start_pos) {
+            gpu_tokens_.insert(gpu_tokens_.end(), token_ids, token_ids + count);
+            gpu_kv_valid_len_ = start_pos + count;
+        } else {
+            gpu_kv_clean_ = false;
+        }
         pos_ += count;
     }
 
@@ -4295,12 +4721,26 @@ Status Executor::restore_prefix_checkpoint(const PrefixCheckpoint& cp) {
     stat_hp_seq_calls_ = 0u;
     stat_hp_grp_calls_ = 0u;
     stat_hp_q85_calls_ = 0u;
+    std::memset(stat_moe_phase_fp8_calls_, 0, sizeof(stat_moe_phase_fp8_calls_));
+    std::memset(stat_moe_phase_hp4_calls_, 0, sizeof(stat_moe_phase_hp4_calls_));
+    std::memset(stat_moe_phase_hp5_calls_, 0, sizeof(stat_moe_phase_hp5_calls_));
+    std::memset(stat_moe_phase_hp_fallback_, 0, sizeof(stat_moe_phase_hp_fallback_));
+    std::memset(stat_moe_phase_q85_wmma_calls_, 0, sizeof(stat_moe_phase_q85_wmma_calls_));
+    std::memset(stat_moe_dev_hp_calls_, 0, sizeof(stat_moe_dev_hp_calls_));
     prof_verify_mhc_ms_ = 0.0;
     prof_verify_attn_ms_ = 0.0;
     prof_verify_router_ms_ = 0.0;
     prof_verify_moe_cpu_ms_ = 0.0;
     prof_verify_moe_gpu_ms_ = 0.0;
     prof_verify_head_ms_ = 0.0;
+    prof_idx_score_ms_ = 0.0;
+    prof_idx_cand_ms_ = 0.0;
+    prof_idx_topk_ms_ = 0.0;
+    prof_sparse_attn_ms_ = 0.0;
+    prof_idx_score_calls_ = 0u;
+    prof_idx_topk_calls_ = 0u;
+    prof_idx_topk_large_ = 0u;
+    prof_idx_comp_len_sum_ = 0u;
     stat_spec_rounds_ = 0u;
     stat_spec_proposed_ = 0u;
     stat_spec_accepted_ = 0u;
@@ -4328,13 +4768,28 @@ Status Executor::restore_prefix_checkpoint(const PrefixCheckpoint& cp) {
     stat_ngram_dspark_skipped_ = 0u;
     stat_ngram_proposed_ = 0u;
     stat_ngram_accepted_ = 0u;
+    stat_prefix_save_hint_ms_ = 0.0;
+    stat_prefix_save_prompt_ms_ = 0.0;
+    stat_prefix_save_final_ms_ = 0.0;
+    stat_prefix_d2h_bytes_ = 0u;
+    stat_prefix_h2d_bytes_ = 0u;
+    stat_prefix_reused_rows_ = 0u;
+    stat_prefix_saved_rows_ = 0u;
+    stat_prefix_gpu_reused_rows_ = 0u;
+    stat_prefix_save_count_ = 0u;
 
     if (cp.kv_packed_v41 != kv_v41_) {
+        gpu_kv_clean_ = false;
         return Status::invalid_argument("deepseek41: prefix cache kv packing mismatch", __FILE__, __LINE__);
     }
     const auto& c = ckpt_->config();
     const std::uint32_t len = static_cast<std::uint32_t>(cp.tokens.size());
     const std::uint32_t n_layers = ckpt_->active_layers();
+    if (cp.n_layers != n_layers || cp.sliding_window != c.sliding_window ||
+        cp.head_dim != c.head_dim || cp.index_head_dim != c.index_head_dim) {
+        gpu_kv_clean_ = false;
+        return Status::invalid_argument("deepseek41: prefix cache geometry mismatch", __FILE__, __LINE__);
+    }
     const std::uint32_t win_rows = std::min(len, c.sliding_window);
     const std::size_t win_bytes_per_l = static_cast<std::size_t>(win_rows) * win_row_bytes_;
 
@@ -4343,53 +4798,177 @@ Status Executor::restore_prefix_checkpoint(const PrefixCheckpoint& cp) {
         ckpt_->engram().reset_io_stats();
     }
 
+    const bool use_paged = (opt_.prefix_cache_mode == 1u && cp.paged);
+    std::uint32_t common_gpu_len = 0u;
+    if (use_paged && gpu_kv_clean_) {
+        const std::uint32_t lim = std::min({len, gpu_kv_valid_len_, static_cast<std::uint32_t>(gpu_tokens_.size())});
+        while (common_gpu_len < lim && gpu_tokens_[common_gpu_len] == cp.tokens[common_gpu_len]) {
+            ++common_gpu_len;
+        }
+    }
+    const bool reuse_gpu_kv = (use_paged && common_gpu_len > 0u);
+
     Status st = hip_check(hipSetDevice(ckpt_->devices()[0]), "hipSetDevice", __FILE__, __LINE__);
-    if (!st.ok()) return st;
+    if (!st.ok()) {
+        gpu_kv_clean_ = false;
+        return st;
+    }
     if (dspark_buf_base_ != nullptr) {
         st = hip_check(hipMemsetAsync(dspark_buf_base_, 0, dspark_buf_cap_, stream0_),
                        "hipMemsetAsync(dspark_restore)", __FILE__, __LINE__);
-        if (!st.ok()) return st;
+        if (!st.ok()) {
+            gpu_kv_clean_ = false;
+            return st;
+        }
     }
-    st = hip_check(hipMemsetAsync(kv_base_, 0, kv_cap_, stream0_), "hipMemsetAsync(kv_restore)",
-                   __FILE__, __LINE__);
-    if (!st.ok()) return st;
+    if (!reuse_gpu_kv) {
+        st = hip_check(hipMemsetAsync(kv_base_, 0, kv_cap_, stream0_), "hipMemsetAsync(kv_restore)",
+                       __FILE__, __LINE__);
+        if (!st.ok()) {
+            gpu_kv_clean_ = false;
+            return st;
+        }
+    }
 
     for (std::uint32_t l = 0; l < n_layers; ++l) {
         if (win_bytes_per_l > 0u) {
             st = hip_check(hipMemcpyAsync(d_win_kv_[l], cp.win_kv.data() + static_cast<std::size_t>(l) * win_bytes_per_l,
                                           win_bytes_per_l, hipMemcpyHostToDevice, stream0_),
                            "hipMemcpyAsync(win_kv_restore)", __FILE__, __LINE__);
-            if (!st.ok()) return st;
+            if (!st.ok()) {
+                gpu_kv_clean_ = false;
+                return st;
+            }
+            stat_prefix_h2d_bytes_ += win_bytes_per_l;
         }
     }
+    auto restore_paged_rows = [&](std::uint8_t* dst_base,
+                                  std::uint32_t row_bytes,
+                                  std::uint32_t page_rows,
+                                  std::uint32_t total_rows,
+                                  std::uint32_t skip_rows,
+                                  const std::vector<std::shared_ptr<const KvPage>>& pages,
+                                  const std::vector<std::uint8_t>& tail) -> Status {
+        if (skip_rows >= total_rows) {
+            stat_prefix_gpu_reused_rows_ += total_rows;
+            return Status::make_ok();
+        }
+        stat_prefix_gpu_reused_rows_ += skip_rows;
+        if (page_rows == 0u || row_bytes == 0u) return Status::make_ok();
+        const std::uint32_t full_pages = total_rows / page_rows;
+        const std::uint32_t start_page = skip_rows / page_rows;
+        for (std::uint32_t pi = start_page; pi < full_pages; ++pi) {
+            const std::uint32_t p_begin = pi * page_rows;
+            const std::uint32_t row_lo = std::max(skip_rows, p_begin);
+            const std::uint32_t off_rows = row_lo - p_begin;
+            const std::uint32_t copy_rows = page_rows - off_rows;
+            const std::size_t bytes = static_cast<std::size_t>(copy_rows) * row_bytes;
+            const std::size_t src_off = static_cast<std::size_t>(off_rows) * row_bytes;
+            const std::size_t dst_off = static_cast<std::size_t>(row_lo) * row_bytes;
+            if (pi >= pages.size() || pages[pi] == nullptr ||
+                pages[pi]->data.size() < src_off + bytes) {
+                return Status::invalid_argument("deepseek41: prefix cache page truncated", __FILE__, __LINE__);
+            }
+            Status pst = hip_check(
+                hipMemcpyAsync(dst_base + dst_off, pages[pi]->data.data() + src_off,
+                               bytes, hipMemcpyHostToDevice, stream0_),
+                "hipMemcpyAsync(paged_kv_restore)", __FILE__, __LINE__);
+            if (!pst.ok()) return pst;
+            stat_prefix_h2d_bytes_ += bytes;
+        }
+        const std::uint32_t tail_begin = full_pages * page_rows;
+        if (total_rows > tail_begin) {
+            const std::uint32_t row_lo = std::max(skip_rows, tail_begin);
+            const std::uint32_t off_rows = row_lo - tail_begin;
+            const std::uint32_t copy_rows = total_rows - row_lo;
+            const std::size_t bytes = static_cast<std::size_t>(copy_rows) * row_bytes;
+            const std::size_t src_off = static_cast<std::size_t>(off_rows) * row_bytes;
+            const std::size_t dst_off = static_cast<std::size_t>(row_lo) * row_bytes;
+            if (tail.size() < src_off + bytes) {
+                return Status::invalid_argument("deepseek41: prefix cache tail truncated", __FILE__, __LINE__);
+            }
+            Status pst = hip_check(
+                hipMemcpyAsync(dst_base + dst_off, tail.data() + src_off,
+                               bytes, hipMemcpyHostToDevice, stream0_),
+                "hipMemcpyAsync(paged_kv_tail_restore)", __FILE__, __LINE__);
+            if (!pst.ok()) return pst;
+            stat_prefix_h2d_bytes_ += bytes;
+        }
+        return Status::make_ok();
+    };
     for (const auto& src : cp.kv_sources) {
         const std::uint32_t l = src.layer_id;
         if (l >= n_layers) continue;
-        if (!src.comp_kv.empty() && d_comp_kv_cache_[l] != nullptr) {
-            st = hip_check(hipMemcpyAsync(d_comp_kv_cache_[l], src.comp_kv.data(),
-                                          src.comp_kv.size(), hipMemcpyHostToDevice, stream0_),
-                           "hipMemcpyAsync(comp_kv_cache_restore)", __FILE__, __LINE__);
-            if (!st.ok()) return st;
+        if (src.ratio != c.compress_ratios[l]) {
+            gpu_kv_clean_ = false;
+            return Status::invalid_argument("deepseek41: prefix cache ratio mismatch", __FILE__, __LINE__);
         }
-        if (!src.idx_k.empty() && d_idx_k_cache_[l] != nullptr) {
-            st = hip_check(hipMemcpyAsync(d_idx_k_cache_[l], src.idx_k.data(),
-                                          src.idx_k.size(), hipMemcpyHostToDevice, stream0_),
-                           "hipMemcpyAsync(idx_k_cache_restore)", __FILE__, __LINE__);
-            if (!st.ok()) return st;
+        if (cp.paged) {
+            if (src.comp_row_bytes != comp_row_bytes_ ||
+                (src.has_idx_k && src.idx_k_row_bytes != idx_k_row_bytes_)) {
+                gpu_kv_clean_ = false;
+                return Status::invalid_argument("deepseek41: prefix cache row_bytes mismatch", __FILE__, __LINE__);
+            }
+            const std::uint32_t skip_rows = (reuse_gpu_kv && src.ratio > 0u) ? (common_gpu_len / src.ratio) : 0u;
+            if (src.comp_rows > 0u && d_comp_kv_cache_[l] != nullptr) {
+                st = restore_paged_rows(d_comp_kv_cache_[l], src.comp_row_bytes, src.page_rows,
+                                        src.comp_rows, skip_rows, src.comp_kv_pages, src.comp_kv_tail);
+                if (!st.ok()) {
+                    gpu_kv_clean_ = false;
+                    return st;
+                }
+            }
+            if (src.has_idx_k && src.comp_rows > 0u && d_idx_k_cache_[l] != nullptr) {
+                st = restore_paged_rows(d_idx_k_cache_[l], src.idx_k_row_bytes, src.page_rows,
+                                        src.comp_rows, skip_rows, src.idx_k_pages, src.idx_k_tail);
+                if (!st.ok()) {
+                    gpu_kv_clean_ = false;
+                    return st;
+                }
+            }
+        } else {
+            if (!src.comp_kv.empty() && d_comp_kv_cache_[l] != nullptr) {
+                st = hip_check(hipMemcpyAsync(d_comp_kv_cache_[l], src.comp_kv.data(),
+                                              src.comp_kv.size(), hipMemcpyHostToDevice, stream0_),
+                               "hipMemcpyAsync(comp_kv_cache_restore)", __FILE__, __LINE__);
+                if (!st.ok()) {
+                    gpu_kv_clean_ = false;
+                    return st;
+                }
+                stat_prefix_h2d_bytes_ += src.comp_kv.size();
+            }
+            if (!src.idx_k.empty() && d_idx_k_cache_[l] != nullptr) {
+                st = hip_check(hipMemcpyAsync(d_idx_k_cache_[l], src.idx_k.data(),
+                                              src.idx_k.size(), hipMemcpyHostToDevice, stream0_),
+                               "hipMemcpyAsync(idx_k_cache_restore)", __FILE__, __LINE__);
+                if (!st.ok()) {
+                    gpu_kv_clean_ = false;
+                    return st;
+                }
+                stat_prefix_h2d_bytes_ += src.idx_k.size();
+            }
         }
         if (!src.comp_kv_state.empty() && d_comp_kv_state_[l] != nullptr) {
             st = hip_check(hipMemcpyAsync(d_comp_kv_state_[l], src.comp_kv_state.data(),
                                           src.comp_kv_state.size() * sizeof(float),
                                           hipMemcpyHostToDevice, stream0_),
                            "hipMemcpyAsync(comp_kv_state_restore)", __FILE__, __LINE__);
-            if (!st.ok()) return st;
+            if (!st.ok()) {
+                gpu_kv_clean_ = false;
+                return st;
+            }
+            stat_prefix_h2d_bytes_ += src.comp_kv_state.size() * sizeof(float);
         }
         if (!src.comp_sc_state.empty() && d_comp_sc_state_[l] != nullptr) {
             st = hip_check(hipMemcpyAsync(d_comp_sc_state_[l], src.comp_sc_state.data(),
                                           src.comp_sc_state.size() * sizeof(float),
                                           hipMemcpyHostToDevice, stream0_),
                            "hipMemcpyAsync(comp_sc_state_restore)", __FILE__, __LINE__);
-            if (!st.ok()) return st;
+            if (!st.ok()) {
+                gpu_kv_clean_ = false;
+                return st;
+            }
+            stat_prefix_h2d_bytes_ += src.comp_sc_state.size() * sizeof(float);
         }
     }
     if (dspark_enabled_ && cp.has_dspark_kv) {
@@ -4402,15 +4981,29 @@ Status Executor::restore_prefix_checkpoint(const PrefixCheckpoint& cp) {
                                               ds_win_elems * sizeof(std::uint16_t),
                                               hipMemcpyHostToDevice, stream0_),
                                "hipMemcpyAsync(dspark_win_kv_restore)", __FILE__, __LINE__);
-                if (!st.ok()) return st;
+                if (!st.ok()) {
+                    gpu_kv_clean_ = false;
+                    return st;
+                }
+                stat_prefix_h2d_bytes_ += ds_win_elems * sizeof(std::uint16_t);
             }
         }
     }
     pos_ = len;
-    return hip_check(hipStreamSynchronize(stream0_), "hipStreamSynchronize(prefix_restore)", __FILE__, __LINE__);
+    st = hip_check(hipStreamSynchronize(stream0_), "hipStreamSynchronize(prefix_restore)", __FILE__, __LINE__);
+    if (!st.ok()) {
+        gpu_kv_clean_ = false;
+        return st;
+    }
+    gpu_tokens_ = cp.tokens;
+    gpu_kv_valid_len_ = len;
+    gpu_kv_clean_ = true;
+    ++gpu_kv_gen_;
+    return Status::make_ok();
 }
 
-Status Executor::save_prefix_checkpoint(const std::uint32_t* tokens, std::uint32_t len, bool include_dspark) {
+Status Executor::save_prefix_checkpoint(const std::uint32_t* tokens, std::uint32_t len,
+                                        bool include_dspark, double* save_ms_bucket) {
     if (!prefix_cache_.enabled() || tokens == nullptr || len == 0u || ckpt_ == nullptr) {
         return Status::make_ok();
     }
@@ -4418,6 +5011,7 @@ Status Executor::save_prefix_checkpoint(const std::uint32_t* tokens, std::uint32
     if (prefix_cache_.has_exact(tokens, len, store_dspark)) {
         return Status::make_ok();
     }
+    const auto t_sv0 = std::chrono::steady_clock::now();
     Status st = hip_check(hipSetDevice(ckpt_->devices()[0]), "hipSetDevice", __FILE__, __LINE__);
     if (!st.ok()) return st;
     st = hip_check(hipStreamSynchronize(stream0_), "hipStreamSynchronize(prefix_save)", __FILE__, __LINE__);
@@ -4426,17 +5020,76 @@ Status Executor::save_prefix_checkpoint(const std::uint32_t* tokens, std::uint32
     const auto& c = ckpt_->config();
     const std::uint32_t HD = c.head_dim;
     const std::uint32_t idim = c.index_head_dim;
+    const std::uint32_t n_layers = ckpt_->active_layers();
     const std::uint32_t win_rows = std::min(len, c.sliding_window);
     const std::size_t win_bytes_per_l = static_cast<std::size_t>(win_rows) * win_row_bytes_;
+    const bool use_paged = (opt_.prefix_cache_mode == 1u);
+    const PrefixCheckpoint* parent =
+        use_paged ? prefix_cache_.find_best_prefix_for_save(tokens, len, n_layers, c.sliding_window,
+                                                           HD, idim, kv_v41_)
+                  : nullptr;
+    const std::uint32_t parent_len = (parent != nullptr) ? static_cast<std::uint32_t>(parent->tokens.size()) : 0u;
 
     PrefixCheckpoint cp{};
     cp.tokens.assign(tokens, tokens + len);
-    cp.n_layers = ckpt_->active_layers();
+    cp.n_layers = n_layers;
     cp.sliding_window = c.sliding_window;
     cp.head_dim = HD;
     cp.index_head_dim = idim;
     cp.kv_packed_v41 = kv_v41_;
+    cp.paged = use_paged;
     cp.win_kv.resize(static_cast<std::size_t>(cp.n_layers) * win_bytes_per_l);
+
+    auto find_parent_src = [&](std::uint32_t lid) -> const KvSourceCheckpoint* {
+        if (parent == nullptr) return nullptr;
+        for (const auto& ps : parent->kv_sources) {
+            if (ps.layer_id == lid) return &ps;
+        }
+        return nullptr;
+    };
+    auto save_paged_rows = [&](const std::uint8_t* dev_base,
+                               std::uint32_t row_bytes,
+                               std::uint32_t clen,
+                               const std::vector<std::shared_ptr<const KvPage>>* p_pages,
+                               std::uint32_t p_full_pages,
+                               std::vector<std::shared_ptr<const KvPage>>& out_pages,
+                               std::vector<std::uint8_t>& out_tail) -> Status {
+        constexpr std::uint32_t kP = PrefixCache::kDefaultPageRows;
+        const std::uint32_t full_pages = clen / kP;
+        const std::uint32_t tail_rows = clen % kP;
+        const std::uint32_t reuse_pages =
+            (p_pages != nullptr) ? std::min({full_pages, p_full_pages, static_cast<std::uint32_t>(p_pages->size())}) : 0u;
+        out_pages.reserve(full_pages);
+        for (std::uint32_t pi = 0u; pi < reuse_pages; ++pi) {
+            out_pages.push_back((*p_pages)[pi]);
+        }
+        stat_prefix_reused_rows_ += static_cast<std::uint64_t>(reuse_pages) * kP;
+        const std::size_t page_bytes = static_cast<std::size_t>(kP) * row_bytes;
+        for (std::uint32_t pi = reuse_pages; pi < full_pages; ++pi) {
+            auto pg = std::make_shared<KvPage>();
+            pg->data.resize(page_bytes);
+            const std::size_t off = static_cast<std::size_t>(pi) * page_bytes;
+            Status pst = hip_check(hipMemcpy(pg->data.data(), dev_base + off, page_bytes,
+                                             hipMemcpyDeviceToHost),
+                                   "hipMemcpy(paged_kv_save)", __FILE__, __LINE__);
+            if (!pst.ok()) return pst;
+            stat_prefix_d2h_bytes_ += page_bytes;
+            stat_prefix_saved_rows_ += kP;
+            out_pages.push_back(std::move(pg));
+        }
+        if (tail_rows > 0u) {
+            const std::size_t tail_bytes = static_cast<std::size_t>(tail_rows) * row_bytes;
+            const std::size_t off = static_cast<std::size_t>(full_pages) * page_bytes;
+            out_tail.resize(tail_bytes);
+            Status pst = hip_check(hipMemcpy(out_tail.data(), dev_base + off, tail_bytes,
+                                             hipMemcpyDeviceToHost),
+                                   "hipMemcpy(paged_kv_tail_save)", __FILE__, __LINE__);
+            if (!pst.ok()) return pst;
+            stat_prefix_d2h_bytes_ += tail_bytes;
+            stat_prefix_saved_rows_ += tail_rows;
+        }
+        return Status::make_ok();
+    };
 
     for (std::uint32_t l = 0; l < cp.n_layers; ++l) {
         if (win_bytes_per_l > 0u) {
@@ -4444,24 +5097,53 @@ Status Executor::save_prefix_checkpoint(const std::uint32_t* tokens, std::uint32
                                      d_win_kv_[l], win_bytes_per_l, hipMemcpyDeviceToHost),
                            "hipMemcpy(win_kv_save)", __FILE__, __LINE__);
             if (!st.ok()) return st;
+            stat_prefix_d2h_bytes_ += win_bytes_per_l;
         }
         if (c.is_kv_source(l)) {
             KvSourceCheckpoint src{};
             src.layer_id = l;
             src.ratio = c.compress_ratios[l];
             const std::uint32_t clen = len / src.ratio;
-            if (clen > 0u && d_comp_kv_cache_[l] != nullptr) {
+            if (use_paged) {
+                src.page_rows = PrefixCache::kDefaultPageRows;
+                src.comp_row_bytes = comp_row_bytes_;
+                src.idx_k_row_bytes = idx_k_row_bytes_;
+                src.comp_rows = clen;
+                src.has_idx_k = (d_idx_k_cache_[l] != nullptr);
+                const KvSourceCheckpoint* psrc = find_parent_src(l);
+                const bool p_ok = (psrc != nullptr && psrc->ratio == src.ratio &&
+                                   psrc->page_rows == src.page_rows &&
+                                   psrc->comp_row_bytes == src.comp_row_bytes &&
+                                   (!src.has_idx_k || (psrc->has_idx_k && psrc->idx_k_row_bytes == src.idx_k_row_bytes)));
+                const std::uint32_t p_full =
+                    p_ok ? ((parent_len / src.ratio) / src.page_rows) : 0u;
+                if (clen > 0u && d_comp_kv_cache_[l] != nullptr) {
+                    st = save_paged_rows(d_comp_kv_cache_[l], src.comp_row_bytes, clen,
+                                         p_ok ? &psrc->comp_kv_pages : nullptr, p_full,
+                                         src.comp_kv_pages, src.comp_kv_tail);
+                    if (!st.ok()) return st;
+                    if (src.has_idx_k) {
+                        st = save_paged_rows(d_idx_k_cache_[l], src.idx_k_row_bytes, clen,
+                                             p_ok ? &psrc->idx_k_pages : nullptr, p_full,
+                                             src.idx_k_pages, src.idx_k_tail);
+                        if (!st.ok()) return st;
+                    }
+                }
+            } else if (clen > 0u && d_comp_kv_cache_[l] != nullptr) {
                 src.comp_kv.resize(static_cast<std::size_t>(clen) * comp_row_bytes_);
                 st = hip_check(hipMemcpy(src.comp_kv.data(), d_comp_kv_cache_[l],
                                          src.comp_kv.size(), hipMemcpyDeviceToHost),
                                "hipMemcpy(comp_kv_save)", __FILE__, __LINE__);
                 if (!st.ok()) return st;
+                stat_prefix_d2h_bytes_ += src.comp_kv.size();
+                stat_prefix_saved_rows_ += clen;
                 if (d_idx_k_cache_[l] != nullptr) {
                     src.idx_k.resize(static_cast<std::size_t>(clen) * idx_k_row_bytes_);
                     st = hip_check(hipMemcpy(src.idx_k.data(), d_idx_k_cache_[l],
                                              src.idx_k.size(), hipMemcpyDeviceToHost),
                                    "hipMemcpy(idx_k_save)", __FILE__, __LINE__);
                     if (!st.ok()) return st;
+                    stat_prefix_d2h_bytes_ += src.idx_k.size();
                 }
             }
             if (src.ratio > 1u && (len % src.ratio) != 0u &&
@@ -4478,6 +5160,7 @@ Status Executor::save_prefix_checkpoint(const std::uint32_t* tokens, std::uint32
                                          hipMemcpyDeviceToHost),
                                "hipMemcpy(comp_sc_state_save)", __FILE__, __LINE__);
                 if (!st.ok()) return st;
+                stat_prefix_d2h_bytes_ += static_cast<std::size_t>(HD) * sizeof(float) * 2u;
             }
             cp.kv_sources.push_back(std::move(src));
         }
@@ -4494,10 +5177,16 @@ Status Executor::save_prefix_checkpoint(const std::uint32_t* tokens, std::uint32
                                          hipMemcpyDeviceToHost),
                                "hipMemcpy(dspark_win_kv_save)", __FILE__, __LINE__);
                 if (!st.ok()) return st;
+                stat_prefix_d2h_bytes_ += ds_win_elems * sizeof(std::uint16_t);
             }
         }
     }
     prefix_cache_.put(std::move(cp));
+    ++stat_prefix_save_count_;
+    if (save_ms_bucket != nullptr) {
+        *save_ms_bucket +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sv0).count();
+    }
     return Status::make_ok();
 }
 
@@ -4821,7 +5510,9 @@ Status Executor::run_dspark_draft(std::uint32_t cur_pos, std::uint32_t anchor_to
                                   std::uint32_t n_drafts, float temperature,
                                   std::uint64_t& rng_state,
                                   std::vector<std::uint32_t>& out_drafts,
-                                  std::vector<std::vector<float>>* out_draft_logits) {
+                                  std::vector<std::vector<float>>* out_draft_logits,
+                                  std::vector<SparseDist>* out_draft_dists,
+                                  SamplingScratch* scratch) {
     const auto t_ds0 = std::chrono::steady_clock::now();
     const auto& c = ckpt_->config();
     const auto& ds = ckpt_->dspark();
@@ -4940,8 +5631,13 @@ Status Executor::run_dspark_draft(std::uint32_t cur_pos, std::uint32_t anchor_to
         out_draft_logits->clear();
         out_draft_logits->reserve(k_steps);
     }
+    if (out_draft_dists != nullptr) {
+        out_draft_dists->clear();
+        out_draft_dists->reserve(k_steps);
+    }
 
     const bool use_gpu_argmax = (temperature <= 0.0f && out_draft_logits == nullptr &&
+                                 out_draft_dists == nullptr &&
                                  opt_.gpu_argmax_mode > 0u && d_dspark_ids_ != nullptr &&
                                  h_dspark_ids_ != nullptr && h_dspark_conf_ != nullptr);
     const bool use_markov = (ds.markov_embed != nullptr && ds.markov_head != nullptr && R > 0u);
@@ -5095,6 +5791,20 @@ Status Executor::run_dspark_draft(std::uint32_t cur_pos, std::uint32_t anchor_to
             }
             if (temperature <= 0.0f) {
                 prev_tok = argmax_f32(row_logits.data(), V);
+            } else if (out_draft_dists != nullptr && scratch != nullptr) {
+                SparseDist qd{};
+                build_filtered_sparse_dist(row_logits.data(), V, temperature, 1.0f, 0.0f, 0u,
+                                           *scratch, qd);
+                prev_tok = sample_from_sparse_probs(qd.probs, qd.best_idx, local_rng);
+                qd.sample_idx = prev_tok;
+                qd.sample_prob = 0.0f;
+                for (const auto& kv : qd.probs) {
+                    if (kv.first == prev_tok) {
+                        qd.sample_prob = kv.second;
+                        break;
+                    }
+                }
+                out_draft_dists->push_back(std::move(qd));
             } else {
                 prev_tok = sample_logits(row_logits, no_seen, temperature, 1.0f, 0.0f, 0u, 0.0f, local_rng);
             }
@@ -5233,6 +5943,67 @@ Result<std::vector<float>> Executor::eval_logprobs(const std::vector<std::uint32
     return logprobs;
 }
 
+Result<std::vector<float>> Executor::eval_logprobs_phased(
+    const std::vector<std::uint32_t>& token_ids,
+    std::uint32_t prefix_tokens,
+    std::uint32_t tail_phase_mode,
+    std::uint32_t tail_verify_width) {
+    if (tail_phase_mode == 0u || prefix_tokens == 0u || prefix_tokens >= token_ids.size()) {
+        return eval_logprobs(token_ids);
+    }
+    const auto& c = ckpt_->config();
+    if (token_ids.size() < 2u || token_ids.size() > opt_.max_seq_len) {
+        return Status::out_of_range("deepseek41: eval_logprobs_phased length out of range", __FILE__, __LINE__);
+    }
+    for (std::uint32_t tid : token_ids) {
+        if (tid >= c.vocab_size) {
+            return Status::out_of_range("deepseek41: token_id out of vocab range", __FILE__, __LINE__);
+        }
+    }
+    Status st = reset();
+    if (!st.ok()) return st;
+    if (ckpt_->engram().enabled()) {
+        ckpt_->engram().reset_sequence();
+        ckpt_->engram().reset_io_stats();
+    }
+    const std::size_t n = token_ids.size();
+    std::vector<float> logprobs;
+    logprobs.reserve(n - 1u);
+    std::vector<std::uint32_t> targets;
+    std::size_t off = 0u;
+    while (off < prefix_tokens) {
+        const std::uint32_t chunk = static_cast<std::uint32_t>(
+            std::min<std::size_t>(prefix_tokens - off, opt_.max_prefill_tokens));
+        targets.resize(chunk);
+        for (std::uint32_t j = 0u; j < chunk; ++j) {
+            const std::size_t abs = off + j;
+            targets[j] = (abs + 1u < n) ? token_ids[abs + 1u] : UINT32_MAX;
+        }
+        st = forward_chunk(token_ids.data() + off, chunk, nullptr, false, nullptr, false,
+                           targets.data(), &logprobs, nullptr, MoePhase::Prefill);
+        if (!st.ok()) return st;
+        off += chunk;
+    }
+    const std::uint32_t step = (tail_phase_mode == 1u)
+                                   ? 1u
+                                   : std::clamp<std::uint32_t>(tail_verify_width, 2u, 8u);
+    const MoePhase ph = (tail_phase_mode == 1u) ? MoePhase::Decode : MoePhase::Verify;
+    while (off < n) {
+        const std::uint32_t chunk = static_cast<std::uint32_t>(
+            std::min<std::size_t>(n - off, step));
+        targets.resize(chunk);
+        for (std::uint32_t j = 0u; j < chunk; ++j) {
+            const std::size_t abs = off + j;
+            targets[j] = (abs + 1u < n) ? token_ids[abs + 1u] : UINT32_MAX;
+        }
+        st = forward_chunk(token_ids.data() + off, chunk, nullptr, false, nullptr, false,
+                           targets.data(), &logprobs, nullptr, ph);
+        if (!st.ok()) return st;
+        off += chunk;
+    }
+    return logprobs;
+}
+
 Result<GenerationResult> Executor::generate(
     const std::vector<std::uint32_t>& prompt_ids, std::uint32_t max_new_tokens,
     const SamplingParams& sampling,
@@ -5270,12 +6041,16 @@ Result<GenerationResult> Executor::generate(
     std::uint32_t restored_tokens = 0u;
     std::uint32_t saved_checkpoint_tokens = 0u;
     double prefix_restore_ms = 0.0;
+    double prefix_search_ms = 0.0;
     Status st = Status::make_ok();
 
+    const auto t_sr0 = std::chrono::steady_clock::now();
     const PrefixCheckpoint* hit_cp =
         prefix_cache_.enabled()
             ? prefix_cache_.find_best_strict_prefix(prompt_ids.data(), prompt_len, dspark_enabled_)
             : nullptr;
+    prefix_search_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sr0).count();
     if (hit_cp != nullptr) {
         const auto t_res0 = std::chrono::steady_clock::now();
         restored_tokens = static_cast<std::uint32_t>(hit_cp->tokens.size());
@@ -5312,7 +6087,8 @@ Result<GenerationResult> Executor::generate(
             if (!st.ok()) return st;
         }
         if (prefix_cache_.enabled() && next_end == prefix_cache_save_hint && next_end < prompt_len) {
-            st = save_prefix_checkpoint(prompt_ids.data(), next_end, dspark_enabled_);
+            st = save_prefix_checkpoint(prompt_ids.data(), next_end, dspark_enabled_,
+                                        &stat_prefix_save_hint_ms_);
             if (!st.ok()) return st;
             saved_checkpoint_tokens = next_end;
         }
@@ -5320,7 +6096,8 @@ Result<GenerationResult> Executor::generate(
     const auto t_pre1 = std::chrono::steady_clock::now();
 
     if (prefix_cache_.enabled() && prompt_len >= 16u && prompt_len > restored_tokens) {
-        st = save_prefix_checkpoint(prompt_ids.data(), prompt_len, dspark_enabled_);
+        st = save_prefix_checkpoint(prompt_ids.data(), prompt_len, dspark_enabled_,
+                                    &stat_prefix_save_prompt_ms_);
         if (!st.ok()) return st;
         saved_checkpoint_tokens = prompt_len;
     }
@@ -5364,12 +6141,21 @@ Result<GenerationResult> Executor::generate(
         std::vector<std::uint32_t> drafts;
         std::vector<std::uint8_t> draft_is_ngram;
         std::vector<std::vector<float>> draft_logits;
+        std::vector<SparseDist> draft_dists;
+        SamplingScratch samp_scratch;
+        SparseDist p_sparse{};
         std::vector<std::uint32_t> verify_in;
         std::vector<float> verify_logits;
         std::vector<std::uint32_t> verify_ids;
         std::vector<float> p_probs;
         std::vector<float> q_probs;
         std::vector<float> resid_probs;
+        const bool use_samp_opt = (opt_.sampling_opt != 0u);
+        double sampling_cpu_ms = 0.0;
+        std::uint64_t sampling_q_reused = 0u;
+        std::uint64_t sampling_draft_saved_bytes = 0u;
+        std::uint64_t sampling_reject_ops = 0u;
+        std::uint64_t sampling_rejects = 0u;
         std::uniform_real_distribution<double> u01(0.0, 1.0);
         const bool use_ds_adaptive =
             dspark_enabled_ && opt_.dspark_adaptive && (sampling.temperature <= 0.0f) &&
@@ -5436,6 +6222,7 @@ Result<GenerationResult> Executor::generate(
             drafts.clear();
             draft_is_ngram.clear();
             draft_logits.clear();
+            draft_dists.clear();
             const auto t_rnd_start = use_ds_adaptive ? std::chrono::steady_clock::now()
                                                      : std::chrono::steady_clock::time_point{};
             bool ran_dspark_this_round = false;
@@ -5450,8 +6237,15 @@ Result<GenerationResult> Executor::generate(
                     ran_dspark_this_round = true;
                     stat_dspark_adaptive_k_sum_ += ds_cap;
                     st = run_dspark_draft(pos_, anchor, ds_cap, sampling.temperature, draft_rng_state,
-                                          drafts, sampling.temperature > 0.0f ? &draft_logits : nullptr);
+                                          drafts,
+                                          (sampling.temperature > 0.0f && !use_samp_opt) ? &draft_logits : nullptr,
+                                          (sampling.temperature > 0.0f && use_samp_opt) ? &draft_dists : nullptr,
+                                          use_samp_opt ? &samp_scratch : nullptr);
                     if (!st.ok()) return st;
+                    if (sampling.temperature > 0.0f && use_samp_opt) {
+                        sampling_draft_saved_bytes +=
+                            static_cast<std::uint64_t>(draft_dists.size()) * vocab_size * sizeof(float);
+                    }
                     draft_is_ngram.assign(drafts.size(), 0u);
                 }
                 if (opt_.enable_ngram && ng_cap > 0u) {
@@ -5590,24 +6384,42 @@ Result<GenerationResult> Executor::generate(
                     }
                 }
             } else {
+                const auto t_sp0 = std::chrono::steady_clock::now();
                 bool all_accepted = true;
                 for (std::uint32_t i = 0; i < cur_drafts; ++i) {
                     const float* vrow = verify_logits.data() + static_cast<std::size_t>(i) * vocab_size;
-                    compute_filtered_probs(vrow, vocab_size, sampling.temperature, sampling.top_p,
-                                           sampling.min_p, sampling.top_k, p_probs);
                     const std::uint32_t dtok = drafts[i];
                     const bool is_ng = (i < draft_is_ngram.size() && draft_is_ngram[i] != 0u);
-                    const float pd = p_probs[dtok];
-                    const double u = u01(rng);
-                    bool accept_i = false;
-                    if (is_ng) {
-                        accept_i = (u <= static_cast<double>(pd));
+                    float pd = 0.0f;
+                    float qd = 0.0f;
+                    if (use_samp_opt) {
+                        build_filtered_sparse_dist(vrow, vocab_size, sampling.temperature, sampling.top_p,
+                                                   sampling.min_p, sampling.top_k, samp_scratch, p_sparse);
+                        for (const auto& kv : p_sparse.probs) {
+                            if (kv.first == dtok) {
+                                pd = kv.second;
+                                break;
+                            }
+                            if (kv.first > dtok) break;
+                        }
+                        if (!is_ng) {
+                            qd = draft_dists[i].sample_prob;
+                            ++sampling_q_reused;
+                        }
                     } else {
-                        compute_filtered_probs(draft_logits[i].data(), vocab_size, sampling.temperature,
-                                               1.0f, 0.0f, 0u, q_probs);
-                        const float qd = q_probs[dtok];
-                        accept_i = (qd > 0.0f && u * static_cast<double>(qd) <= static_cast<double>(pd));
+                        compute_filtered_probs(vrow, vocab_size, sampling.temperature, sampling.top_p,
+                                               sampling.min_p, sampling.top_k, p_probs);
+                        pd = p_probs[dtok];
+                        if (!is_ng) {
+                            compute_filtered_probs(draft_logits[i].data(), vocab_size, sampling.temperature,
+                                                   1.0f, 0.0f, 0u, q_probs);
+                            qd = q_probs[dtok];
+                        }
                     }
+                    const double u = u01(rng);
+                    const bool accept_i =
+                        is_ng ? (u <= static_cast<double>(pd))
+                              : (qd > 0.0f && u * static_cast<double>(qd) <= static_cast<double>(pd));
                     if (accept_i) {
                         ++accepted;
                         if (is_ng) ++ngram_acc_rnd;
@@ -5635,8 +6447,34 @@ Result<GenerationResult> Executor::generate(
                             break;
                         }
                     } else {
+                        ++sampling_rejects;
                         std::uint32_t tok = dtok;
-                        if (is_ng) {
+                        if (use_samp_opt) {
+                            if (is_ng) {
+                                sampling_reject_ops += p_sparse.probs.size();
+                                for (auto& kv : p_sparse.probs) {
+                                    if (kv.first == dtok) {
+                                        kv.second = 0.0f;
+                                        break;
+                                    }
+                                    if (kv.first > dtok) break;
+                                }
+                                double psum = 0.0;
+                                for (const auto& kv : p_sparse.probs) psum += static_cast<double>(kv.second);
+                                if (psum > 0.0) {
+                                    tok = sample_from_sparse_probs(p_sparse.probs, p_sparse.best_idx, rng);
+                                }
+                            } else {
+                                sampling_reject_ops += p_sparse.probs.size() + draft_dists[i].probs.size();
+                                double rsum = 0.0;
+                                if (build_sparse_residual_dist(p_sparse, draft_dists[i], samp_scratch, rsum)) {
+                                    tok = sample_from_sparse_probs(samp_scratch.resid, p_sparse.best_idx, rng);
+                                } else {
+                                    tok = sample_from_sparse_probs(p_sparse.probs, p_sparse.best_idx, rng);
+                                }
+                            }
+                        } else if (is_ng) {
+                            sampling_reject_ops += vocab_size;
                             p_probs[dtok] = 0.0f;
                             double psum = 0.0;
                             for (float pv : p_probs) psum += static_cast<double>(pv);
@@ -5644,6 +6482,7 @@ Result<GenerationResult> Executor::generate(
                                 tok = sample_from_probs(p_probs, rng);
                             }
                         } else {
+                            sampling_reject_ops += vocab_size;
                             resid_probs.resize(vocab_size);
                             double rsum = 0.0;
                             for (std::size_t v = 0; v < vocab_size; ++v) {
@@ -5674,9 +6513,16 @@ Result<GenerationResult> Executor::generate(
                 if (all_accepted && !done_gen) {
                     const float* vrow =
                         verify_logits.data() + static_cast<std::size_t>(cur_drafts) * vocab_size;
-                    compute_filtered_probs(vrow, vocab_size, sampling.temperature, sampling.top_p,
-                                           sampling.min_p, sampling.top_k, p_probs);
-                    const std::uint32_t bonus_tok = sample_from_probs(p_probs, rng);
+                    std::uint32_t bonus_tok = 0u;
+                    if (use_samp_opt) {
+                        build_filtered_sparse_dist(vrow, vocab_size, sampling.temperature, sampling.top_p,
+                                                   sampling.min_p, sampling.top_k, samp_scratch, p_sparse);
+                        bonus_tok = sample_from_sparse_probs(p_sparse.probs, p_sparse.best_idx, rng);
+                    } else {
+                        compute_filtered_probs(vrow, vocab_size, sampling.temperature, sampling.top_p,
+                                               sampling.min_p, sampling.top_k, p_probs);
+                        bonus_tok = sample_from_probs(p_probs, rng);
+                    }
                     out.tokens.push_back(bonus_tok);
                     if (on_token && !on_token(bonus_tok)) {
                         out.finish_reason = "cancelled";
@@ -5691,7 +6537,14 @@ Result<GenerationResult> Executor::generate(
                     next_anchor = bonus_tok;
                     commit_count = verify_count;
                 }
+                sampling_cpu_ms +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sp0).count();
             }
+            out.stats.sampling_cpu_ms = sampling_cpu_ms;
+            out.stats.sampling_q_reused = sampling_q_reused;
+            out.stats.sampling_draft_logits_saved_bytes = sampling_draft_saved_bytes;
+            out.stats.sampling_reject_ops = sampling_reject_ops;
+            out.stats.sampling_rejects = sampling_rejects;
 
             ++stat_spec_rounds_;
             stat_spec_proposed_ += cur_drafts;
@@ -5731,6 +6584,18 @@ Result<GenerationResult> Executor::generate(
                                             : std::chrono::steady_clock::time_point{};
             st = commit_verify(verify_start, commit_count, engram_before);
             if (!st.ok()) return st;
+            if (gpu_kv_clean_ && gpu_kv_valid_len_ == verify_start) {
+                if (prev_out_len >= 1u && prev_out_len - 1u + commit_count <= out.tokens.size()) {
+                    for (std::uint32_t ci = 0u; ci < commit_count; ++ci) {
+                        gpu_tokens_.push_back(out.tokens[prev_out_len - 1u + ci]);
+                    }
+                    gpu_kv_valid_len_ = pos_;
+                } else {
+                    gpu_kv_clean_ = false;
+                }
+            } else {
+                gpu_kv_clean_ = false;
+            }
             if (opt_.profile) {
                 prof_commit_ms_ +=
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cm0).count();
@@ -5854,7 +6719,8 @@ Result<GenerationResult> Executor::generate(
         const std::size_t gen_in_kv = pos_ - prompt_len;
         if (gen_in_kv <= out.tokens.size()) {
             full_tokens.insert(full_tokens.end(), out.tokens.begin(), out.tokens.begin() + gen_in_kv);
-            st = save_prefix_checkpoint(full_tokens.data(), pos_, use_spec && dspark_enabled_);
+            st = save_prefix_checkpoint(full_tokens.data(), pos_, use_spec && dspark_enabled_,
+                                        &stat_prefix_save_final_ms_);
             if (!st.ok()) return st;
             saved_checkpoint_tokens = pos_;
         }
@@ -5901,6 +6767,21 @@ Result<GenerationResult> Executor::generate(
     out.stats.ngram_proposed = stat_ngram_proposed_;
     out.stats.ngram_accepted = stat_ngram_accepted_;
     out.stats.prefix_restore_ms = prefix_restore_ms;
+    out.stats.prefix_search_ms = prefix_search_ms;
+    out.stats.prefix_save_hint_ms = stat_prefix_save_hint_ms_;
+    out.stats.prefix_save_prompt_ms = stat_prefix_save_prompt_ms_;
+    out.stats.prefix_save_final_ms = stat_prefix_save_final_ms_;
+    out.stats.prefix_d2h_bytes = stat_prefix_d2h_bytes_;
+    out.stats.prefix_h2d_bytes = stat_prefix_h2d_bytes_;
+    out.stats.prefix_reused_rows = stat_prefix_reused_rows_;
+    out.stats.prefix_saved_rows = stat_prefix_saved_rows_;
+    out.stats.prefix_gpu_reused_rows = stat_prefix_gpu_reused_rows_;
+    out.stats.prefix_save_count = stat_prefix_save_count_;
+    out.stats.prefix_used_bytes = prefix_cache_.used_bytes();
+    out.stats.prefix_logical_bytes = prefix_cache_.logical_bytes();
+    out.stats.prefix_evictions = prefix_cache_.evictions();
+    out.stats.prefix_entries = prefix_cache_.size();
+    out.stats.prefix_pages = prefix_cache_.page_count();
     out.stats.engram_io_ms = stat_engram_ms_;
     out.stats.prof_engram_gpu_ms = prof_engram_gpu_ms_;
     out.stats.prof_mhc_ms = prof_mhc_ms_;
@@ -5939,12 +6820,26 @@ Result<GenerationResult> Executor::generate(
     out.stats.hp_seq_calls = stat_hp_seq_calls_;
     out.stats.hp_grp_calls = stat_hp_grp_calls_;
     out.stats.hp_q85_calls = stat_hp_q85_calls_;
+    std::memcpy(out.stats.moe_phase_fp8_calls, stat_moe_phase_fp8_calls_, sizeof(stat_moe_phase_fp8_calls_));
+    std::memcpy(out.stats.moe_phase_hp4_calls, stat_moe_phase_hp4_calls_, sizeof(stat_moe_phase_hp4_calls_));
+    std::memcpy(out.stats.moe_phase_hp5_calls, stat_moe_phase_hp5_calls_, sizeof(stat_moe_phase_hp5_calls_));
+    std::memcpy(out.stats.moe_phase_hp_fallback, stat_moe_phase_hp_fallback_, sizeof(stat_moe_phase_hp_fallback_));
+    std::memcpy(out.stats.moe_phase_q85_wmma_calls, stat_moe_phase_q85_wmma_calls_, sizeof(stat_moe_phase_q85_wmma_calls_));
+    std::memcpy(out.stats.moe_dev_hp_calls, stat_moe_dev_hp_calls_, sizeof(stat_moe_dev_hp_calls_));
     out.stats.prof_verify_mhc_ms = prof_verify_mhc_ms_;
     out.stats.prof_verify_attn_ms = prof_verify_attn_ms_;
     out.stats.prof_verify_router_ms = prof_verify_router_ms_;
     out.stats.prof_verify_moe_cpu_ms = prof_verify_moe_cpu_ms_;
     out.stats.prof_verify_moe_gpu_ms = prof_verify_moe_gpu_ms_;
     out.stats.prof_verify_head_ms = prof_verify_head_ms_;
+    out.stats.prof_idx_score_ms = prof_idx_score_ms_;
+    out.stats.prof_idx_cand_ms = prof_idx_cand_ms_;
+    out.stats.prof_idx_topk_ms = prof_idx_topk_ms_;
+    out.stats.prof_sparse_attn_ms = prof_sparse_attn_ms_;
+    out.stats.prof_idx_score_calls = prof_idx_score_calls_;
+    out.stats.prof_idx_topk_calls = prof_idx_topk_calls_;
+    out.stats.prof_idx_topk_large = prof_idx_topk_large_;
+    out.stats.prof_idx_comp_len_sum = prof_idx_comp_len_sum_;
     if (ckpt_ != nullptr && ckpt_->engram().enabled()) {
         out.stats.engram_io_stats = ckpt_->engram().io_stats();
     }

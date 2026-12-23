@@ -184,7 +184,7 @@ Status launch_index_score(const std::uint16_t* q, const void* k_cache, bool k_is
                           std::uint32_t tokens, std::uint32_t start_pos, std::uint32_t ratio,
                           std::uint32_t comp_len, std::uint32_t index_heads,
                           std::uint32_t index_head_dim, hipStream_t stream,
-                          const std::uint32_t* d_pos = nullptr);
+                          const std::uint32_t* d_pos = nullptr, bool opt_shared_k = false);
 
 Status launch_select_candidate_blocks(const float* scores, std::uint32_t* cand_bits_out,
                                       std::uint32_t cand_words_stride, std::uint32_t tokens,
@@ -196,7 +196,7 @@ Status launch_select_candidate_blocks(const float* scores, std::uint32_t* cand_b
 Status launch_index_topk(const float* scores, std::int32_t* topk_out, std::uint32_t tokens,
                          std::uint32_t start_pos, std::uint32_t ratio, std::uint32_t comp_len,
                          std::uint32_t topk, std::uint32_t offset, hipStream_t stream,
-                         const std::uint32_t* d_pos = nullptr);
+                         const std::uint32_t* d_pos = nullptr, bool opt_vec = false);
 
 Status launch_window_kv_store(const std::uint16_t* kv_in, std::uint16_t* win_cache,
                               std::uint32_t tokens, std::uint32_t start_pos,
@@ -334,6 +334,17 @@ Status launch_reduce_route_outs_ordered(const GpuRouteReduceOrder& order,
                                         const float* tmp_route_out,
                                         float* out_f32_accum,
                                         std::uint32_t hidden_size, hipStream_t stream);
+
+Status launch_mxfp4_multi_expert_q85_wmma(
+    const GpuMxfp4ExpertDesc* d_experts, std::uint32_t expert_count,
+    const GpuMxfp4Job* d_jobs, std::uint32_t job_count,
+    const std::int8_t* x_q85, const float* x_scale, const std::int32_t* x_neg_ma12,
+    const std::uint32_t* d_tok_idx, const float* d_weights,
+    std::uint16_t* gate_bf16, std::uint16_t* up_bf16,
+    std::int8_t* mid_q85, float* mid_scale, std::int32_t* mid_neg_ma12,
+    float* y_f32_accum, std::uint32_t total_rows,
+    std::uint32_t hidden_size, std::uint32_t inter_size,
+    float limit, hipStream_t stream);
 
 Status launch_mxfp4_single_expert_wmma(
     const DevMxfp4Matrix& w1, const DevMxfp4Matrix& w2, const DevMxfp4Matrix& w3,

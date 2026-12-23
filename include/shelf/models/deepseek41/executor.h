@@ -16,6 +16,7 @@
 #include <hip/hip_runtime.h>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,6 +28,31 @@ enum class MoePhase : std::uint8_t {
     Decode = 1u,
     Verify = 2u,
 };
+
+struct SparseDist {
+    std::uint32_t best_idx = 0u;
+    std::uint32_t sample_idx = 0u;
+    float sample_prob = 0.0f;
+    std::vector<std::pair<std::uint32_t, float>> probs;
+};
+
+struct SamplingScratch {
+    struct Cand {
+        float val;
+        std::uint32_t idx;
+    };
+    std::vector<Cand> cands;
+    std::vector<std::pair<std::uint32_t, float>> resid;
+};
+
+void build_filtered_sparse_dist(const float* logits, std::size_t vocab, float temperature,
+                                float top_p, float min_p, std::uint32_t top_k,
+                                SamplingScratch& scratch, SparseDist& out);
+std::uint32_t sample_from_sparse_probs(const std::vector<std::pair<std::uint32_t, float>>& probs,
+                                       std::uint32_t fallback_idx,
+                                       std::mt19937_64& rng);
+bool build_sparse_residual_dist(const SparseDist& p_dist, const SparseDist& q_dist,
+                                SamplingScratch& scratch, double& out_sum);
 
 struct ExecutorOptions {
     std::uint32_t max_seq_len = 4096;
@@ -45,8 +71,14 @@ struct ExecutorOptions {
     bool verify_async_d2h = false;
     std::uint32_t gpu_moe_small_mode = 0u;
     std::uint32_t gpu_moe_highprec = 0u;
+    std::int32_t gpu_moe_decode = -1;
+    std::int32_t gpu_moe_verify = -1;
+    std::uint32_t gpu_moe_q85_prefill = 0u;
     std::uint32_t peer_sync_mode = 0u;
     bool enable_prefix_cache = true;
+    std::uint32_t prefix_cache_mode = 0u;
+    std::uint32_t sparse_opt = 0u;
+    std::uint32_t sampling_opt = 0u;
     std::uint32_t prefix_cache_max_checkpoints = 32u;
     std::size_t prefix_cache_max_bytes = std::size_t{2} << 30;
     bool enable_ngram = true;
@@ -100,6 +132,21 @@ struct GenerationStats {
     std::uint64_t ngram_proposed = 0;
     std::uint64_t ngram_accepted = 0;
     double prefix_restore_ms = 0.0;
+    double prefix_search_ms = 0.0;
+    double prefix_save_hint_ms = 0.0;
+    double prefix_save_prompt_ms = 0.0;
+    double prefix_save_final_ms = 0.0;
+    std::uint64_t prefix_d2h_bytes = 0;
+    std::uint64_t prefix_h2d_bytes = 0;
+    std::uint64_t prefix_reused_rows = 0;
+    std::uint64_t prefix_saved_rows = 0;
+    std::uint64_t prefix_gpu_reused_rows = 0;
+    std::uint32_t prefix_save_count = 0;
+    std::size_t prefix_used_bytes = 0;
+    std::size_t prefix_logical_bytes = 0;
+    std::uint64_t prefix_evictions = 0;
+    std::size_t prefix_entries = 0;
+    std::size_t prefix_pages = 0;
     double engram_io_ms = 0.0;
     double prof_engram_gpu_ms = 0.0;
     double prof_mhc_ms = 0.0;
@@ -138,12 +185,31 @@ struct GenerationStats {
     std::uint64_t hp_seq_calls = 0;
     std::uint64_t hp_grp_calls = 0;
     std::uint64_t hp_q85_calls = 0;
+    std::uint64_t moe_phase_fp8_calls[3]{};
+    std::uint64_t moe_phase_hp4_calls[3]{};
+    std::uint64_t moe_phase_hp5_calls[3]{};
+    std::uint64_t moe_phase_hp_fallback[3]{};
+    std::uint64_t moe_phase_q85_wmma_calls[3]{};
+    std::uint64_t moe_dev_hp_calls[4]{};
     double prof_verify_mhc_ms = 0.0;
     double prof_verify_attn_ms = 0.0;
     double prof_verify_router_ms = 0.0;
     double prof_verify_moe_cpu_ms = 0.0;
     double prof_verify_moe_gpu_ms = 0.0;
     double prof_verify_head_ms = 0.0;
+    double prof_idx_score_ms = 0.0;
+    double prof_idx_cand_ms = 0.0;
+    double prof_idx_topk_ms = 0.0;
+    double prof_sparse_attn_ms = 0.0;
+    std::uint64_t prof_idx_score_calls = 0;
+    std::uint64_t prof_idx_topk_calls = 0;
+    std::uint64_t prof_idx_topk_large = 0;
+    std::uint64_t prof_idx_comp_len_sum = 0;
+    double sampling_cpu_ms = 0.0;
+    std::uint64_t sampling_q_reused = 0;
+    std::uint64_t sampling_draft_logits_saved_bytes = 0;
+    std::uint64_t sampling_reject_ops = 0;
+    std::uint64_t sampling_rejects = 0;
     EngramIoStats engram_io_stats{};
 };
 
@@ -230,6 +296,10 @@ class Executor {
                    std::vector<float>& out_last_logits);
 
     Result<std::vector<float>> eval_logprobs(const std::vector<std::uint32_t>& token_ids);
+    Result<std::vector<float>> eval_logprobs_phased(const std::vector<std::uint32_t>& token_ids,
+                                                    std::uint32_t prefix_tokens,
+                                                    std::uint32_t tail_phase_mode,
+                                                    std::uint32_t tail_verify_width);
 
     Result<std::vector<std::uint32_t>> generate_greedy(const std::vector<std::uint32_t>& prompt_ids,
                                                        std::uint32_t max_new_tokens,
@@ -260,6 +330,12 @@ class Executor {
     std::uint32_t prefix_cache_max_checkpoints() const noexcept { return prefix_cache_.max_checkpoints(); }
     std::size_t prefix_cache_max_bytes() const noexcept { return prefix_cache_.max_bytes(); }
     std::size_t prefix_cache_used_bytes() const noexcept { return prefix_cache_.used_bytes(); }
+    std::size_t prefix_cache_logical_bytes() const noexcept { return prefix_cache_.logical_bytes(); }
+    std::size_t prefix_cache_page_count() const noexcept { return prefix_cache_.page_count(); }
+    std::uint64_t prefix_cache_evictions() const noexcept { return prefix_cache_.evictions(); }
+    std::uint32_t prefix_cache_mode() const noexcept { return opt_.prefix_cache_mode; }
+    std::uint32_t sparse_opt() const noexcept { return opt_.sparse_opt; }
+    std::uint32_t sampling_opt() const noexcept { return opt_.sampling_opt; }
     std::size_t prefix_cache_size() const noexcept { return prefix_cache_.size(); }
     bool ngram_active() const noexcept { return opt_.enable_ngram && ngram_.enabled(); }
     std::uint32_t ngram_max_drafts() const noexcept { return ngram_.config().max_drafts; }
@@ -279,7 +355,8 @@ class Executor {
     Status embed_tokens_to_h(const std::uint32_t* token_ids, std::uint32_t count,
                              bool is_single_decode_graph);
     Status restore_prefix_checkpoint(const PrefixCheckpoint& cp);
-    Status save_prefix_checkpoint(const std::uint32_t* tokens, std::uint32_t len, bool include_dspark);
+    Status save_prefix_checkpoint(const std::uint32_t* tokens, std::uint32_t len, bool include_dspark,
+                                  double* save_ms_bucket = nullptr);
     Status commit_verify(std::uint32_t start_pos, std::uint32_t accept_total,
                          std::size_t engram_hist_before);
     Status seed_dspark_kv(std::uint32_t start_pos, std::uint32_t count);
@@ -289,7 +366,9 @@ class Executor {
                             std::uint32_t n_drafts, float temperature,
                             std::uint64_t& rng_state,
                             std::vector<std::uint32_t>& out_drafts,
-                            std::vector<std::vector<float>>* out_draft_logits);
+                            std::vector<std::vector<float>>* out_draft_logits,
+                            std::vector<SparseDist>* out_draft_dists = nullptr,
+                            SamplingScratch* scratch = nullptr);
     Status run_layer_moe(std::uint32_t layer_idx, std::uint32_t tokens,
                          const std::uint16_t* cur_h, std::uint16_t* alt_h,
                          MoePhase moe_phase);
@@ -442,6 +521,19 @@ class Executor {
     bool decode_graphs_captured_ = false;
 
     std::uint32_t pos_ = 0;
+    std::vector<std::uint32_t> gpu_tokens_;
+    std::uint32_t gpu_kv_valid_len_ = 0;
+    bool gpu_kv_clean_ = false;
+    std::uint64_t gpu_kv_gen_ = 0;
+    double stat_prefix_save_hint_ms_ = 0.0;
+    double stat_prefix_save_prompt_ms_ = 0.0;
+    double stat_prefix_save_final_ms_ = 0.0;
+    std::uint64_t stat_prefix_d2h_bytes_ = 0;
+    std::uint64_t stat_prefix_h2d_bytes_ = 0;
+    std::uint64_t stat_prefix_reused_rows_ = 0;
+    std::uint64_t stat_prefix_saved_rows_ = 0;
+    std::uint64_t stat_prefix_gpu_reused_rows_ = 0;
+    std::uint32_t stat_prefix_save_count_ = 0;
     std::uint64_t stat_gpu_routes_ = 0;
     std::vector<std::uint64_t> stat_gpu_dev_routes_;
     std::uint64_t stat_cpu_routes_ = 0;
@@ -486,12 +578,26 @@ class Executor {
     std::uint64_t stat_hp_seq_calls_ = 0;
     std::uint64_t stat_hp_grp_calls_ = 0;
     std::uint64_t stat_hp_q85_calls_ = 0;
+    std::uint64_t stat_moe_phase_fp8_calls_[3]{};
+    std::uint64_t stat_moe_phase_hp4_calls_[3]{};
+    std::uint64_t stat_moe_phase_hp5_calls_[3]{};
+    std::uint64_t stat_moe_phase_hp_fallback_[3]{};
+    std::uint64_t stat_moe_phase_q85_wmma_calls_[3]{};
+    std::uint64_t stat_moe_dev_hp_calls_[4]{};
     double prof_verify_mhc_ms_ = 0.0;
     double prof_verify_attn_ms_ = 0.0;
     double prof_verify_router_ms_ = 0.0;
     double prof_verify_moe_cpu_ms_ = 0.0;
     double prof_verify_moe_gpu_ms_ = 0.0;
     double prof_verify_head_ms_ = 0.0;
+    double prof_idx_score_ms_ = 0.0;
+    double prof_idx_cand_ms_ = 0.0;
+    double prof_idx_topk_ms_ = 0.0;
+    double prof_sparse_attn_ms_ = 0.0;
+    std::uint64_t prof_idx_score_calls_ = 0;
+    std::uint64_t prof_idx_topk_calls_ = 0;
+    std::uint64_t prof_idx_topk_large_ = 0;
+    std::uint64_t prof_idx_comp_len_sum_ = 0;
     std::uint64_t stat_spec_rounds_ = 0;
     std::uint64_t stat_spec_proposed_ = 0;
     std::uint64_t stat_spec_accepted_ = 0;

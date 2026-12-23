@@ -4049,6 +4049,506 @@ int test_p14_p15_highprec_and_q85_parity() {
     return 0;
 }
 
+int test_p18_q85_wmma_parity() {
+    int n_dev = 0;
+    if (hipGetDeviceCount(&n_dev) != hipSuccess || n_dev <= 0) return 0;
+    if (hipSetDevice(0) != hipSuccess) return 1;
+
+    constexpr std::uint32_t H = 256u;
+    constexpr std::uint32_t I = 128u;
+    constexpr std::uint32_t max_rows = 64u;
+    constexpr float swiglu_limit = 7.0f;
+
+    std::vector<std::uint16_t> h_x_bf16(static_cast<std::size_t>(max_rows) * H);
+    for (std::size_t i = 0; i < h_x_bf16.size(); ++i) {
+        const float v = std::sin(0.041f * static_cast<float>(i + 1u)) * 1.4f;
+        h_x_bf16[i] = f32_to_bf16(v);
+    }
+    const std::size_t w13_c_bytes = static_cast<std::size_t>(I) * (H >> 1);
+    const std::size_t w13_s_bytes = static_cast<std::size_t>(I) * (H >> 5);
+    const std::size_t w2_c_bytes = static_cast<std::size_t>(H) * (I >> 1);
+    const std::size_t w2_s_bytes = static_cast<std::size_t>(H) * (I >> 5);
+
+    std::uint32_t seed = 0x181818A5u;
+    auto next_u32 = [&]() {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed;
+    };
+    auto fill_c = [&](std::vector<std::uint8_t>& b) {
+        for (auto& x : b) x = static_cast<std::uint8_t>((next_u32() & 15u) | ((next_u32() & 15u) << 4));
+    };
+    auto fill_s = [&](std::vector<std::uint8_t>& b) {
+        for (auto& x : b) x = static_cast<std::uint8_t>(124u + (next_u32() % 5u));
+    };
+
+    std::vector<std::uint8_t> hw1c(w13_c_bytes), hw1s(w13_s_bytes), hw3c(w13_c_bytes),
+        hw3s(w13_s_bytes), hw2c(w2_c_bytes), hw2s(w2_s_bytes);
+    fill_c(hw1c); fill_s(hw1s); fill_c(hw3c); fill_s(hw3s); fill_c(hw2c); fill_s(hw2s);
+    auto alloc_up = [](std::uint8_t*& d_ptr, const std::vector<std::uint8_t>& h) -> bool {
+        void* p = nullptr;
+        if (hipMalloc(&p, h.size()) != hipSuccess) return false;
+        if (hipMemcpy(p, h.data(), h.size(), hipMemcpyHostToDevice) != hipSuccess) return false;
+        d_ptr = static_cast<std::uint8_t*>(p);
+        return true;
+    };
+    std::uint8_t *dw1c, *dw1s, *dw3c, *dw3s, *dw2c, *dw2s;
+    if (!alloc_up(dw1c, hw1c) || !alloc_up(dw1s, hw1s) ||
+        !alloc_up(dw3c, hw3c) || !alloc_up(dw3s, hw3s) ||
+        !alloc_up(dw2c, hw2c) || !alloc_up(dw2s, hw2s)) return 1;
+
+    std::uint16_t *d_x_bf16 = nullptr, *d_gate = nullptr, *d_up = nullptr;
+    std::int8_t *d_xq = nullptr, *d_mq = nullptr;
+    float *d_xsc = nullptr, *d_msc = nullptr, *d_wts = nullptr, *d_out_w = nullptr, *d_out_c = nullptr;
+    std::int32_t *d_xneg = nullptr, *d_mneg = nullptr;
+    std::uint32_t* d_tok = nullptr;
+    GpuMxfp4ExpertDesc* d_exp = nullptr;
+    GpuMxfp4Job* d_jobs = nullptr;
+    hipStream_t strm = nullptr;
+    const std::size_t out_bytes = static_cast<std::size_t>(max_rows) * H * sizeof(float);
+    if (hipStreamCreate(&strm) != hipSuccess ||
+        hipMalloc(&d_x_bf16, h_x_bf16.size() * sizeof(std::uint16_t)) != hipSuccess ||
+        hipMalloc(&d_gate, static_cast<std::size_t>(max_rows) * I * sizeof(std::uint16_t)) != hipSuccess ||
+        hipMalloc(&d_up, static_cast<std::size_t>(max_rows) * I * sizeof(std::uint16_t)) != hipSuccess ||
+        hipMalloc(&d_xq, static_cast<std::size_t>(max_rows) * H) != hipSuccess ||
+        hipMalloc(&d_xsc, static_cast<std::size_t>(max_rows) * (H >> 5) * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_xneg, static_cast<std::size_t>(max_rows) * (H >> 5) * sizeof(std::int32_t)) != hipSuccess ||
+        hipMalloc(&d_mq, static_cast<std::size_t>(max_rows) * I) != hipSuccess ||
+        hipMalloc(&d_msc, static_cast<std::size_t>(max_rows) * (I >> 5) * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_mneg, static_cast<std::size_t>(max_rows) * (I >> 5) * sizeof(std::int32_t)) != hipSuccess ||
+        hipMalloc(&d_tok, max_rows * sizeof(std::uint32_t)) != hipSuccess ||
+        hipMalloc(&d_wts, max_rows * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_exp, sizeof(GpuMxfp4ExpertDesc)) != hipSuccess ||
+        hipMalloc(&d_jobs, 4u * sizeof(GpuMxfp4Job)) != hipSuccess ||
+        hipMalloc(&d_out_w, out_bytes) != hipSuccess ||
+        hipMalloc(&d_out_c, out_bytes) != hipSuccess ||
+        hipMemcpy(d_x_bf16, h_x_bf16.data(), h_x_bf16.size() * sizeof(std::uint16_t),
+                  hipMemcpyHostToDevice) != hipSuccess ||
+        !launch_act_quant_q85_32(d_x_bf16, d_xq, d_xsc, d_xneg, max_rows, H, strm).ok()) return 1;
+
+    HostMxfp4Expert hv{};
+    hv.w1 = {hw1c.data(), hw1s.data(), I, H};
+    hv.w3 = {hw3c.data(), hw3s.data(), I, H};
+    hv.w2 = {hw2c.data(), hw2s.data(), H, I};
+    CpuMxfp4Moe cpu_moe(1u);
+
+    bool ok = true;
+    for (std::uint32_t rows : {1u, 7u, 8u, 9u, 15u, 16u, 17u, 31u, 32u, 33u}) {
+        std::vector<std::uint32_t> htok(rows);
+        std::vector<float> hwts(rows);
+        std::vector<CpuMoeRoute> rts;
+        for (std::uint32_t r = 0u; r < rows; ++r) {
+            htok[r] = r;
+            hwts[r] = 0.2f + 0.01f * static_cast<float>(r);
+            rts.push_back(CpuMoeRoute{0u, r, hwts[r]});
+        }
+        GpuMxfp4ExpertDesc ed{dw1c, dw1s, dw2c, dw2s, dw3c, dw3s, 0u, rows, 0u, 0u};
+        std::vector<GpuMxfp4Job> jobs;
+        for (std::uint32_t mo = 0u; mo < rows; mo += 32u) jobs.push_back(GpuMxfp4Job{0u, mo});
+        if (hipMemcpyAsync(d_tok, htok.data(), rows * sizeof(std::uint32_t), hipMemcpyHostToDevice, strm) != hipSuccess ||
+            hipMemcpyAsync(d_wts, hwts.data(), rows * sizeof(float), hipMemcpyHostToDevice, strm) != hipSuccess ||
+            hipMemcpyAsync(d_exp, &ed, sizeof(ed), hipMemcpyHostToDevice, strm) != hipSuccess ||
+            hipMemcpyAsync(d_jobs, jobs.data(), jobs.size() * sizeof(GpuMxfp4Job), hipMemcpyHostToDevice, strm) != hipSuccess ||
+            hipMemsetAsync(d_out_w, 0, static_cast<std::size_t>(rows) * H * sizeof(float), strm) != hipSuccess ||
+            !launch_mxfp4_multi_expert_q85_wmma(
+                d_exp, 1u, d_jobs, static_cast<std::uint32_t>(jobs.size()),
+                d_xq, d_xsc, d_xneg, d_tok, d_wts,
+                d_gate, d_up, d_mq, d_msc, d_mneg, d_out_w,
+                rows, H, I, swiglu_limit, strm).ok() ||
+            hipStreamSynchronize(strm) != hipSuccess) return 1;
+        std::vector<float> hw(static_cast<std::size_t>(rows) * H, 0.0f);
+        std::vector<float> hc(static_cast<std::size_t>(rows) * H, 0.0f);
+        if (hipMemcpy(hw.data(), d_out_w, hw.size() * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) return 1;
+        if (!cpu_moe.run(&hv, 1u, rts.data(), rows, h_x_bf16.data(), rows, H, I, swiglu_limit, hc.data()).ok()) return 1;
+        double mx = 0.0, sq = 0.0, rsq = 0.0;
+        for (std::size_t i = 0; i < hw.size(); ++i) {
+            if (!std::isfinite(hw[i]) || !std::isfinite(hc[i])) { ok = false; break; }
+            const double d = std::fabs(static_cast<double>(hw[i]) - static_cast<double>(hc[i]));
+            mx = std::max(mx, d);
+            sq += d * d;
+            rsq += static_cast<double>(hc[i]) * static_cast<double>(hc[i]);
+        }
+        const double rl2 = rsq > 0.0 ? std::sqrt(sq / rsq) : 0.0;
+        if (rl2 > 1e-4) {
+            std::fprintf(stderr, "p18_q85_wmma rows=%u FAIL max_abs=%.6g rel_l2=%.6g\n", rows, mx, rl2);
+            ok = false;
+        }
+    }
+    std::fprintf(stderr, "p18_q85_wmma_parity: %s\n", ok ? "PASS" : "FAIL");
+
+    (void)hipFree(dw1c); (void)hipFree(dw1s); (void)hipFree(dw3c); (void)hipFree(dw3s);
+    (void)hipFree(dw2c); (void)hipFree(dw2s);
+    (void)hipFree(d_x_bf16); (void)hipFree(d_gate); (void)hipFree(d_up);
+    (void)hipFree(d_xq); (void)hipFree(d_xsc); (void)hipFree(d_xneg);
+    (void)hipFree(d_mq); (void)hipFree(d_msc); (void)hipFree(d_mneg);
+    (void)hipFree(d_tok); (void)hipFree(d_wts); (void)hipFree(d_exp); (void)hipFree(d_jobs);
+    (void)hipFree(d_out_w); (void)hipFree(d_out_c);
+    (void)hipStreamDestroy(strm);
+    return ok ? 0 : 1;
+}
+
+int test_p20_prefix_cache_paged() {
+    PrefixCache cache;
+    const std::size_t pg_bytes = 256u;
+    cache.configure(true, 2u, 4096u);
+
+    auto p0 = std::make_shared<KvPage>();
+    p0->data.assign(pg_bytes, 0x11u);
+    auto p1 = std::make_shared<KvPage>();
+    p1->data.assign(pg_bytes, 0x22u);
+    auto p2 = std::make_shared<KvPage>();
+    p2->data.assign(pg_bytes, 0x33u);
+
+    auto make_cp = [&](std::uint32_t tok_end, std::uint32_t extra_tok,
+                       const std::vector<std::shared_ptr<const KvPage>>& pgs) {
+        PrefixCheckpoint cp;
+        cp.tokens.resize(tok_end);
+        for (std::uint32_t i = 0; i < tok_end; ++i) cp.tokens[i] = i + 1u;
+        if (extra_tok != 0u) cp.tokens.push_back(extra_tok);
+        cp.n_layers = 1u;
+        cp.sliding_window = 512u;
+        cp.head_dim = 512u;
+        cp.index_head_dim = 128u;
+        cp.kv_packed_v41 = true;
+        cp.paged = true;
+        KvSourceCheckpoint src;
+        src.layer_id = 0u;
+        src.ratio = 2u;
+        src.page_rows = 256u;
+        src.comp_row_bytes = 1u;
+        src.comp_rows = static_cast<std::uint32_t>(pgs.size()) * 256u;
+        src.comp_kv_pages = pgs;
+        cp.kv_sources.push_back(std::move(src));
+        return cp;
+    };
+
+    cache.put(make_cp(10u, 0u, {p0}));
+    const std::size_t used_after_parent = cache.used_bytes();
+    cache.put(make_cp(10u, 100u, {p0, p1}));
+    const std::size_t used_after_child = cache.used_bytes();
+    if (cache.page_count() != 2u || used_after_child >= cache.logical_bytes()) {
+        std::fprintf(stderr, "p20 paged sharing failed\n");
+        return 1;
+    }
+    const PrefixCheckpoint* hold_child =
+        cache.find_best_prefix_for_save(std::vector<std::uint32_t>{1,2,3,4,5,6,7,8,9,10,100}.data(),
+                                         11u, 1u, 512u, 512u, 128u, true);
+    if (hold_child == nullptr) {
+        std::fprintf(stderr, "p20 find_best_prefix_for_save failed\n");
+        return 1;
+    }
+    cache.put(make_cp(10u, 200u, {p0, p2}));
+    if (cache.size() != 2u || cache.evictions() != 1u || cache.page_count() != 3u) {
+        std::fprintf(stderr, "p20 parent eviction accounting failed size=%zu ev=%llu pages=%zu\n",
+                     cache.size(), static_cast<unsigned long long>(cache.evictions()), cache.page_count());
+        return 1;
+    }
+    if (hold_child->kv_sources[0].comp_kv_pages[0]->data[0] != 0x11u ||
+        hold_child->kv_sources[0].comp_kv_pages[1]->data[0] != 0x22u) {
+        std::fprintf(stderr, "p20 evicted parent corrupted child page\n");
+        return 1;
+    }
+    PrefixCheckpoint huge = make_cp(10u, 300u, {p0});
+    huge.win_kv.assign(8192u, 0x55u);
+    const std::size_t before_huge = cache.used_bytes();
+    cache.put(std::move(huge));
+    if (cache.used_bytes() != before_huge) {
+        std::fprintf(stderr, "p20 oversized entry altered used_bytes\n");
+        return 1;
+    }
+    cache.put(make_cp(10u, 200u, {p0, p2}));
+    if (cache.page_count() != 3u) {
+        std::fprintf(stderr, "p20 overwrite refcount failed\n");
+        return 1;
+    }
+    const PrefixCheckpoint* mismatch =
+        cache.find_best_prefix_for_save(std::vector<std::uint32_t>{1,2,3,4,5,6,7,8,9,10,200}.data(),
+                                         11u, 1u, 256u, 512u, 128u, true);
+    if (mismatch != nullptr) {
+        std::fprintf(stderr, "p20 geometry mismatch should not match\n");
+        return 1;
+    }
+    if (used_after_parent == 0u) return 1;
+    cache.clear();
+    if (cache.used_bytes() != 0u || cache.logical_bytes() != 0u || cache.page_count() != 0u) {
+        std::fprintf(stderr, "p20 clear failed\n");
+        return 1;
+    }
+    std::fprintf(stderr, "p20_prefix_cache_paged: PASS\n");
+    return 0;
+}
+
+int test_p21_sparse_opt_parity() {
+    std::uint32_t seed = 0x20261223u;
+    auto next_u32 = [&]() {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed;
+    };
+    hipStream_t strm = nullptr;
+    if (hipStreamCreate(&strm) != hipSuccess) return 1;
+
+    bool ok = true;
+    auto check_score = [&](bool is_fp4, bool use_cand) {
+        constexpr std::uint32_t tokens = 32u, comp_len = 300u, ratio = 2u, start_pos = 550u;
+        constexpr std::uint32_t H = 32u, D = 128u, cand_blk = 8u;
+        const std::uint32_t k_rb = is_fp4 ? v41_idx_k_row_bytes(D) : (D * 2u);
+        const std::uint32_t n_blk = (comp_len + cand_blk - 1u) / cand_blk;
+        const std::uint32_t stride = (n_blk + 31u) >> 5;
+        std::vector<std::uint16_t> hq(tokens * H * D), hw(tokens * H), hk(comp_len * D);
+        for (auto& v : hq) v = f32_to_bf16(static_cast<float>(static_cast<int>(next_u32() % 201u) - 100) * 0.02f);
+        for (auto& v : hw) v = f32_to_bf16(static_cast<float>(static_cast<int>(next_u32() % 201u) - 100) * 0.02f);
+        for (auto& v : hk) v = f32_to_bf16(static_cast<float>(static_cast<int>(next_u32() % 201u) - 100) * 0.02f);
+        std::vector<std::uint32_t> hc(tokens * stride, 0u);
+        if (use_cand) {
+            for (std::uint32_t t = 0u; t < tokens; ++t) {
+                for (std::uint32_t b = 0u; b < n_blk; ++b) {
+                    if ((b % 3u == 0u || ((t + b) % 5u == 0u)) && !(b >= 2u && b <= 7u)) {
+                        hc[t * stride + (b >> 5)] |= (1u << (b & 31u));
+                    }
+                }
+            }
+        }
+        std::uint16_t *dq = nullptr, *dw = nullptr, *dk16 = nullptr;
+        std::uint8_t* dk4 = nullptr;
+        std::uint32_t* dc = nullptr;
+        float *ds0 = nullptr, *ds1 = nullptr;
+        const std::size_t out_n = static_cast<std::size_t>(tokens) * comp_len;
+        (void)hipMalloc(&dq, hq.size() * 2u);
+        (void)hipMalloc(&dw, hw.size() * 2u);
+        (void)hipMalloc(&dk16, hk.size() * 2u);
+        (void)hipMalloc(&dc, hc.size() * 4u);
+        (void)hipMalloc(&ds0, out_n * 4u);
+        (void)hipMalloc(&ds1, out_n * 4u);
+        (void)hipMemcpy(dq, hq.data(), hq.size() * 2u, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dw, hw.data(), hw.size() * 2u, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dk16, hk.data(), hk.size() * 2u, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dc, hc.data(), hc.size() * 4u, hipMemcpyHostToDevice);
+        const void* kptr = dk16;
+        if (is_fp4) {
+            (void)hipMalloc(&dk4, static_cast<std::size_t>(comp_len) * k_rb);
+            if (!launch_kv_quant_fp4_pack(dk16, dk4, comp_len, D, k_rb, 32u, false, strm).ok()) ok = false;
+            kptr = dk4;
+        }
+        if (!launch_index_score(dq, kptr, is_fp4, k_rb, dw, use_cand ? dc : nullptr, cand_blk, stride,
+                                ds0, tokens, start_pos, ratio, comp_len, H, D, strm, nullptr, false).ok()) ok = false;
+        if (!launch_index_score(dq, kptr, is_fp4, k_rb, dw, use_cand ? dc : nullptr, cand_blk, stride,
+                                ds1, tokens, start_pos, ratio, comp_len, H, D, strm, nullptr, true).ok()) ok = false;
+        (void)hipStreamSynchronize(strm);
+        std::vector<float> s0(out_n), s1(out_n);
+        (void)hipMemcpy(s0.data(), ds0, out_n * 4u, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(s1.data(), ds1, out_n * 4u, hipMemcpyDeviceToHost);
+        for (std::size_t i = 0u; i < out_n; ++i) {
+            if (std::memcmp(&s0[i], &s1[i], sizeof(float)) != 0) {
+                std::fprintf(stderr, "p21 score mismatch fp4=%d cand=%d i=%zu %.8g vs %.8g\n",
+                             is_fp4 ? 1 : 0, use_cand ? 1 : 0, i, s0[i], s1[i]);
+                ok = false;
+                break;
+            }
+        }
+        (void)hipFree(dq); (void)hipFree(dw); (void)hipFree(dk16);
+        if (dk4) (void)hipFree(dk4);
+        (void)hipFree(dc); (void)hipFree(ds0); (void)hipFree(ds1);
+    };
+    check_score(true, true);
+    check_score(true, false);
+    check_score(false, true);
+
+    const std::uint32_t K = 2048u;
+    for (std::uint32_t clen : {K - 1u, K, K + 1u, 8191u, 8192u, 8193u, 16387u, 32768u}) {
+        const std::uint32_t toks = 2u;
+        const std::uint32_t k_out = std::min(K, clen);
+        const std::uint32_t start_pos = clen * 2u + 1u;
+        std::vector<float> hs(static_cast<std::size_t>(toks) * clen);
+        for (std::uint32_t t = 0u; t < toks; ++t) {
+            for (std::uint32_t i = 0u; i < clen; ++i) {
+                const std::uint32_t r = next_u32();
+                if (t == 1u && i % 7u != 0u) hs[t * clen + i] = -INFINITY;
+                else if (r % 19u == 0u) hs[t * clen + i] = 0.5f;
+                else hs[t * clen + i] = static_cast<float>(static_cast<int>(r % 10000u) - 5000) * 0.001f;
+            }
+        }
+        float* ds = nullptr;
+        std::int32_t *di0 = nullptr, *di1 = nullptr;
+        const std::size_t on = static_cast<std::size_t>(toks) * k_out;
+        (void)hipMalloc(&ds, hs.size() * 4u);
+        (void)hipMalloc(&di0, on * 4u);
+        (void)hipMalloc(&di1, on * 4u);
+        (void)hipMemcpy(ds, hs.data(), hs.size() * 4u, hipMemcpyHostToDevice);
+        if (!launch_index_topk(ds, di0, toks, start_pos, 2u, clen, k_out, 512u, strm, nullptr, false).ok()) ok = false;
+        if (!launch_index_topk(ds, di1, toks, start_pos, 2u, clen, k_out, 512u, strm, nullptr, true).ok()) ok = false;
+        (void)hipStreamSynchronize(strm);
+        std::vector<std::int32_t> i0(on), i1(on);
+        (void)hipMemcpy(i0.data(), di0, on * 4u, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(i1.data(), di1, on * 4u, hipMemcpyDeviceToHost);
+        if (i0 != i1) {
+            std::fprintf(stderr, "p21 topk mismatch clen=%u\n", clen);
+            ok = false;
+        }
+        (void)hipFree(ds); (void)hipFree(di0); (void)hipFree(di1);
+    }
+    std::fprintf(stderr, "p21_sparse_opt_parity: %s\n", ok ? "PASS" : "FAIL");
+    (void)hipStreamDestroy(strm);
+    return ok ? 0 : 1;
+}
+
+int test_p22_sampling_opt_parity() {
+    SamplingScratch scratch;
+    SparseDist p_dist, q_dist;
+    const std::vector<float> p_logits = {2.0f, 1.5f, 0.5f, -1.0f, 1.5f, -INFINITY, 0.2f, 2.2f};
+    const std::vector<float> q_logits = {1.8f, 1.7f, 0.2f, 0.9f, 0.4f, 0.1f, -2.0f, 1.6f};
+    bool ok = true;
+    auto dense_probs = [](const std::vector<float>& logits, float temp, float top_p, float min_p, std::uint32_t top_k) {
+        const std::size_t V = logits.size();
+        std::vector<float> out(V, 0.0f);
+        std::uint32_t best = 0u;
+        float mx = -INFINITY;
+        for (std::size_t i = 0; i < V; ++i) {
+            if (std::isfinite(logits[i]) && logits[i] > mx) {
+                mx = logits[i];
+                best = static_cast<std::uint32_t>(i);
+            }
+        }
+        if (!std::isfinite(mx) || temp <= 0.0f) {
+            out[best] = 1.0f;
+            return out;
+        }
+        const float inv_t = 1.0f / temp;
+        struct C { float v; std::uint32_t i; };
+        std::vector<C> cs;
+        if (top_k > 0u && top_k < V) {
+            for (std::size_t i = 0; i < V; ++i) cs.push_back({std::isfinite(logits[i]) ? logits[i] : -INFINITY, static_cast<std::uint32_t>(i)});
+            std::nth_element(cs.begin(), cs.begin() + top_k, cs.end(), [](const C& a, const C& b) {
+                return a.v > b.v || (a.v == b.v && a.i < b.i);
+            });
+            cs.resize(top_k);
+            for (auto& c : cs) c.v = std::isfinite(c.v) ? std::exp((c.v - mx) * inv_t) : 0.0f;
+            if (min_p > 0.0f) cs.erase(std::remove_if(cs.begin(), cs.end(), [min_p](const C& c) { return c.v < min_p; }), cs.end());
+        } else {
+            const float ml = (min_p > 0.0f) ? (mx + temp * std::log(min_p)) : (mx - 24.0f * temp);
+            for (std::size_t i = 0; i < V; ++i) {
+                if (!std::isfinite(logits[i]) || logits[i] < ml) continue;
+                const float p = std::exp((logits[i] - mx) * inv_t);
+                if (p > 0.0f) cs.push_back({p, static_cast<std::uint32_t>(i)});
+            }
+        }
+        if (cs.empty()) {
+            out[best] = 1.0f;
+            return out;
+        }
+        if (top_p < 1.0f && cs.size() > 1u) {
+            std::sort(cs.begin(), cs.end(), [](const C& a, const C& b) { return a.v > b.v || (a.v == b.v && a.i < b.i); });
+            double tot = 0.0;
+            for (const auto& c : cs) tot += static_cast<double>(c.v);
+            const double cut = static_cast<double>(top_p) * tot;
+            double acc = 0.0;
+            std::size_t keep = 0u;
+            for (std::size_t i = 0; i < cs.size(); ++i) {
+                acc += static_cast<double>(cs[i].v);
+                keep = i + 1u;
+                if (acc >= cut) break;
+            }
+            cs.resize(keep);
+        }
+        double tot = 0.0;
+        for (const auto& c : cs) tot += static_cast<double>(c.v);
+        if (!(tot > 0.0)) {
+            out[best] = 1.0f;
+            return out;
+        }
+        for (const auto& c : cs) out[c.i] = static_cast<float>(static_cast<double>(c.v) / tot);
+        return out;
+    };
+
+    for (float t : {0.0f, 0.2f, 0.7f, 1.0f}) {
+        for (float tp : {1.0f, 0.9f}) {
+            for (std::uint32_t tk : {0u, 1u, 4u}) {
+                for (float mp : {0.0f, 0.05f}) {
+                    const auto ref = dense_probs(p_logits, t, tp, mp, tk);
+                    build_filtered_sparse_dist(p_logits.data(), p_logits.size(), t, tp, mp, tk, scratch, p_dist);
+                    std::vector<float> got(p_logits.size(), 0.0f);
+                    for (const auto& kv : p_dist.probs) got[kv.first] = kv.second;
+                    for (std::size_t i = 0; i < ref.size(); ++i) {
+                        if (std::memcmp(&ref[i], &got[i], sizeof(float)) != 0) {
+                            std::fprintf(stderr, "p22 prob mismatch t=%.2f tp=%.2f tk=%u mp=%.2f i=%zu\n",
+                                         t, tp, tk, mp, i);
+                            ok = false;
+                        }
+                    }
+                    build_filtered_sparse_dist(q_logits.data(), q_logits.size(), t, 1.0f, 0.0f, 0u, scratch, q_dist);
+                    const auto qref = dense_probs(q_logits, t, 1.0f, 0.0f, 0u);
+                    double rsum_ref = 0.0;
+                    std::vector<float> rref(ref.size(), 0.0f);
+                    for (std::size_t i = 0; i < ref.size(); ++i) {
+                        rref[i] = ref[i] > qref[i] ? (ref[i] - qref[i]) : 0.0f;
+                        rsum_ref += static_cast<double>(rref[i]);
+                    }
+                    double rsum_got = 0.0;
+                    build_sparse_residual_dist(p_dist, q_dist, scratch, rsum_got);
+                    if (std::fabs(rsum_ref - rsum_got) > 1e-12) {
+                        std::fprintf(stderr, "p22 resid sum mismatch %.12g vs %.12g\n", rsum_ref, rsum_got);
+                        ok = false;
+                    }
+                    std::mt19937_64 r1(12345u), r2(12345u);
+                    for (int s = 0; s < 50; ++s) {
+                        const std::uint32_t d1 = sample_from_sparse_probs(p_dist.probs, p_dist.best_idx, r1);
+                        double tot = 0.0;
+                        for (float v : ref) tot += static_cast<double>(v);
+                        std::uniform_real_distribution<double> dist(0.0, tot);
+                        double x = dist(r2);
+                        std::uint32_t d2 = static_cast<std::uint32_t>(ref.size() - 1u);
+                        for (std::size_t i = 0; i < ref.size(); ++i) {
+                            x -= static_cast<double>(ref[i]);
+                            if (x <= 0.0) { d2 = static_cast<std::uint32_t>(i); break; }
+                        }
+                        if (d1 != d2) {
+                            std::fprintf(stderr, "p22 draw mismatch\n");
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    build_filtered_sparse_dist(p_logits.data(), p_logits.size(), 0.7f, 1.0f, 0.0f, 0u, scratch, p_dist);
+    build_filtered_sparse_dist(q_logits.data(), q_logits.size(), 0.7f, 1.0f, 0.0f, 0u, scratch, q_dist);
+    std::vector<double> counts(p_logits.size(), 0.0);
+    std::mt19937_64 rng(777u);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    constexpr int N = 20000;
+    for (int it = 0; it < N; ++it) {
+        const std::uint32_t d = sample_from_sparse_probs(q_dist.probs, q_dist.best_idx, rng);
+        float qd = 0.0f, pd = 0.0f;
+        for (const auto& kv : q_dist.probs) if (kv.first == d) qd = kv.second;
+        for (const auto& kv : p_dist.probs) if (kv.first == d) pd = kv.second;
+        const double u = u01(rng);
+        std::uint32_t tok = d;
+        if (!(qd > 0.0f && u * static_cast<double>(qd) <= static_cast<double>(pd))) {
+            double rsum = 0.0;
+            if (build_sparse_residual_dist(p_dist, q_dist, scratch, rsum)) {
+                tok = sample_from_sparse_probs(scratch.resid, p_dist.best_idx, rng);
+            } else {
+                tok = sample_from_sparse_probs(p_dist.probs, p_dist.best_idx, rng);
+            }
+        }
+        counts[tok] += 1.0;
+    }
+    double max_tv = 0.0;
+    for (const auto& kv : p_dist.probs) {
+        const double emp = counts[kv.first] / static_cast<double>(N);
+        max_tv = std::max(max_tv, std::fabs(emp - static_cast<double>(kv.second)));
+    }
+    if (max_tv > 0.015) {
+        std::fprintf(stderr, "p22 empirical dist mismatch max_err=%.6f\n", max_tv);
+        ok = false;
+    }
+    std::fprintf(stderr, "p22_sampling_opt_parity: %s (max_emp_err=%.5f)\n", ok ? "PASS" : "FAIL", max_tv);
+    return ok ? 0 : 1;
+}
+
 }
 
 int main() {
@@ -4071,5 +4571,9 @@ int main() {
     if (test_mxfp4_grouped_small_parity() != 0) return 1;
     if (test_mxfp4_cpu_gpu_stage_parity() != 0) return 1;
     if (test_p14_p15_highprec_and_q85_parity() != 0) return 1;
+    if (test_p18_q85_wmma_parity() != 0) return 1;
+    if (test_p20_prefix_cache_paged() != 0) return 1;
+    if (test_p21_sparse_opt_parity() != 0) return 1;
+    if (test_p22_sampling_opt_parity() != 0) return 1;
     return 0;
 }
