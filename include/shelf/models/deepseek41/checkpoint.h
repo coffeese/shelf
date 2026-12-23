@@ -113,6 +113,7 @@ struct LoadOptions {
     std::uint32_t max_layers = 0;
     std::string engram_token_map_path;
     std::string expert_profile_path;
+    float expert_profile_decode_weight = -1.0f;
     std::string expert_keep_map_path;
     float gpu_protect_ratio = 1.0f / 3.0f;
     bool disable_engram = false;
@@ -188,6 +189,13 @@ class Checkpoint {
         }
         return total;
     }
+    std::size_t device_dspark_expert_count(std::size_t slot) const noexcept {
+        std::size_t total = 0;
+        for (const auto& lw : dspark_.layers) {
+            if (slot < lw.gpu_experts.size()) total += lw.gpu_experts[slot].size();
+        }
+        return total;
+    }
 
   private:
     Config cfg_{};
@@ -215,7 +223,8 @@ std::size_t compute_gpu_protect_count(std::size_t n_slots, float ratio) noexcept
 
 Result<std::vector<std::vector<float>>> load_expert_priors(const Config& cfg,
                                                            std::uint32_t active_layers,
-                                                           const std::string& profile_path);
+                                                           const std::string& profile_path,
+                                                           float decode_weight = -1.0f);
 
 Result<std::vector<std::vector<std::uint8_t>>> load_expert_keep_mask(const Config& cfg,
                                                                      std::uint32_t active_layers,

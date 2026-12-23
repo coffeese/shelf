@@ -196,6 +196,7 @@ ExecLayoutDims compute_exec_layout(const Config& c, std::uint32_t n_layers, bool
             }
         }
         dreq(static_cast<std::size_t>(d.max_v) * c.vocab_size, 4u);
+        dreq(static_cast<std::size_t>(d.max_v), sizeof(std::uint32_t));
         if (want_dspark) {
             dreq(static_cast<std::size_t>(mh_cap) * n_targets * H, 2u);
             dreq(static_cast<std::size_t>(mh_cap) * H, 2u);
@@ -203,6 +204,7 @@ ExecLayoutDims compute_exec_layout(const Config& c, std::uint32_t n_layers, bool
                 dreq(static_cast<std::size_t>(c.sliding_window) * HD, 2u);
             }
             dreq(static_cast<std::size_t>(B) * c.vocab_size, 4u);
+            dreq(static_cast<std::size_t>(B) + 1u, sizeof(std::uint32_t));
             dreq(static_cast<std::size_t>(B) * mr, 2u);
             dreq(static_cast<std::size_t>(B), 4u);
         }
@@ -1166,10 +1168,12 @@ Executor::Executor(Executor&& other) noexcept
       d_comp_kv_staging_(std::move(other.d_comp_kv_staging_)),
       d_comp_sc_staging_(std::move(other.d_comp_sc_staging_)),
       d_verify_logits_(other.d_verify_logits_),
+      d_verify_ids_(other.d_verify_ids_),
       d_main_hidden_(other.d_main_hidden_),
       d_main_x_(other.d_main_x_),
       d_dspark_win_kv_(std::move(other.d_dspark_win_kv_)),
       d_dspark_logits_(other.d_dspark_logits_),
+      d_dspark_ids_(other.d_dspark_ids_),
       d_dspark_markov_emb_(other.d_dspark_markov_emb_),
       d_dspark_conf_(other.d_dspark_conf_),
       verify_enabled_(other.verify_enabled_),
@@ -1194,6 +1198,9 @@ Executor::Executor(Executor&& other) noexcept
       h_moe_cpu_f32_(other.h_moe_cpu_f32_),
       h_decode_tok_(other.h_decode_tok_),
       h_decode_pos_(other.h_decode_pos_),
+      h_verify_ids_(other.h_verify_ids_),
+      h_dspark_ids_(other.h_dspark_ids_),
+      h_dspark_conf_(other.h_dspark_conf_),
       h_ex_tok_idx_(other.h_ex_tok_idx_),
       h_ex_weights_(other.h_ex_weights_),
       h_ex_meta_experts_(other.h_ex_meta_experts_),
@@ -1205,6 +1212,7 @@ Executor::Executor(Executor&& other) noexcept
       decode_graphs_captured_(other.decode_graphs_captured_),
       pos_(other.pos_),
       stat_gpu_routes_(other.stat_gpu_routes_),
+      stat_gpu_dev_routes_(std::move(other.stat_gpu_dev_routes_)),
       stat_cpu_routes_(other.stat_cpu_routes_),
       stat_stream_routes_(other.stat_stream_routes_),
       stat_cache_promotes_(other.stat_cache_promotes_),
@@ -1218,9 +1226,20 @@ Executor::Executor(Executor&& other) noexcept
       prof_moe_cpu_ms_(other.prof_moe_cpu_ms_),
       prof_head_ms_(other.prof_head_ms_),
       prof_dspark_ms_(other.prof_dspark_ms_),
+      prof_verify_ms_(other.prof_verify_ms_),
+      prof_commit_ms_(other.prof_commit_ms_),
       stat_spec_rounds_(other.stat_spec_rounds_),
       stat_spec_proposed_(other.stat_spec_proposed_),
       stat_spec_accepted_(other.stat_spec_accepted_),
+      stat_dspark_proposed_(other.stat_dspark_proposed_),
+      stat_dspark_accepted_(other.stat_dspark_accepted_),
+      stat_dspark_conf_stops_(other.stat_dspark_conf_stops_),
+      stat_dspark_gpu_routes_(other.stat_dspark_gpu_routes_),
+      stat_dspark_cpu_routes_(other.stat_dspark_cpu_routes_),
+      stat_verify_rows_(other.stat_verify_rows_),
+      stat_committed_tokens_(other.stat_committed_tokens_),
+      stat_logits_d2h_bytes_(other.stat_logits_d2h_bytes_),
+      stat_logits_d2h_syncs_(other.stat_logits_d2h_syncs_),
       stat_ngram_direct_hits_(other.stat_ngram_direct_hits_),
       stat_ngram_tail_hits_(other.stat_ngram_tail_hits_),
       stat_ngram_dspark_skipped_(other.stat_ngram_dspark_skipped_),
@@ -1228,8 +1247,12 @@ Executor::Executor(Executor&& other) noexcept
       stat_ngram_accepted_(other.stat_ngram_accepted_),
       prefill_route_counts_(std::move(other.prefill_route_counts_)),
       decode_route_counts_(std::move(other.decode_route_counts_)),
+      decode_only_route_counts_(std::move(other.decode_only_route_counts_)),
+      verify_route_counts_(std::move(other.verify_route_counts_)),
       recorded_prefill_tokens_(other.recorded_prefill_tokens_),
-      recorded_decode_tokens_(other.recorded_decode_tokens_) {
+      recorded_decode_tokens_(other.recorded_decode_tokens_),
+      recorded_decode_only_tokens_(other.recorded_decode_only_tokens_),
+      recorded_verify_tokens_(other.recorded_verify_tokens_) {
     other.ckpt_ = nullptr;
     other.stream0_ = nullptr;
     other.d2h_stream_ = nullptr;
@@ -1251,6 +1274,11 @@ Executor::Executor(Executor&& other) noexcept
     other.h_moe_cpu_f32_ = nullptr;
     other.h_decode_tok_ = nullptr;
     other.h_decode_pos_ = nullptr;
+    other.h_verify_ids_ = nullptr;
+    other.h_dspark_ids_ = nullptr;
+    other.h_dspark_conf_ = nullptr;
+    other.d_verify_ids_ = nullptr;
+    other.d_dspark_ids_ = nullptr;
     other.h_ex_tok_idx_ = nullptr;
     other.h_ex_weights_ = nullptr;
     other.h_ex_meta_experts_ = nullptr;
@@ -1340,6 +1368,11 @@ Status Executor::shutdown() noexcept {
         h_moe_in_bf16_ = nullptr;
         h_embed_staging_ = nullptr;
         h_moe_cpu_f32_ = nullptr;
+        h_decode_tok_ = nullptr;
+        h_decode_pos_ = nullptr;
+        h_verify_ids_ = nullptr;
+        h_dspark_ids_ = nullptr;
+        h_dspark_conf_ = nullptr;
         h_ex_tok_idx_ = nullptr;
         h_ex_weights_ = nullptr;
         h_ex_meta_experts_ = nullptr;
@@ -1653,6 +1686,13 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
     hreq(static_cast<std::size_t>(T) * H, sizeof(float));
     hreq(1u, sizeof(std::uint32_t));
     hreq(1u, sizeof(std::uint32_t));
+    if (want_verify) {
+        hreq(static_cast<std::size_t>(max_v), sizeof(std::uint32_t));
+        if (want_dspark) {
+            hreq(static_cast<std::size_t>(c.dspark_block_size) + 1u, sizeof(std::uint32_t));
+            hreq(static_cast<std::size_t>(c.dspark_block_size), sizeof(float));
+        }
+    }
     hreq(static_cast<std::size_t>(kMetaHostSlots) * T, sizeof(std::uint32_t));
     hreq(static_cast<std::size_t>(kMetaHostSlots) * T, sizeof(float));
     hreq(static_cast<std::size_t>(kMetaHostSlots) * meta_expert_cap, sizeof(GpuMxfp4ExpertDesc));
@@ -1684,6 +1724,18 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
                                           static_cast<std::size_t>(T) * H);
     ex.h_decode_tok_ = bump_alloc<std::uint32_t>(ex.pinned_host_base_, hoff, ex.pinned_host_cap_, 1u);
     ex.h_decode_pos_ = bump_alloc<std::uint32_t>(ex.pinned_host_base_, hoff, ex.pinned_host_cap_, 1u);
+    if (want_verify) {
+        ex.h_verify_ids_ = bump_alloc<std::uint32_t>(ex.pinned_host_base_, hoff, ex.pinned_host_cap_,
+                                                     static_cast<std::size_t>(max_v));
+        if (want_dspark) {
+            ex.h_dspark_ids_ = bump_alloc<std::uint32_t>(
+                ex.pinned_host_base_, hoff, ex.pinned_host_cap_,
+                static_cast<std::size_t>(c.dspark_block_size) + 1u);
+            ex.h_dspark_conf_ = bump_alloc<float>(
+                ex.pinned_host_base_, hoff, ex.pinned_host_cap_,
+                static_cast<std::size_t>(c.dspark_block_size));
+        }
+    }
     ex.h_ex_tok_idx_ = bump_alloc<std::uint32_t>(
         ex.pinned_host_base_, hoff, ex.pinned_host_cap_, static_cast<std::size_t>(kMetaHostSlots) * T);
     ex.h_ex_weights_ = bump_alloc<float>(
@@ -1695,6 +1747,7 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
         ex.pinned_host_base_, hoff, ex.pinned_host_cap_,
         static_cast<std::size_t>(kMetaHostSlots) * meta_job_cap);
     ex.dev_routes_.resize(checkpoint.devices().size());
+    ex.stat_gpu_dev_routes_.assign(checkpoint.devices().size(), 0u);
     ex.cpu_routes_.reserve(static_cast<std::size_t>(T) * c.num_experts_per_tok);
     ex.decode_pre_moe_graphs_.assign(n_layers, nullptr);
     ex.decode_shared_graphs_.assign(n_layers, nullptr);
@@ -1727,6 +1780,8 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
         }
         ex.d_verify_logits_ = bump_alloc<float>(
             ex.dspark_buf_base_, doff, ex.dspark_buf_cap_, static_cast<std::size_t>(max_v) * c.vocab_size);
+        ex.d_verify_ids_ = bump_alloc<std::uint32_t>(
+            ex.dspark_buf_base_, doff, ex.dspark_buf_cap_, static_cast<std::size_t>(max_v));
         ex.verify_enabled_ = true;
         ex.max_verify_tokens_ = max_v;
         if (want_dspark) {
@@ -1743,6 +1798,8 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
             }
             ex.d_dspark_logits_ = bump_alloc<float>(
                 ex.dspark_buf_base_, doff, ex.dspark_buf_cap_, static_cast<std::size_t>(B) * c.vocab_size);
+            ex.d_dspark_ids_ = bump_alloc<std::uint32_t>(
+                ex.dspark_buf_base_, doff, ex.dspark_buf_cap_, static_cast<std::size_t>(B) + 1u);
             ex.d_dspark_markov_emb_ = bump_alloc<std::uint16_t>(
                 ex.dspark_buf_base_, doff, ex.dspark_buf_cap_, static_cast<std::size_t>(B) * mr);
             ex.d_dspark_conf_ = bump_alloc<float>(
@@ -1757,6 +1814,8 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
     if (options.record_expert_profile) {
         ex.prefill_route_counts_.assign(n_layers, std::vector<std::uint64_t>(c.n_routed_experts, 0u));
         ex.decode_route_counts_.assign(n_layers, std::vector<std::uint64_t>(c.n_routed_experts, 0u));
+        ex.decode_only_route_counts_.assign(n_layers, std::vector<std::uint64_t>(c.n_routed_experts, 0u));
+        ex.verify_route_counts_.assign(n_layers, std::vector<std::uint64_t>(c.n_routed_experts, 0u));
     }
 
     std::size_t total_gpu_slots = 0u;
@@ -1994,6 +2053,7 @@ Status Executor::reset() {
     drain_dynamic_cache();
     pos_ = 0u;
     stat_gpu_routes_ = 0u;
+    std::fill(stat_gpu_dev_routes_.begin(), stat_gpu_dev_routes_.end(), 0u);
     stat_cpu_routes_ = 0u;
     stat_stream_routes_ = 0u;
     stat_cache_promotes_ = 0u;
@@ -2006,9 +2066,20 @@ Status Executor::reset() {
     prof_moe_cpu_ms_ = 0.0;
     prof_head_ms_ = 0.0;
     prof_dspark_ms_ = 0.0;
+    prof_verify_ms_ = 0.0;
+    prof_commit_ms_ = 0.0;
     stat_spec_rounds_ = 0;
     stat_spec_proposed_ = 0;
     stat_spec_accepted_ = 0;
+    stat_dspark_proposed_ = 0;
+    stat_dspark_accepted_ = 0;
+    stat_dspark_conf_stops_ = 0;
+    stat_dspark_gpu_routes_ = 0;
+    stat_dspark_cpu_routes_ = 0;
+    stat_verify_rows_ = 0;
+    stat_committed_tokens_ = 0;
+    stat_logits_d2h_bytes_ = 0;
+    stat_logits_d2h_syncs_ = 0;
     stat_ngram_direct_hits_ = 0;
     stat_ngram_tail_hits_ = 0;
     stat_ngram_dspark_skipped_ = 0;
@@ -2389,7 +2460,8 @@ Status Executor::emit_decode_pre_moe(std::uint32_t l, std::uint8_t*& shared_comp
 }
 
 Status Executor::run_layer_moe(std::uint32_t layer_idx, std::uint32_t tokens,
-                               const std::uint16_t* cur_h, std::uint16_t* alt_h) {
+                               const std::uint16_t* cur_h, std::uint16_t* alt_h,
+                               MoePhase moe_phase) {
     const auto& c = ckpt_->config();
     const auto& lw = ckpt_->layer(layer_idx);
     const std::uint32_t H = c.hidden_size;
@@ -2476,13 +2548,15 @@ Status Executor::run_layer_moe(std::uint32_t layer_idx, std::uint32_t tokens,
                    "hipMemsetAsync(moe_out)", __FILE__, __LINE__);
     if (!st.ok()) return st;
 
-    return run_layer_moe_body(layer_idx, tokens, shared_fp8, cur_h, alt_h, t_rs0, async_x_d2h);
+    return run_layer_moe_body(layer_idx, tokens, shared_fp8, cur_h, alt_h, t_rs0, async_x_d2h,
+                              moe_phase);
 }
 
 Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t tokens, bool shared_fp8,
                                     const std::uint16_t* cur_h, std::uint16_t* alt_h,
                                     std::chrono::steady_clock::time_point t_rs0,
-                                    bool async_x_d2h) {
+                                    bool async_x_d2h,
+                                    MoePhase moe_phase) {
     const auto& c = ckpt_->config();
     const auto& lw = ckpt_->layer(layer_idx);
     const std::uint32_t H = c.hidden_size;
@@ -2511,14 +2585,24 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
     const auto& cur_loc = dyn_cache_ ? dyn_cache_->expert_loc[layer_idx] : lw.expert_loc;
     for (auto& dr : dev_routes_) dr.clear();
     cpu_routes_.clear();
-    const bool is_prefill_step = (pos_ == 0u);
+    const bool is_prefill_step = (moe_phase == MoePhase::Prefill);
+    const bool is_verify_step = (moe_phase == MoePhase::Verify);
     auto* rec_row = opt_.record_expert_profile
                         ? &(is_prefill_step ? prefill_route_counts_[layer_idx]
                                             : decode_route_counts_[layer_idx])
                         : nullptr;
+    auto* rec_sub_row = opt_.record_expert_profile && !is_prefill_step
+                            ? &(is_verify_step ? verify_route_counts_[layer_idx]
+                                               : decode_only_route_counts_[layer_idx])
+                            : nullptr;
     if (opt_.record_expert_profile && layer_idx == 0u) {
-        if (is_prefill_step) recorded_prefill_tokens_ += tokens;
-        else recorded_decode_tokens_ += tokens;
+        if (is_prefill_step) {
+            recorded_prefill_tokens_ += tokens;
+        } else {
+            recorded_decode_tokens_ += tokens;
+            if (is_verify_step) recorded_verify_tokens_ += tokens;
+            else recorded_decode_only_tokens_ += tokens;
+        }
     }
     for (std::uint32_t t = 0; t < tokens; ++t) {
         for (std::uint32_t k = 0; k < topk; ++k) {
@@ -2528,15 +2612,21 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
             if (rec_row != nullptr && e < rec_row->size()) {
                 ++(*rec_row)[e];
             }
+            if (rec_sub_row != nullptr && e < rec_sub_row->size()) {
+                ++(*rec_sub_row)[e];
+            }
             if (dyn_cache_) {
                 dyn_cache_->expert_score[layer_idx][e] += 1.0f;
                 dyn_cache_->expert_last_step[layer_idx][e] = dyn_cache_->step_clock;
             }
             const auto& loc = cur_loc[e];
             if (loc.device_slot >= 0) {
-                dev_routes_[static_cast<std::size_t>(loc.device_slot)].push_back(
-                    GpuMoeRoute{loc.expert_index, t, w});
+                const std::size_t dslot = static_cast<std::size_t>(loc.device_slot);
+                dev_routes_[dslot].push_back(GpuMoeRoute{loc.expert_index, t, w});
                 ++stat_gpu_routes_;
+                if (dslot < stat_gpu_dev_routes_.size()) {
+                    ++stat_gpu_dev_routes_[dslot];
+                }
             } else {
                 cpu_routes_.push_back(CpuMoeRoute{e, t, w});
                 ++stat_cpu_routes_;
@@ -2871,7 +2961,9 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
                                std::vector<float>* out_all_logits,
                                bool capture_main_hidden,
                                const std::uint32_t* eval_next_targets,
-                               std::vector<float>* out_target_logprobs) {
+                               std::vector<float>* out_target_logprobs,
+                               std::vector<std::uint32_t>* out_all_argmax_ids,
+                               MoePhase moe_phase) {
     if (count == 0u) return Status::make_ok();
     if (pos_ + count > opt_.max_seq_len) {
         return Status::out_of_range("deepseek41: sequence exceeds max_seq_len", __FILE__, __LINE__);
@@ -3032,7 +3124,7 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
             if (!st.ok()) return st;
             const bool shared_fp8 =
                 (lw.shared_w1.dtype == TensorDType::F8_E4M3 && lw.shared_w3.dtype == TensorDType::F8_E4M3);
-            st = run_layer_moe_body(l, 1u, shared_fp8, d_h_alt_, d_h_, t_rs0);
+            st = run_layer_moe_body(l, 1u, shared_fp8, d_h_alt_, d_h_, t_rs0, false, moe_phase);
             if (!st.ok()) return st;
         }
         decode_graphs_captured_ = true;
@@ -3406,7 +3498,7 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
             prof_mhc_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mhc1).count();
         }
 
-        st = run_layer_moe(l, count, cur_h, alt_h);
+        st = run_layer_moe(l, count, cur_h, alt_h, moe_phase);
         if (!st.ok()) return st;
         std::swap(cur_h, alt_h);
         std::swap(cur_pre, nxt_pre);
@@ -3461,6 +3553,29 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
         if (opt_.profile) {
             prof_head_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_hd0).count();
         }
+    } else if (out_all_argmax_ids != nullptr) {
+        const auto t_hd0 = std::chrono::steady_clock::now();
+        st = launch_mhc_pre_norm(cur_h, cur_pre, ckpt_->norm_weight(),
+                                 d_x_, count, HC, H, c.rms_norm_eps, stream0_);
+        if (!st.ok()) return st;
+        st = run_lm_head(d_x_, d_verify_logits_, count);
+        if (!st.ok()) return st;
+        st = launch_argmax_rows_f32(d_verify_logits_, d_verify_ids_, count, c.vocab_size, stream0_);
+        if (!st.ok()) return st;
+        const std::size_t bytes = static_cast<std::size_t>(count) * sizeof(std::uint32_t);
+        st = hip_check(hipMemcpyAsync(h_verify_ids_, d_verify_ids_, bytes,
+                                      hipMemcpyDeviceToHost, stream0_),
+                       "hipMemcpyAsync(verify_ids)", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+        st = hip_check(hipStreamSynchronize(stream0_), "hipStreamSynchronize(verify_ids)",
+                       __FILE__, __LINE__);
+        if (!st.ok()) return st;
+        out_all_argmax_ids->assign(h_verify_ids_, h_verify_ids_ + count);
+        stat_logits_d2h_bytes_ += bytes;
+        ++stat_logits_d2h_syncs_;
+        if (opt_.profile) {
+            prof_head_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_hd0).count();
+        }
     } else if (out_all_logits != nullptr) {
         const auto t_hd0 = std::chrono::steady_clock::now();
         st = launch_mhc_pre_norm(cur_h, cur_pre, ckpt_->norm_weight(),
@@ -3469,13 +3584,16 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
         st = run_lm_head(d_x_, d_verify_logits_, count);
         if (!st.ok()) return st;
         out_all_logits->resize(static_cast<std::size_t>(count) * c.vocab_size);
+        const std::size_t bytes = out_all_logits->size() * sizeof(float);
         st = hip_check(hipMemcpyAsync(out_all_logits->data(), d_verify_logits_,
-                                      out_all_logits->size() * sizeof(float),
+                                      bytes,
                                       hipMemcpyDeviceToHost, stream0_),
                        "hipMemcpyAsync(verify_logits)", __FILE__, __LINE__);
         if (!st.ok()) return st;
         st = hip_check(hipStreamSynchronize(stream0_), "hipStreamSynchronize(verify_logits)", __FILE__, __LINE__);
         if (!st.ok()) return st;
+        stat_logits_d2h_bytes_ += bytes;
+        ++stat_logits_d2h_syncs_;
         if (opt_.profile) {
             prof_head_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_hd0).count();
         }
@@ -3489,12 +3607,15 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
         st = run_lm_head(d_x_, d_logits_, 1u);
         if (!st.ok()) return st;
         out_last_logits->resize(c.vocab_size);
+        const std::size_t bytes = c.vocab_size * sizeof(float);
         st = hip_check(hipMemcpyAsync(out_last_logits->data(), d_logits_,
-                                      c.vocab_size * sizeof(float), hipMemcpyDeviceToHost, stream0_),
+                                      bytes, hipMemcpyDeviceToHost, stream0_),
                        "hipMemcpyAsync(logits)", __FILE__, __LINE__);
         if (!st.ok()) return st;
         st = hip_check(hipStreamSynchronize(stream0_), "hipStreamSynchronize(logits)", __FILE__, __LINE__);
         if (!st.ok()) return st;
+        stat_logits_d2h_bytes_ += bytes;
+        ++stat_logits_d2h_syncs_;
         if (opt_.profile) {
             prof_head_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_hd0).count();
         }
@@ -3560,6 +3681,7 @@ Status Executor::restore_prefix_checkpoint(const PrefixCheckpoint& cp) {
     }
     drain_dynamic_cache();
     stat_gpu_routes_ = 0u;
+    std::fill(stat_gpu_dev_routes_.begin(), stat_gpu_dev_routes_.end(), 0u);
     stat_cpu_routes_ = 0u;
     stat_stream_routes_ = 0u;
     stat_cache_promotes_ = 0u;
@@ -3572,9 +3694,20 @@ Status Executor::restore_prefix_checkpoint(const PrefixCheckpoint& cp) {
     prof_moe_cpu_ms_ = 0.0;
     prof_head_ms_ = 0.0;
     prof_dspark_ms_ = 0.0;
+    prof_verify_ms_ = 0.0;
+    prof_commit_ms_ = 0.0;
     stat_spec_rounds_ = 0u;
     stat_spec_proposed_ = 0u;
     stat_spec_accepted_ = 0u;
+    stat_dspark_proposed_ = 0u;
+    stat_dspark_accepted_ = 0u;
+    stat_dspark_conf_stops_ = 0u;
+    stat_dspark_gpu_routes_ = 0u;
+    stat_dspark_cpu_routes_ = 0u;
+    stat_verify_rows_ = 0u;
+    stat_committed_tokens_ = 0u;
+    stat_logits_d2h_bytes_ = 0u;
+    stat_logits_d2h_syncs_ = 0u;
     stat_ngram_direct_hits_ = 0u;
     stat_ngram_tail_hits_ = 0u;
     stat_ngram_dspark_skipped_ = 0u;
@@ -3919,8 +4052,10 @@ Status Executor::run_dspark_layer_moe(std::uint32_t mtp_idx, std::uint32_t token
             if (loc.device_slot >= 0) {
                 dev_routes_[static_cast<std::size_t>(loc.device_slot)].push_back(
                     GpuMoeRoute{loc.expert_index, t, w});
+                ++stat_dspark_gpu_routes_;
             } else {
                 cpu_routes_.push_back(CpuMoeRoute{e, t, w});
+                ++stat_dspark_cpu_routes_;
             }
         }
     }
@@ -4182,54 +4317,164 @@ Status Executor::run_dspark_draft(std::uint32_t cur_pos, std::uint32_t anchor_to
         out_draft_logits->reserve(k_steps);
     }
 
-    std::vector<float> row_logits(V);
-    std::vector<std::uint8_t> no_seen;
-    std::mt19937_64 local_rng(rng_state);
-    std::uint32_t prev_tok = anchor_tok;
-    float cum_prob = 1.0f;
-    for (std::uint32_t i = 0; i < k_steps; ++i) {
-        float* row_dev = d_dspark_logits_ + static_cast<std::size_t>(i) * V;
-        std::uint16_t* emb_dev = d_dspark_markov_emb_ + static_cast<std::size_t>(i) * R;
-        if (ds.markov_embed != nullptr && ds.markov_head != nullptr && R > 0u) {
-            st = launch_gather_bf16_row(ds.markov_embed, prev_tok, emb_dev, R, stream0_);
-            if (!st.ok()) return st;
-            st = launch_add_bf16_matvec_to_f32(emb_dev, ds.markov_head, row_dev, V, R, stream0_);
-            if (!st.ok()) return st;
-        }
-        float conf_val = 0.0f;
-        if (use_conf) {
-            st = launch_dspark_confidence(d_sub_out_ + static_cast<std::size_t>(i) * H, emb_dev,
-                                          ds.confidence_proj, d_dspark_conf_ + i, 1u, H, R, stream0_);
-            if (!st.ok()) return st;
-            st = hip_check(hipMemcpyAsync(&conf_val, d_dspark_conf_ + i, sizeof(float),
-                                          hipMemcpyDeviceToHost, stream0_),
-                           "hipMemcpyAsync(ds_conf)", __FILE__, __LINE__);
-            if (!st.ok()) return st;
-        }
-        st = hip_check(hipMemcpyAsync(row_logits.data(), row_dev, V * sizeof(float),
-                                      hipMemcpyDeviceToHost, stream0_),
-                       "hipMemcpyAsync(ds_logits)", __FILE__, __LINE__);
+    const bool use_gpu_argmax = (temperature <= 0.0f && out_draft_logits == nullptr &&
+                                 opt_.gpu_argmax_mode > 0u && d_dspark_ids_ != nullptr &&
+                                 h_dspark_ids_ != nullptr && h_dspark_conf_ != nullptr);
+    const bool use_markov = (ds.markov_embed != nullptr && ds.markov_head != nullptr && R > 0u);
+    if (use_gpu_argmax && opt_.gpu_argmax_mode >= 2u) {
+        h_dspark_ids_[0] = anchor_tok;
+        st = hip_check(hipMemcpyAsync(d_dspark_ids_, h_dspark_ids_, sizeof(std::uint32_t),
+                                      hipMemcpyHostToDevice, stream0_),
+                       "hipMemcpyAsync(ds_anchor_id)", __FILE__, __LINE__);
         if (!st.ok()) return st;
-        st = hip_check(hipStreamSynchronize(stream0_), "hipStreamSynchronize(ds_logits)", __FILE__, __LINE__);
-        if (!st.ok()) return st;
-        if (use_conf) {
-            const float prob = 1.0f / (1.0f + std::exp(-conf_val));
-            cum_prob *= prob;
-            if (cum_prob < opt_.dspark_conf_threshold) {
-                break;
+        for (std::uint32_t i = 0; i < k_steps; ++i) {
+            float* row_dev = d_dspark_logits_ + static_cast<std::size_t>(i) * V;
+            std::uint16_t* emb_dev = d_dspark_markov_emb_ + static_cast<std::size_t>(i) * R;
+            if (use_markov) {
+                st = launch_gather_bf16_row_from_ptr(ds.markov_embed, d_dspark_ids_ + i,
+                                                     emb_dev, R, stream0_);
+                if (!st.ok()) return st;
+                st = launch_add_bf16_matvec_to_f32(emb_dev, ds.markov_head, row_dev, V, R, stream0_);
+                if (!st.ok()) return st;
             }
+            if (use_conf) {
+                st = launch_dspark_confidence(d_sub_out_ + static_cast<std::size_t>(i) * H, emb_dev,
+                                              ds.confidence_proj, d_dspark_conf_ + i, 1u, H, R,
+                                              stream0_);
+                if (!st.ok()) return st;
+            }
+            st = launch_argmax_rows_f32(row_dev, d_dspark_ids_ + i + 1u, 1u, V, stream0_);
+            if (!st.ok()) return st;
         }
-        if (out_draft_logits != nullptr) {
-            out_draft_logits->push_back(row_logits);
+        const std::size_t id_bytes = static_cast<std::size_t>(k_steps) * sizeof(std::uint32_t);
+        const std::size_t conf_bytes = use_conf ? (static_cast<std::size_t>(k_steps) * sizeof(float)) : 0u;
+        if (use_conf) {
+            st = hip_check(hipMemcpyAsync(h_dspark_conf_, d_dspark_conf_, conf_bytes,
+                                          hipMemcpyDeviceToHost, stream0_),
+                           "hipMemcpyAsync(ds_conf_batch)", __FILE__, __LINE__);
+            if (!st.ok()) return st;
         }
-        if (temperature <= 0.0f) {
-            prev_tok = argmax_f32(row_logits.data(), V);
-        } else {
-            prev_tok = sample_logits(row_logits, no_seen, temperature, 1.0f, 0.0f, 0u, 0.0f, local_rng);
+        st = hip_check(hipMemcpyAsync(h_dspark_ids_ + 1u, d_dspark_ids_ + 1u, id_bytes,
+                                      hipMemcpyDeviceToHost, stream0_),
+                       "hipMemcpyAsync(ds_ids_batch)", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+        st = hip_check(hipStreamSynchronize(stream0_), "hipStreamSynchronize(ds_batch)",
+                       __FILE__, __LINE__);
+        if (!st.ok()) return st;
+        stat_logits_d2h_bytes_ += id_bytes + conf_bytes;
+        ++stat_logits_d2h_syncs_;
+        float cum_prob = 1.0f;
+        for (std::uint32_t i = 0; i < k_steps; ++i) {
+            if (use_conf) {
+                const float prob = 1.0f / (1.0f + std::exp(-h_dspark_conf_[i]));
+                cum_prob *= prob;
+                if (cum_prob < opt_.dspark_conf_threshold) {
+                    ++stat_dspark_conf_stops_;
+                    break;
+                }
+            }
+            out_drafts.push_back(h_dspark_ids_[i + 1u]);
         }
-        out_drafts.push_back(prev_tok);
+    } else if (use_gpu_argmax) {
+        std::uint32_t prev_tok = anchor_tok;
+        float cum_prob = 1.0f;
+        for (std::uint32_t i = 0; i < k_steps; ++i) {
+            float* row_dev = d_dspark_logits_ + static_cast<std::size_t>(i) * V;
+            std::uint16_t* emb_dev = d_dspark_markov_emb_ + static_cast<std::size_t>(i) * R;
+            if (use_markov) {
+                st = launch_gather_bf16_row(ds.markov_embed, prev_tok, emb_dev, R, stream0_);
+                if (!st.ok()) return st;
+                st = launch_add_bf16_matvec_to_f32(emb_dev, ds.markov_head, row_dev, V, R, stream0_);
+                if (!st.ok()) return st;
+            }
+            if (use_conf) {
+                st = launch_dspark_confidence(d_sub_out_ + static_cast<std::size_t>(i) * H, emb_dev,
+                                              ds.confidence_proj, d_dspark_conf_ + i, 1u, H, R,
+                                              stream0_);
+                if (!st.ok()) return st;
+                st = hip_check(hipMemcpyAsync(h_dspark_conf_ + i, d_dspark_conf_ + i, sizeof(float),
+                                              hipMemcpyDeviceToHost, stream0_),
+                               "hipMemcpyAsync(ds_conf_id)", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                stat_logits_d2h_bytes_ += sizeof(float);
+            }
+            st = launch_argmax_rows_f32(row_dev, d_dspark_ids_ + i + 1u, 1u, V, stream0_);
+            if (!st.ok()) return st;
+            st = hip_check(hipMemcpyAsync(h_dspark_ids_ + i + 1u, d_dspark_ids_ + i + 1u,
+                                          sizeof(std::uint32_t), hipMemcpyDeviceToHost, stream0_),
+                           "hipMemcpyAsync(ds_id)", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            st = hip_check(hipStreamSynchronize(stream0_), "hipStreamSynchronize(ds_id)",
+                           __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            stat_logits_d2h_bytes_ += sizeof(std::uint32_t);
+            ++stat_logits_d2h_syncs_;
+            if (use_conf) {
+                const float prob = 1.0f / (1.0f + std::exp(-h_dspark_conf_[i]));
+                cum_prob *= prob;
+                if (cum_prob < opt_.dspark_conf_threshold) {
+                    ++stat_dspark_conf_stops_;
+                    break;
+                }
+            }
+            prev_tok = h_dspark_ids_[i + 1u];
+            out_drafts.push_back(prev_tok);
+        }
+    } else {
+        std::vector<float> row_logits(V);
+        std::vector<std::uint8_t> no_seen;
+        std::mt19937_64 local_rng(rng_state);
+        std::uint32_t prev_tok = anchor_tok;
+        float cum_prob = 1.0f;
+        for (std::uint32_t i = 0; i < k_steps; ++i) {
+            float* row_dev = d_dspark_logits_ + static_cast<std::size_t>(i) * V;
+            std::uint16_t* emb_dev = d_dspark_markov_emb_ + static_cast<std::size_t>(i) * R;
+            if (use_markov) {
+                st = launch_gather_bf16_row(ds.markov_embed, prev_tok, emb_dev, R, stream0_);
+                if (!st.ok()) return st;
+                st = launch_add_bf16_matvec_to_f32(emb_dev, ds.markov_head, row_dev, V, R, stream0_);
+                if (!st.ok()) return st;
+            }
+            float conf_val = 0.0f;
+            if (use_conf) {
+                st = launch_dspark_confidence(d_sub_out_ + static_cast<std::size_t>(i) * H, emb_dev,
+                                              ds.confidence_proj, d_dspark_conf_ + i, 1u, H, R, stream0_);
+                if (!st.ok()) return st;
+                st = hip_check(hipMemcpyAsync(&conf_val, d_dspark_conf_ + i, sizeof(float),
+                                              hipMemcpyDeviceToHost, stream0_),
+                               "hipMemcpyAsync(ds_conf)", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                stat_logits_d2h_bytes_ += sizeof(float);
+            }
+            const std::size_t row_bytes = V * sizeof(float);
+            st = hip_check(hipMemcpyAsync(row_logits.data(), row_dev, row_bytes,
+                                          hipMemcpyDeviceToHost, stream0_),
+                           "hipMemcpyAsync(ds_logits)", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            st = hip_check(hipStreamSynchronize(stream0_), "hipStreamSynchronize(ds_logits)", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            stat_logits_d2h_bytes_ += row_bytes;
+            ++stat_logits_d2h_syncs_;
+            if (use_conf) {
+                const float prob = 1.0f / (1.0f + std::exp(-conf_val));
+                cum_prob *= prob;
+                if (cum_prob < opt_.dspark_conf_threshold) {
+                    ++stat_dspark_conf_stops_;
+                    break;
+                }
+            }
+            if (out_draft_logits != nullptr) {
+                out_draft_logits->push_back(row_logits);
+            }
+            if (temperature <= 0.0f) {
+                prev_tok = argmax_f32(row_logits.data(), V);
+            } else {
+                prev_tok = sample_logits(row_logits, no_seen, temperature, 1.0f, 0.0f, 0u, 0.0f, local_rng);
+            }
+            out_drafts.push_back(prev_tok);
+        }
+        rng_state = local_rng();
     }
-    rng_state = local_rng();
 
     prof_dspark_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ds0).count();
     return Status::make_ok();
@@ -4247,8 +4492,18 @@ Status Executor::save_expert_profile(const std::string& path) const {
     root["model"] = "deepseek41";
     root["n_layers"] = n_layers;
     root["n_experts"] = n_experts;
-    root["tokens"] = {{"prefill", recorded_prefill_tokens_}, {"decode", recorded_decode_tokens_}};
-    root["counts"] = {{"prefill", prefill_route_counts_}, {"decode", decode_route_counts_}};
+    root["tokens"] = {
+        {"prefill", recorded_prefill_tokens_},
+        {"decode", recorded_decode_tokens_},
+        {"decode_only", recorded_decode_only_tokens_},
+        {"verify", recorded_verify_tokens_},
+    };
+    root["counts"] = {
+        {"prefill", prefill_route_counts_},
+        {"decode", decode_route_counts_},
+        {"decode_only", decode_only_route_counts_},
+        {"verify", verify_route_counts_},
+    };
 
     std::ofstream out(path);
     if (!out.is_open()) {
@@ -4386,7 +4641,8 @@ Result<GenerationResult> Executor::generate(
         const std::uint32_t chunk_start = pos_;
         const bool want_logits = (next_end == prompt_len);
         st = forward_chunk(prompt_ids.data() + chunk_start, chunk_len,
-                           want_logits ? &logits : nullptr, false, nullptr, dspark_enabled_);
+                           want_logits ? &logits : nullptr, false, nullptr, dspark_enabled_,
+                           nullptr, nullptr, nullptr, MoePhase::Prefill);
         if (!st.ok()) return st;
         if (dspark_enabled_) {
             const std::uint32_t keep = std::min(chunk_len, main_hidden_cap_);
@@ -4448,6 +4704,7 @@ Result<GenerationResult> Executor::generate(
         std::vector<std::vector<float>> draft_logits;
         std::vector<std::uint32_t> verify_in;
         std::vector<float> verify_logits;
+        std::vector<std::uint32_t> verify_ids;
         std::vector<float> p_probs;
         std::vector<float> q_probs;
         std::vector<float> resid_probs;
@@ -4471,7 +4728,8 @@ Result<GenerationResult> Executor::generate(
             const std::uint32_t ds_cap =
                 dspark_enabled_ ? std::min(dspark_draft_tokens_, spec_max) : 0u;
             if (spec_max == 0u || (ng_cap == 0u && ds_cap == 0u)) {
-                st = forward_chunk(&anchor, 1u, &logits, false, nullptr, dspark_enabled_);
+                st = forward_chunk(&anchor, 1u, &logits, false, nullptr, dspark_enabled_,
+                                   nullptr, nullptr, nullptr, MoePhase::Decode);
                 if (!st.ok()) return st;
                 if (dspark_enabled_) {
                     st = seed_dspark_kv(pos_ - 1u, 1u);
@@ -4525,7 +4783,8 @@ Result<GenerationResult> Executor::generate(
             }
 
             if (drafts.empty()) {
-                st = forward_chunk(&anchor, 1u, &logits, false, nullptr, dspark_enabled_);
+                st = forward_chunk(&anchor, 1u, &logits, false, nullptr, dspark_enabled_,
+                                   nullptr, nullptr, nullptr, MoePhase::Decode);
                 if (!st.ok()) return st;
                 if (dspark_enabled_) {
                     st = seed_dspark_kv(pos_ - 1u, 1u);
@@ -4560,27 +4819,45 @@ Result<GenerationResult> Executor::generate(
 
             const std::uint32_t verify_start = pos_;
             const std::size_t engram_before = ckpt_->engram().history_size();
-            st = forward_chunk(verify_in.data(), verify_count, nullptr, true, &verify_logits,
-                               dspark_enabled_);
+            const bool greedy_gpu_argmax =
+                (sampling.temperature <= 0.0f && opt_.gpu_argmax_mode > 0u && d_verify_ids_ != nullptr);
+            const auto t_ver0 = opt_.profile ? std::chrono::steady_clock::now()
+                                             : std::chrono::steady_clock::time_point{};
+            st = forward_chunk(verify_in.data(), verify_count, nullptr, true,
+                               greedy_gpu_argmax ? nullptr : &verify_logits,
+                               dspark_enabled_, nullptr, nullptr,
+                               greedy_gpu_argmax ? &verify_ids : nullptr,
+                               MoePhase::Verify);
             if (!st.ok()) return st;
+            if (opt_.profile) {
+                prof_verify_ms_ +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ver0).count();
+            }
 
             std::uint32_t accepted = 0u;
             std::uint32_t commit_count = 0u;
             std::uint32_t next_anchor = 0u;
             std::uint32_t ngram_prop_rnd = 0u;
             std::uint32_t ngram_acc_rnd = 0u;
+            std::uint32_t dspark_prop_rnd = 0u;
+            std::uint32_t dspark_acc_rnd = 0u;
             for (std::uint32_t i = 0; i < cur_drafts; ++i) {
                 if (i < draft_is_ngram.size() && draft_is_ngram[i] != 0u) ++ngram_prop_rnd;
+                else ++dspark_prop_rnd;
             }
 
             if (sampling.temperature <= 0.0f) {
                 for (std::uint32_t i = 0; i < verify_count; ++i) {
-                    const float* row = verify_logits.data() + static_cast<std::size_t>(i) * vocab_size;
-                    const std::uint32_t tok = argmax_f32(row, vocab_size);
+                    const std::uint32_t tok =
+                        greedy_gpu_argmax
+                            ? verify_ids[i]
+                            : argmax_f32(verify_logits.data() + static_cast<std::size_t>(i) * vocab_size,
+                                         vocab_size);
                     const bool matched = (i < cur_drafts && tok == drafts[i]);
                     if (matched) {
                         ++accepted;
                         if (i < draft_is_ngram.size() && draft_is_ngram[i] != 0u) ++ngram_acc_rnd;
+                        else ++dspark_acc_rnd;
                     }
                     out.tokens.push_back(tok);
                     if (on_token && !on_token(tok)) {
@@ -4629,6 +4906,7 @@ Result<GenerationResult> Executor::generate(
                     if (accept_i) {
                         ++accepted;
                         if (is_ng) ++ngram_acc_rnd;
+                        else ++dspark_acc_rnd;
                         out.tokens.push_back(dtok);
                         if (on_token && !on_token(dtok)) {
                             out.finish_reason = "cancelled";
@@ -4713,6 +4991,10 @@ Result<GenerationResult> Executor::generate(
             ++stat_spec_rounds_;
             stat_spec_proposed_ += cur_drafts;
             stat_spec_accepted_ += accepted;
+            stat_dspark_proposed_ += dspark_prop_rnd;
+            stat_dspark_accepted_ += dspark_acc_rnd;
+            stat_verify_rows_ += verify_count;
+            stat_committed_tokens_ += commit_count;
             stat_ngram_proposed_ += ngram_prop_rnd;
             stat_ngram_accepted_ += ngram_acc_rnd;
             if (opt_.enable_ngram && ngram_prop_rnd > 0u) {
@@ -4721,13 +5003,25 @@ Result<GenerationResult> Executor::generate(
 
             if (done_gen) {
                 if (prefix_cache_.enabled() && out.finish_reason != "cancelled" && commit_count > 0u) {
+                    const auto t_cm0 = opt_.profile ? std::chrono::steady_clock::now()
+                                                    : std::chrono::steady_clock::time_point{};
                     st = commit_verify(verify_start, commit_count, engram_before);
                     if (!st.ok()) return st;
+                    if (opt_.profile) {
+                        prof_commit_ms_ +=
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cm0).count();
+                    }
                 }
                 break;
             }
+            const auto t_cm0 = opt_.profile ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
             st = commit_verify(verify_start, commit_count, engram_before);
             if (!st.ok()) return st;
+            if (opt_.profile) {
+                prof_commit_ms_ +=
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cm0).count();
+            }
             if (opt_.enable_ngram && out.tokens.size() > prev_out_len) {
                 ngram_.ingest_span(out.tokens.data() + prev_out_len, out.tokens.size() - prev_out_len);
             }
@@ -4788,7 +5082,8 @@ Result<GenerationResult> Executor::generate(
             out.finish_reason = "length";
             break;
         }
-        st = forward(&next_tok, 1u, logits);
+        st = forward_chunk(&next_tok, 1u, &logits, false, nullptr, false, nullptr, nullptr,
+                           nullptr, MoePhase::Decode);
         if (!st.ok()) return st;
     }
     const auto t_dec1 = std::chrono::steady_clock::now();
@@ -4815,12 +5110,22 @@ Result<GenerationResult> Executor::generate(
     out.stats.prefill_tokens = prompt_len - restored_tokens;
     out.stats.saved_checkpoint_tokens = saved_checkpoint_tokens;
     out.stats.gpu_expert_routes = stat_gpu_routes_;
+    out.stats.gpu_dev_routes = stat_gpu_dev_routes_;
     out.stats.cpu_expert_routes = stat_cpu_routes_;
     out.stats.stream_expert_routes = stat_stream_routes_;
     out.stats.cache_promotes = stat_cache_promotes_;
     out.stats.spec_rounds = stat_spec_rounds_;
     out.stats.spec_proposed = stat_spec_proposed_;
     out.stats.spec_accepted = stat_spec_accepted_;
+    out.stats.dspark_proposed = stat_dspark_proposed_;
+    out.stats.dspark_accepted = stat_dspark_accepted_;
+    out.stats.dspark_conf_stops = stat_dspark_conf_stops_;
+    out.stats.dspark_gpu_routes = stat_dspark_gpu_routes_;
+    out.stats.dspark_cpu_routes = stat_dspark_cpu_routes_;
+    out.stats.verify_rows = stat_verify_rows_;
+    out.stats.committed_tokens = stat_committed_tokens_;
+    out.stats.logits_d2h_bytes = stat_logits_d2h_bytes_;
+    out.stats.logits_d2h_syncs = stat_logits_d2h_syncs_;
     out.stats.ngram_direct_hits = stat_ngram_direct_hits_;
     out.stats.ngram_tail_hits = stat_ngram_tail_hits_;
     out.stats.ngram_dspark_skipped = stat_ngram_dspark_skipped_;
@@ -4836,6 +5141,8 @@ Result<GenerationResult> Executor::generate(
     out.stats.prof_moe_cpu_ms = prof_moe_cpu_ms_;
     out.stats.prof_head_ms = prof_head_ms_;
     out.stats.prof_dspark_ms = prof_dspark_ms_;
+    out.stats.prof_verify_ms = prof_verify_ms_;
+    out.stats.prof_commit_ms = prof_commit_ms_;
 
     return out;
 }

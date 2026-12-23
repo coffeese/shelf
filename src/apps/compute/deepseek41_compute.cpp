@@ -76,6 +76,7 @@ void print_usage(FILE* fp) {
         "  --engram-token-map FILE\n"
         "  --no-engram\n"
         "  --expert-profile FILE\n"
+        "  --expert-profile-alpha F (optional decode weight 0..1)\n"
         "  --expert-keep-map FILE\n"
         "  --gpu-protect-ratio F (default 0.333)\n"
         "  --dump-expert-profile FILE\n"
@@ -85,6 +86,7 @@ void print_usage(FILE* fp) {
         "  --dspark-drafts N\n"
         "  --dspark-conf-threshold F\n"
         "  --dspark-gpu-experts N\n"
+        "  --gpu-argmax 0|1|2 (default 0)\n"
         "  --lm-head-int8 0|1 (default 1)\n"
         "  --embed-on-host 0|1 (default 1)\n"
         "  --stream-prefill 0|1 (default 1)\n"
@@ -664,6 +666,16 @@ int run_compute(int argc, char** argv) {
             std::string_view v;
             if (!need_val(v)) return 2;
             load_opt.expert_profile_path = std::string(v);
+        } else if (arg == "--expert-profile-alpha") {
+            std::string_view v;
+            if (!need_val(v)) return 2;
+            float alpha = -1.0f;
+            const auto res = std::from_chars(v.data(), v.data() + v.size(), alpha);
+            if (res.ec != std::errc{} || res.ptr != v.data() + v.size() ||
+                !std::isfinite(alpha) || alpha < 0.0f || alpha > 1.0f) {
+                return 2;
+            }
+            load_opt.expert_profile_decode_weight = alpha;
         } else if (arg == "--expert-keep-map") {
             std::string_view v;
             if (!need_val(v)) return 2;
@@ -703,6 +715,11 @@ int run_compute(int argc, char** argv) {
         } else if (arg == "--dspark-gpu-experts") {
             std::string_view v;
             if (!need_val(v) || !parse_u32(v, load_opt.dspark_gpu_experts_per_layer)) return 2;
+        } else if (arg == "--gpu-argmax") {
+            std::string_view v;
+            if (!need_val(v) || !parse_u32(v, exec_opt.gpu_argmax_mode) || exec_opt.gpu_argmax_mode > 2u) {
+                return 2;
+            }
         } else if (arg == "--lm-head-int8") {
             std::string_view v;
             std::uint32_t flag = 0u;
@@ -853,9 +870,16 @@ int run_compute(int argc, char** argv) {
     const double load_s = std::chrono::duration<double>(t_load1 - t_load0).count();
     std::fprintf(stderr, "deepseek41: loaded %u layers in %.2fs", ckpt.active_layers(), load_s);
     for (std::size_t d = 0; d < ckpt.devices().size(); ++d) {
-        std::fprintf(stderr, " gpu%d=%.2fGiB(%zuexp)", ckpt.devices()[d],
-                     static_cast<double>(ckpt.device_used_bytes(d)) / (1024.0 * 1024.0 * 1024.0),
-                     ckpt.device_expert_count(d));
+        const std::size_t ds_cnt = ckpt.device_dspark_expert_count(d);
+        if (ds_cnt > 0u) {
+            std::fprintf(stderr, " gpu%d=%.2fGiB(%zuexp+%zudspark)", ckpt.devices()[d],
+                         static_cast<double>(ckpt.device_used_bytes(d)) / (1024.0 * 1024.0 * 1024.0),
+                         ckpt.device_expert_count(d), ds_cnt);
+        } else {
+            std::fprintf(stderr, " gpu%d=%.2fGiB(%zuexp)", ckpt.devices()[d],
+                         static_cast<double>(ckpt.device_used_bytes(d)) / (1024.0 * 1024.0 * 1024.0),
+                         ckpt.device_expert_count(d));
+        }
     }
     if (ckpt.has_dspark()) {
         std::fprintf(stderr, " dspark=%uL(B=%u)", ckpt.dspark().num_layers, ckpt.config().dspark_block_size);
@@ -883,6 +907,21 @@ int run_compute(int argc, char** argv) {
                  exec.prefix_cache_enabled() ? "on" : "off",
                  exec.prefix_cache_enabled() ? exec.prefix_cache_max_checkpoints() : 0u,
                  exec.ngram_active() ? "on" : "off");
+    if (!ckpt.devices().empty()) {
+        std::fprintf(stderr, "deepseek41 vram:");
+        for (int dev_id : ckpt.devices()) {
+            std::size_t free_b = 0u;
+            std::size_t total_b = 0u;
+            if (hipSetDevice(dev_id) == hipSuccess && hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
+                const double used_g = static_cast<double>(total_b - free_b) / (1024.0 * 1024.0 * 1024.0);
+                const double free_g = static_cast<double>(free_b) / (1024.0 * 1024.0 * 1024.0);
+                std::fprintf(stderr, " gpu%d=%.2f/%.2fGiB(free=%.2fGiB)", dev_id, used_g,
+                             static_cast<double>(total_b) / (1024.0 * 1024.0 * 1024.0), free_g);
+            }
+        }
+        (void)hipSetDevice(ckpt.devices()[0]);
+        std::fprintf(stderr, "\n");
+    }
 
     int rc = 0;
     if (serve_mode) {
@@ -956,15 +995,18 @@ int run_compute(int argc, char** argv) {
         }
     } else {
         for (std::size_t pi = 0; pi < all_prompts.size(); ++pi) {
-            GenerationStats stats{};
             std::vector<float> prefill_logits;
             const bool want_logits = (!dump_logits_path.empty() && pi == 0u);
-            auto gen_res = exec.generate_greedy(all_prompts[pi], max_new_tokens, &stats,
-                                                want_logits ? &prefill_logits : nullptr);
+            SamplingParams gen_sampling{};
+            auto gen_res = exec.generate(all_prompts[pi], max_new_tokens, gen_sampling, {}, {},
+                                         want_logits ? &prefill_logits : nullptr);
             if (!gen_res.ok()) {
                 std::fprintf(stderr, "deepseek41 generation failed: %s\n", gen_res.status().message().c_str());
                 return 1;
             }
+            const auto& stats = gen_res.value().stats;
+            const auto& tokens = gen_res.value().tokens;
+            const auto& finish_reason = gen_res.value().finish_reason;
 
             if (want_logits) {
                 std::ofstream out(dump_logits_path, std::ios::binary);
@@ -976,7 +1018,6 @@ int run_compute(int argc, char** argv) {
                           static_cast<std::streamsize>(prefill_logits.size() * sizeof(float)));
             }
 
-            const auto& tokens = gen_res.value();
             std::printf("GENERATED_IDS=");
             for (std::size_t i = 0; i < tokens.size(); ++i) {
                 std::printf("%s%u", i ? "," : "", tokens[i]);
@@ -986,7 +1027,7 @@ int run_compute(int argc, char** argv) {
             const double decode_tps = (stats.generated_tokens > 1u && stats.decode_ms > 0.0)
                                           ? (static_cast<double>(stats.generated_tokens - 1u) * 1000.0 / stats.decode_ms)
                                           : 0.0;
-            std::printf("\nGENERATED_TOKENS=%zu\n", tokens.size());
+            std::printf("\nGENERATED_TOKENS=%zu\nFINISH_REASON=%s\n", tokens.size(), finish_reason.c_str());
             std::fprintf(stderr,
                          "deepseek41: prefill=%u tok (%.1f ms) decode=%u tok (%.1f ms, %.2f tok/s) "
                          "gpu_hit=%.1f%% promotes=%llu engram_io=%.1f ms",
@@ -1028,6 +1069,31 @@ int run_compute(int argc, char** argv) {
                              stats.engram_io_ms, stats.prof_engram_gpu_ms, stats.prof_mhc_ms,
                              stats.prof_attn_ms, stats.prof_router_shared_ms, stats.prof_moe_cpu_ms,
                              stats.prof_moe_gpu_ms, stats.prof_head_ms, stats.prof_dspark_ms);
+                std::fprintf(stderr, "deepseek41 routes:");
+                for (std::size_t d = 0; d < stats.gpu_dev_routes.size(); ++d) {
+                    std::fprintf(stderr, " gpu%zu=%llu", d,
+                                 static_cast<unsigned long long>(stats.gpu_dev_routes[d]));
+                }
+                std::fprintf(stderr, " cpu=%llu\n",
+                             static_cast<unsigned long long>(stats.cpu_expert_routes));
+                std::fprintf(stderr,
+                             "deepseek41 spec_diag: rounds=%llu dspark=%llu/%llu conf_stops=%llu "
+                             "dspark_routes=gpu:%llu/cpu:%llu ngram=%llu/%llu verify_rows=%llu "
+                             "committed=%llu draft_ms=%.1f verify_ms=%.1f commit_ms=%.1f "
+                             "logits_d2h_bytes=%llu logits_d2h_syncs=%llu\n",
+                             static_cast<unsigned long long>(stats.spec_rounds),
+                             static_cast<unsigned long long>(stats.dspark_accepted),
+                             static_cast<unsigned long long>(stats.dspark_proposed),
+                             static_cast<unsigned long long>(stats.dspark_conf_stops),
+                             static_cast<unsigned long long>(stats.dspark_gpu_routes),
+                             static_cast<unsigned long long>(stats.dspark_cpu_routes),
+                             static_cast<unsigned long long>(stats.ngram_accepted),
+                             static_cast<unsigned long long>(stats.ngram_proposed),
+                             static_cast<unsigned long long>(stats.verify_rows),
+                             static_cast<unsigned long long>(stats.committed_tokens),
+                             stats.prof_dspark_ms, stats.prof_verify_ms, stats.prof_commit_ms,
+                             static_cast<unsigned long long>(stats.logits_d2h_bytes),
+                             static_cast<unsigned long long>(stats.logits_d2h_syncs));
             }
         }
     }

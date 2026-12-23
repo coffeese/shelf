@@ -6003,6 +6003,87 @@ __global__ void gather_bf16_row_kernel(const std::uint16_t* __restrict__ table,
     }
 }
 
+__global__ void gather_bf16_row_from_ptr_kernel(const std::uint16_t* __restrict__ table,
+                                                const std::uint32_t* __restrict__ d_token_id,
+                                                std::uint16_t* __restrict__ dst,
+                                                std::uint32_t dim) {
+    const std::uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d < dim) {
+        const std::uint32_t token_id = *d_token_id;
+        dst[d] = table[static_cast<std::size_t>(token_id) * dim + d];
+    }
+}
+
+__device__ inline void argmax_update(float& best_val, std::uint32_t& best_idx,
+                                     float val, std::uint32_t idx) noexcept {
+    if (isfinite(val) && (val > best_val || (val == best_val && idx < best_idx))) {
+        best_val = val;
+        best_idx = idx;
+    }
+}
+
+__global__ __launch_bounds__(256) void argmax_rows_f32_kernel(
+    const float* __restrict__ logits, std::uint32_t* __restrict__ out_ids,
+    std::uint32_t rows, std::uint32_t cols) {
+    __shared__ float smem_val[8];
+    __shared__ std::uint32_t smem_idx[8];
+    const std::uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+    if (cols == 0u) {
+        if (threadIdx.x == 0u) out_ids[row] = 0u;
+        return;
+    }
+    const float* row_ptr = logits + static_cast<std::size_t>(row) * cols;
+    float best_val = -INFINITY;
+    std::uint32_t best_idx = 0u;
+    if ((cols & 3u) == 0u && (reinterpret_cast<std::uintptr_t>(row_ptr) & 15u) == 0u) {
+        const std::uint32_t vec_n = cols >> 2;
+        const float4* vp = reinterpret_cast<const float4*>(row_ptr);
+        for (std::uint32_t vi = threadIdx.x; vi < vec_n; vi += 256u) {
+            const float4 v = vp[vi];
+            const std::uint32_t base = vi << 2;
+            argmax_update(best_val, best_idx, v.x, base);
+            argmax_update(best_val, best_idx, v.y, base + 1u);
+            argmax_update(best_val, best_idx, v.z, base + 2u);
+            argmax_update(best_val, best_idx, v.w, base + 3u);
+        }
+    } else {
+        for (std::uint32_t i = threadIdx.x; i < cols; i += 256u) {
+            argmax_update(best_val, best_idx, row_ptr[i], i);
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor(best_val, off, 32);
+        const std::uint32_t oi = __shfl_xor(best_idx, off, 32);
+        if (ov > best_val || (ov == best_val && oi < best_idx)) {
+            best_val = ov;
+            best_idx = oi;
+        }
+    }
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t warp = threadIdx.x >> 5;
+    if (lane == 0u) {
+        smem_val[warp] = best_val;
+        smem_idx[warp] = best_idx;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+        best_val = (lane < 8u) ? smem_val[lane] : -INFINITY;
+        best_idx = (lane < 8u) ? smem_idx[lane] : 0u;
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(best_val, off, 32);
+            const std::uint32_t oi = __shfl_xor(best_idx, off, 32);
+            if (ov > best_val || (ov == best_val && oi < best_idx)) {
+                best_val = ov;
+                best_idx = oi;
+            }
+        }
+        if (lane == 0u) {
+            out_ids[row] = best_idx;
+        }
+    }
+}
+
 __global__ void add_bf16_matvec_to_f32_kernel(const std::uint16_t* __restrict__ x_bf16,
                                               const std::uint16_t* __restrict__ w_bf16,
                                               float* __restrict__ y_f32_inout,
@@ -6059,6 +6140,20 @@ Status launch_gather_bf16_row(const std::uint16_t* table, std::uint32_t token_id
     const std::uint32_t blocks = (dim + 255u) / 256u;
     gather_bf16_row_kernel<<<blocks, 256u, 0, stream>>>(table, token_id, dst, dim);
     return hip_check(hipGetLastError(), "gather_bf16_row_kernel", __FILE__, __LINE__);
+}
+
+Status launch_gather_bf16_row_from_ptr(const std::uint16_t* table, const std::uint32_t* d_token_id,
+                                       std::uint16_t* dst, std::uint32_t dim, hipStream_t stream) {
+    const std::uint32_t blocks = (dim + 255u) / 256u;
+    gather_bf16_row_from_ptr_kernel<<<blocks, 256u, 0, stream>>>(table, d_token_id, dst, dim);
+    return hip_check(hipGetLastError(), "gather_bf16_row_from_ptr_kernel", __FILE__, __LINE__);
+}
+
+Status launch_argmax_rows_f32(const float* logits, std::uint32_t* out_ids, std::uint32_t rows,
+                              std::uint32_t cols, hipStream_t stream) {
+    if (rows == 0u) return Status::make_ok();
+    argmax_rows_f32_kernel<<<rows, 256u, 0, stream>>>(logits, out_ids, rows, cols);
+    return hip_check(hipGetLastError(), "argmax_rows_f32_kernel", __FILE__, __LINE__);
 }
 
 Status launch_add_bf16_matvec_to_f32(const std::uint16_t* x_bf16, const std::uint16_t* w_bf16,

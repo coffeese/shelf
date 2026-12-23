@@ -237,6 +237,12 @@ Status launch_h_mean_hc(const std::uint16_t* h, std::uint16_t* dst, std::uint32_
 Status launch_gather_bf16_row(const std::uint16_t* table, std::uint32_t token_id,
                               std::uint16_t* dst, std::uint32_t dim, hipStream_t stream);
 
+Status launch_gather_bf16_row_from_ptr(const std::uint16_t* table, const std::uint32_t* d_token_id,
+                                       std::uint16_t* dst, std::uint32_t dim, hipStream_t stream);
+
+Status launch_argmax_rows_f32(const float* logits, std::uint32_t* out_ids, std::uint32_t rows,
+                              std::uint32_t cols, hipStream_t stream);
+
 Status launch_add_bf16_matvec_to_f32(const std::uint16_t* x_bf16, const std::uint16_t* w_bf16,
                                      float* y_f32_inout, std::uint32_t out_dim, std::uint32_t in_dim,
                                      hipStream_t stream);

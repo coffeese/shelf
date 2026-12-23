@@ -22,6 +22,12 @@
 
 namespace shelf::deepseek41 {
 
+enum class MoePhase : std::uint8_t {
+    Prefill = 0u,
+    Decode = 1u,
+    Verify = 2u,
+};
+
 struct ExecutorOptions {
     std::uint32_t max_seq_len = 4096;
     std::uint32_t max_prefill_tokens = 2048;
@@ -42,6 +48,7 @@ struct ExecutorOptions {
     bool enable_stream_prefill = true;
     std::uint32_t stream_prefill_min_tokens = 64u;
     bool kv_cache_v41 = true;
+    std::uint32_t gpu_argmax_mode = 0u;
 };
 
 struct GenerationStats {
@@ -53,12 +60,22 @@ struct GenerationStats {
     std::uint32_t prefill_tokens = 0;
     std::uint32_t saved_checkpoint_tokens = 0;
     std::uint64_t gpu_expert_routes = 0;
+    std::vector<std::uint64_t> gpu_dev_routes;
     std::uint64_t cpu_expert_routes = 0;
     std::uint64_t stream_expert_routes = 0;
     std::uint64_t cache_promotes = 0;
     std::uint64_t spec_rounds = 0;
     std::uint64_t spec_proposed = 0;
     std::uint64_t spec_accepted = 0;
+    std::uint64_t dspark_proposed = 0;
+    std::uint64_t dspark_accepted = 0;
+    std::uint64_t dspark_conf_stops = 0;
+    std::uint64_t dspark_gpu_routes = 0;
+    std::uint64_t dspark_cpu_routes = 0;
+    std::uint64_t verify_rows = 0;
+    std::uint64_t committed_tokens = 0;
+    std::uint64_t logits_d2h_bytes = 0;
+    std::uint64_t logits_d2h_syncs = 0;
     std::uint64_t ngram_direct_hits = 0;
     std::uint64_t ngram_tail_hits = 0;
     std::uint64_t ngram_dspark_skipped = 0;
@@ -74,6 +91,8 @@ struct GenerationStats {
     double prof_moe_cpu_ms = 0.0;
     double prof_head_ms = 0.0;
     double prof_dspark_ms = 0.0;
+    double prof_verify_ms = 0.0;
+    double prof_commit_ms = 0.0;
 };
 
 struct SamplingParams {
@@ -199,7 +218,9 @@ class Executor {
                          std::vector<float>* out_all_logits = nullptr,
                          bool capture_main_hidden = false,
                          const std::uint32_t* eval_next_targets = nullptr,
-                         std::vector<float>* out_target_logprobs = nullptr);
+                         std::vector<float>* out_target_logprobs = nullptr,
+                         std::vector<std::uint32_t>* out_all_argmax_ids = nullptr,
+                         MoePhase moe_phase = MoePhase::Prefill);
     Status run_lm_head(const std::uint16_t* x_bf16, float* out_f32, std::uint32_t rows);
     Status embed_tokens_to_h(const std::uint32_t* token_ids, std::uint32_t count,
                              bool is_single_decode_graph);
@@ -216,11 +237,13 @@ class Executor {
                             std::vector<std::uint32_t>& out_drafts,
                             std::vector<std::vector<float>>* out_draft_logits);
     Status run_layer_moe(std::uint32_t layer_idx, std::uint32_t tokens,
-                         const std::uint16_t* cur_h, std::uint16_t* alt_h);
+                         const std::uint16_t* cur_h, std::uint16_t* alt_h,
+                         MoePhase moe_phase);
     Status run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t tokens, bool shared_fp8,
                               const std::uint16_t* cur_h, std::uint16_t* alt_h,
                               std::chrono::steady_clock::time_point t_rs0,
-                              bool async_x_d2h = false);
+                              bool async_x_d2h = false,
+                              MoePhase moe_phase = MoePhase::Prefill);
     Status emit_decode_pre_moe(std::uint32_t layer_idx, std::uint8_t*& shared_comp_kv,
                                std::uint8_t*& shared_idx_k, bool& has_candidates);
     Status emit_decode_shared(std::uint32_t layer_idx);
@@ -320,10 +343,12 @@ class Executor {
     std::vector<float*> d_comp_kv_staging_;
     std::vector<float*> d_comp_sc_staging_;
     float* d_verify_logits_ = nullptr;
+    std::uint32_t* d_verify_ids_ = nullptr;
     std::uint16_t* d_main_hidden_ = nullptr;
     std::uint16_t* d_main_x_ = nullptr;
     std::vector<std::uint16_t*> d_dspark_win_kv_;
     float* d_dspark_logits_ = nullptr;
+    std::uint32_t* d_dspark_ids_ = nullptr;
     std::uint16_t* d_dspark_markov_emb_ = nullptr;
     float* d_dspark_conf_ = nullptr;
     bool verify_enabled_ = false;
@@ -349,6 +374,9 @@ class Executor {
     float* h_moe_cpu_f32_ = nullptr;
     std::uint32_t* h_decode_tok_ = nullptr;
     std::uint32_t* h_decode_pos_ = nullptr;
+    std::uint32_t* h_verify_ids_ = nullptr;
+    std::uint32_t* h_dspark_ids_ = nullptr;
+    float* h_dspark_conf_ = nullptr;
     std::uint32_t* h_ex_tok_idx_ = nullptr;
     float* h_ex_weights_ = nullptr;
     GpuMxfp4ExpertDesc* h_ex_meta_experts_ = nullptr;
@@ -361,6 +389,7 @@ class Executor {
 
     std::uint32_t pos_ = 0;
     std::uint64_t stat_gpu_routes_ = 0;
+    std::vector<std::uint64_t> stat_gpu_dev_routes_;
     std::uint64_t stat_cpu_routes_ = 0;
     std::uint64_t stat_stream_routes_ = 0;
     std::uint64_t stat_cache_promotes_ = 0;
@@ -374,9 +403,20 @@ class Executor {
     double prof_moe_cpu_ms_ = 0.0;
     double prof_head_ms_ = 0.0;
     double prof_dspark_ms_ = 0.0;
+    double prof_verify_ms_ = 0.0;
+    double prof_commit_ms_ = 0.0;
     std::uint64_t stat_spec_rounds_ = 0;
     std::uint64_t stat_spec_proposed_ = 0;
     std::uint64_t stat_spec_accepted_ = 0;
+    std::uint64_t stat_dspark_proposed_ = 0;
+    std::uint64_t stat_dspark_accepted_ = 0;
+    std::uint64_t stat_dspark_conf_stops_ = 0;
+    std::uint64_t stat_dspark_gpu_routes_ = 0;
+    std::uint64_t stat_dspark_cpu_routes_ = 0;
+    std::uint64_t stat_verify_rows_ = 0;
+    std::uint64_t stat_committed_tokens_ = 0;
+    std::uint64_t stat_logits_d2h_bytes_ = 0;
+    std::uint64_t stat_logits_d2h_syncs_ = 0;
     std::uint64_t stat_ngram_direct_hits_ = 0;
     std::uint64_t stat_ngram_tail_hits_ = 0;
     std::uint64_t stat_ngram_dspark_skipped_ = 0;
@@ -385,8 +425,12 @@ class Executor {
 
     std::vector<std::vector<std::uint64_t>> prefill_route_counts_;
     std::vector<std::vector<std::uint64_t>> decode_route_counts_;
+    std::vector<std::vector<std::uint64_t>> decode_only_route_counts_;
+    std::vector<std::vector<std::uint64_t>> verify_route_counts_;
     std::uint64_t recorded_prefill_tokens_ = 0;
     std::uint64_t recorded_decode_tokens_ = 0;
+    std::uint64_t recorded_decode_only_tokens_ = 0;
+    std::uint64_t recorded_verify_tokens_ = 0;
 };
 
 }

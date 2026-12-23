@@ -567,7 +567,13 @@ std::size_t Checkpoint::gpu_protect_count(std::size_t n_slots) const noexcept {
 
 Result<std::vector<std::vector<float>>> load_expert_priors(const Config& cfg,
                                                            std::uint32_t active_layers,
-                                                           const std::string& profile_path) {
+                                                           const std::string& profile_path,
+                                                           float decode_weight) {
+    if (decode_weight != -1.0f &&
+        (!std::isfinite(decode_weight) || decode_weight < 0.0f || decode_weight > 1.0f)) {
+        return Status::invalid_argument("deepseek41: expert profile decode weight out of range",
+                                        __FILE__, __LINE__);
+    }
     const float uni = 1.0f / static_cast<float>(std::max(1u, cfg.n_routed_experts));
     std::vector<std::vector<float>> priors(active_layers, std::vector<float>(cfg.n_routed_experts, uni));
     if (profile_path.empty()) {
@@ -598,30 +604,62 @@ Result<std::vector<std::vector<float>>> load_expert_priors(const Config& cfg,
             if (dec == nullptr && pre == nullptr) {
                 return Status::invalid_argument("deepseek41: expert profile missing decode/prefill counts", __FILE__, __LINE__);
             }
+            const bool use_alpha = (decode_weight >= 0.0f);
             for (std::uint32_t l = 0; l < active_layers; ++l) {
-                double row_sum = 0.0;
-                std::vector<double> raw(cfg.n_routed_experts, 0.0);
+                std::vector<double> d_raw(cfg.n_routed_experts, 0.0);
+                std::vector<double> p_raw(cfg.n_routed_experts, 0.0);
+                double d_sum = 0.0;
+                double p_sum = 0.0;
                 if (dec != nullptr && l < dec->size()) {
                     const auto& row = (*dec)[l];
                     if (!row.is_array() || row.size() != cfg.n_routed_experts) {
                         return Status::invalid_argument("deepseek41: expert profile expert count mismatch", __FILE__, __LINE__);
                     }
                     for (std::uint32_t e = 0; e < cfg.n_routed_experts; ++e) {
-                        raw[e] += row[e].get<double>();
+                        const double v = row[e].get<double>();
+                        if (!std::isfinite(v) || v < 0.0) {
+                            return Status::invalid_argument("deepseek41: invalid decode count in expert profile", __FILE__, __LINE__);
+                        }
+                        d_raw[e] = v;
+                        d_sum += v;
                     }
                 }
                 if (pre != nullptr && l < pre->size()) {
                     const auto& row = (*pre)[l];
                     if (row.is_array() && row.size() == cfg.n_routed_experts) {
                         for (std::uint32_t e = 0; e < cfg.n_routed_experts; ++e) {
-                            raw[e] += row[e].get<double>();
+                            const double v = row[e].get<double>();
+                            if (!std::isfinite(v) || v < 0.0) {
+                                return Status::invalid_argument("deepseek41: invalid prefill count in expert profile", __FILE__, __LINE__);
+                            }
+                            p_raw[e] = v;
+                            p_sum += v;
                         }
                     }
                 }
-                for (double v : raw) row_sum += v;
-                if (row_sum > 0.0) {
-                    for (std::uint32_t e = 0; e < cfg.n_routed_experts; ++e) {
-                        priors[l][e] = static_cast<float>(raw[e] / row_sum);
+                if (use_alpha) {
+                    const double alpha = static_cast<double>(decode_weight);
+                    if (d_sum > 0.0 && p_sum > 0.0) {
+                        for (std::uint32_t e = 0; e < cfg.n_routed_experts; ++e) {
+                            const double val = alpha * (d_raw[e] / d_sum) +
+                                               (1.0 - alpha) * (p_raw[e] / p_sum);
+                            priors[l][e] = static_cast<float>(val);
+                        }
+                    } else if (d_sum > 0.0) {
+                        for (std::uint32_t e = 0; e < cfg.n_routed_experts; ++e) {
+                            priors[l][e] = static_cast<float>(d_raw[e] / d_sum);
+                        }
+                    } else if (p_sum > 0.0) {
+                        for (std::uint32_t e = 0; e < cfg.n_routed_experts; ++e) {
+                            priors[l][e] = static_cast<float>(p_raw[e] / p_sum);
+                        }
+                    }
+                } else {
+                    const double row_sum = d_sum + p_sum;
+                    if (row_sum > 0.0) {
+                        for (std::uint32_t e = 0; e < cfg.n_routed_experts; ++e) {
+                            priors[l][e] = static_cast<float>((d_raw[e] + p_raw[e]) / row_sum);
+                        }
                     }
                 }
             }
@@ -888,7 +926,8 @@ Result<Checkpoint> Checkpoint::load(const std::string& model_dir, const LoadOpti
         want_dspark ? (dspark_gpu_per_layer * ckpt.cfg_.num_nextn_predict_layers) : 0u;
     const std::size_t dspark_gpu_dev = (n_devs > 1u) ? (n_devs - 1u) : 0u;
 
-    auto priors_res = load_expert_priors(ckpt.cfg_, ckpt.active_layers_, options.expert_profile_path);
+    auto priors_res = load_expert_priors(ckpt.cfg_, ckpt.active_layers_, options.expert_profile_path,
+                                         options.expert_profile_decode_weight);
     if (!priors_res.ok()) return priors_res.status();
     auto priors = priors_res.release();
 

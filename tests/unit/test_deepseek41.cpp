@@ -2776,6 +2776,214 @@ int test_act_quant_and_cpu_bf16_merge() {
     return 0;
 }
 
+int test_gpu_argmax_and_gather_from_ptr() {
+    int dev_count = 0;
+    if (hipGetDeviceCount(&dev_count) != hipSuccess || dev_count <= 0) return 0;
+    if (hipSetDevice(0) != hipSuccess) return 1;
+    hipStream_t strm = nullptr;
+    if (hipStreamCreate(&strm) != hipSuccess) return 1;
+
+    auto cpu_argmax = [](const float* v, std::uint32_t n) -> std::uint32_t {
+        std::uint32_t best = 0u;
+        float best_val = -INFINITY;
+        for (std::uint32_t i = 0u; i < n; ++i) {
+            if (std::isfinite(v[i]) && v[i] > best_val) {
+                best_val = v[i];
+                best = i;
+            }
+        }
+        return best;
+    };
+
+    const std::uint32_t cols_list[] = {1u, 3u, 5u, 17u, 255u, 257u, 1023u, 129280u};
+    const std::uint32_t rows = 8u;
+    std::uint64_t rng = 0xD09F1A2B3C4D5E6Full;
+    auto next_u64 = [](std::uint64_t& s) -> std::uint64_t {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        return s;
+    };
+    for (std::uint32_t cols : cols_list) {
+        std::vector<float> h_in(static_cast<std::size_t>(rows) * cols, 0.0f);
+        for (std::uint32_t r = 0u; r < rows; ++r) {
+            float* row = h_in.data() + static_cast<std::size_t>(r) * cols;
+            if (r == 0u) {
+                for (std::uint32_t j = 0u; j < cols; ++j) {
+                    row[j] = (j % 3u == 0u) ? std::numeric_limits<float>::infinity()
+                           : (j % 3u == 1u) ? -std::numeric_limits<float>::infinity()
+                                            : std::numeric_limits<float>::quiet_NaN();
+                }
+            } else if (r == 1u) {
+                for (std::uint32_t j = 0u; j < cols; ++j) {
+                    row[j] = -1000.0f - static_cast<float>(j % 71u);
+                }
+                row[cols - 1u] = -5.5f;
+            } else if (r == 2u) {
+                for (std::uint32_t j = 0u; j < cols; ++j) {
+                    row[j] = (j % 2u == 0u) ? -0.0f : 0.0f;
+                }
+                if (cols > 3u) row[cols - 2u] = 0.0f;
+                if (cols > 1u) row[0] = std::numeric_limits<float>::quiet_NaN();
+            } else if (r == 3u) {
+                for (std::uint32_t j = 0u; j < cols; ++j) row[j] = -1.0f;
+                if (cols > 2u) {
+                    row[cols / 2u] = 7.25f;
+                    row[cols - 1u] = 7.25f;
+                }
+                if (cols > 4u) row[1u] = std::numeric_limits<float>::signaling_NaN();
+            } else {
+                for (std::uint32_t j = 0u; j < cols; ++j) {
+                    const float u = static_cast<float>(static_cast<double>(next_u64(rng) >> 40) /
+                                                       static_cast<double>(1ULL << 24));
+                    row[j] = (u * 2.0f - 1.0f) * 50.0f;
+                }
+                if (r == 4u) row[cols - 1u] = 123.5f;
+                if (r == 5u && cols > 1u) {
+                    row[0] = std::numeric_limits<float>::infinity();
+                    row[cols - 1u] = 999.0f;
+                }
+                if (r == 6u) {
+                    for (std::uint32_t j = 0u; j < cols; ++j) row[j] = -std::numeric_limits<float>::max();
+                    row[cols - 1u] = -std::numeric_limits<float>::max() * 0.5f;
+                }
+                if (r == 7u && cols > 5u) {
+                    row[2] = 42.0f;
+                    row[3] = 42.0f;
+                    row[cols - 1u] = 42.0f;
+                }
+            }
+        }
+        float* d_in = nullptr;
+        std::uint32_t* d_out = nullptr;
+        if (hipMalloc(&d_in, h_in.size() * sizeof(float)) != hipSuccess) return 1;
+        if (hipMalloc(&d_out, rows * sizeof(std::uint32_t)) != hipSuccess) return 1;
+        if (hipMemcpyAsync(d_in, h_in.data(), h_in.size() * sizeof(float), hipMemcpyHostToDevice, strm) != hipSuccess) {
+            return 1;
+        }
+        if (!launch_argmax_rows_f32(d_in, d_out, rows, cols, strm).ok()) return 1;
+        std::vector<std::uint32_t> h_out(rows, 0xDEADBEEFu);
+        if (hipMemcpyAsync(h_out.data(), d_out, rows * sizeof(std::uint32_t), hipMemcpyDeviceToHost, strm) != hipSuccess) {
+            return 1;
+        }
+        if (hipStreamSynchronize(strm) != hipSuccess) return 1;
+        for (std::uint32_t r = 0u; r < rows; ++r) {
+            const std::uint32_t ref = cpu_argmax(h_in.data() + static_cast<std::size_t>(r) * cols, cols);
+            if (h_out[r] != ref) {
+                std::fprintf(stderr, "argmax mismatch cols=%u r=%u got=%u ref=%u\n", cols, r, h_out[r], ref);
+                return 1;
+            }
+        }
+        if (cols == 257u) {
+            std::vector<std::uint32_t> h_un(1u, 99u);
+            if (!launch_argmax_rows_f32(d_in + 1u, d_out, 1u, 256u, strm).ok()) return 1;
+            if (hipMemcpyAsync(h_un.data(), d_out, sizeof(std::uint32_t), hipMemcpyDeviceToHost, strm) != hipSuccess) {
+                return 1;
+            }
+            if (hipStreamSynchronize(strm) != hipSuccess) return 1;
+            const std::uint32_t ref_un = cpu_argmax(h_in.data() + 1u, 256u);
+            if (h_un[0] != ref_un) {
+                std::fprintf(stderr, "argmax unaligned mismatch got=%u ref=%u\n", h_un[0], ref_un);
+                return 1;
+            }
+        }
+        (void)hipFree(d_in);
+        (void)hipFree(d_out);
+    }
+
+    const std::uint32_t vocab = 37u;
+    const std::uint32_t dim = 19u;
+    std::vector<std::uint16_t> h_tab(vocab * dim);
+    for (std::size_t i = 0u; i < h_tab.size(); ++i) h_tab[i] = static_cast<std::uint16_t>(0x3C00u + (i & 0x3FFu));
+    std::uint16_t* d_tab = nullptr;
+    std::uint16_t* d_row = nullptr;
+    std::uint32_t* d_id = nullptr;
+    if (hipMalloc(&d_tab, h_tab.size() * sizeof(std::uint16_t)) != hipSuccess) return 1;
+    if (hipMalloc(&d_row, dim * sizeof(std::uint16_t)) != hipSuccess) return 1;
+    if (hipMalloc(&d_id, sizeof(std::uint32_t)) != hipSuccess) return 1;
+    const std::uint32_t pick = 23u;
+    if (hipMemcpyAsync(d_tab, h_tab.data(), h_tab.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice, strm) != hipSuccess) return 1;
+    if (hipMemcpyAsync(d_id, &pick, sizeof(std::uint32_t), hipMemcpyHostToDevice, strm) != hipSuccess) return 1;
+    if (!launch_gather_bf16_row_from_ptr(d_tab, d_id, d_row, dim, strm).ok()) return 1;
+    std::vector<std::uint16_t> got_row(dim, 0u);
+    if (hipMemcpyAsync(got_row.data(), d_row, dim * sizeof(std::uint16_t), hipMemcpyDeviceToHost, strm) != hipSuccess) return 1;
+    if (hipStreamSynchronize(strm) != hipSuccess) return 1;
+    for (std::uint32_t d = 0u; d < dim; ++d) {
+        if (got_row[d] != h_tab[pick * dim + d]) {
+            std::fprintf(stderr, "gather_from_ptr mismatch d=%u\n", d);
+            return 1;
+        }
+    }
+    (void)hipFree(d_tab);
+    (void)hipFree(d_row);
+    (void)hipFree(d_id);
+    (void)hipStreamDestroy(strm);
+    return 0;
+}
+
+int test_expert_profile_alpha_and_validation() {
+    Config cfg{};
+    cfg.n_routed_experts = 4u;
+    const std::string p_path = "/tmp/shelf_test_ds41_profile_alpha.json";
+    {
+        std::ofstream f(p_path);
+        f << R"({
+  "format": "shelf-expert-stats/1",
+  "counts": {
+    "prefill": [[90, 10, 0, 0], [0, 0, 0, 0], [1, 3, 0, 0]],
+    "decode":  [[0, 1, 3, 0],  [2, 2, 0, 0], [0, 0, 0, 0]]
+  }
+})";
+    }
+    auto near = [](float a, float b) { return std::fabs(a - b) < 1e-5f; };
+
+    auto raw = load_expert_priors(cfg, 3u, p_path, -1.0f);
+    if (!raw.ok()) return 1;
+    if (!near(raw.value()[0][0], 90.0f / 104.0f) || !near(raw.value()[0][1], 11.0f / 104.0f)) return 1;
+
+    auto a03 = load_expert_priors(cfg, 3u, p_path, 0.3f);
+    if (!a03.ok()) return 1;
+    if (!near(a03.value()[0][0], 0.7f * 0.9f)) return 1;
+    if (!near(a03.value()[0][1], 0.3f * 0.25f + 0.7f * 0.1f)) return 1;
+    if (!near(a03.value()[0][2], 0.3f * 0.75f)) return 1;
+    if (!near(a03.value()[1][0], 0.5f) || !near(a03.value()[1][1], 0.5f)) return 1;
+    if (!near(a03.value()[2][0], 0.25f) || !near(a03.value()[2][1], 0.75f)) return 1;
+
+    auto a00 = load_expert_priors(cfg, 3u, p_path, 0.0f);
+    auto a10 = load_expert_priors(cfg, 3u, p_path, 1.0f);
+    if (!a00.ok() || !a10.ok()) return 1;
+    if (!near(a00.value()[0][0], 0.9f) || !near(a10.value()[0][2], 0.75f)) return 1;
+
+    if (load_expert_priors(cfg, 3u, p_path, -0.01f).ok()) return 1;
+    if (load_expert_priors(cfg, 3u, p_path, 1.01f).ok()) return 1;
+    if (load_expert_priors(cfg, 3u, p_path, std::numeric_limits<float>::quiet_NaN()).ok()) return 1;
+    if (load_expert_priors(cfg, 3u, p_path, std::numeric_limits<float>::infinity()).ok()) return 1;
+
+    const std::string empty_l_path = "/tmp/shelf_test_ds41_profile_empty.json";
+    {
+        std::ofstream f(empty_l_path);
+        f << R"({"format":"shelf-expert-stats/1","counts":{"prefill":[[0,0,0,0]],"decode":[[0,0,0,0]]}})";
+    }
+    auto emp = load_expert_priors(cfg, 1u, empty_l_path, 0.5f);
+    if (!emp.ok()) return 1;
+    for (float v : emp.value()[0]) {
+        if (!near(v, 0.25f)) return 1;
+    }
+
+    const std::string neg_path = "/tmp/shelf_test_ds41_profile_neg.json";
+    {
+        std::ofstream f(neg_path);
+        f << R"({"format":"shelf-expert-stats/1","counts":{"prefill":[[-1,2,0,0]],"decode":[[1,0,0,0]]}})";
+    }
+    if (load_expert_priors(cfg, 1u, neg_path, 0.5f).ok()) return 1;
+    if (load_expert_priors(cfg, 1u, neg_path, -1.0f).ok()) return 1;
+
+    std::remove(p_path.c_str());
+    std::remove(empty_l_path.c_str());
+    std::remove(neg_path.c_str());
+    return 0;
+}
+
 }
 
 int main() {
@@ -2792,5 +3000,7 @@ int main() {
     if (test_sparse_attn_v41_wmma_parity() != 0) return 1;
     if (test_mhc_mix_prefill_and_fused_post() != 0) return 1;
     if (test_act_quant_and_cpu_bf16_merge() != 0) return 1;
+    if (test_gpu_argmax_and_gather_from_ptr() != 0) return 1;
+    if (test_expert_profile_alpha_and_validation() != 0) return 1;
     return 0;
 }
