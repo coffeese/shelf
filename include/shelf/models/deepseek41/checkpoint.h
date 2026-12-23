@@ -119,9 +119,11 @@ struct LoadOptions {
     bool disable_engram = false;
     bool disable_dspark = false;
     std::uint32_t dspark_gpu_experts_per_layer = 0;
+    std::string dspark_expert_profile_path;
     bool quantize_lm_head_int8 = true;
     bool embed_on_host = true;
     bool engram_advise_dontneed = true;
+    EngramScaleCacheMode engram_scale_cache = EngramScaleCacheMode::Off;
     std::size_t primary_reserve_bytes = std::size_t{1024} << 20;
     std::size_t peer_reserve_bytes = std::size_t{256} << 20;
 };
@@ -229,5 +231,8 @@ Result<std::vector<std::vector<float>>> load_expert_priors(const Config& cfg,
 Result<std::vector<std::vector<std::uint8_t>>> load_expert_keep_mask(const Config& cfg,
                                                                      std::uint32_t active_layers,
                                                                      const std::string& keep_map_path);
+
+Result<std::vector<std::vector<std::uint32_t>>> load_dspark_expert_order(
+    const Config& cfg, const std::string& profile_path);
 
 }

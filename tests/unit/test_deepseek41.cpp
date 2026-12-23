@@ -467,6 +467,56 @@ int test_config_and_engram_nvme() {
         std::fprintf(stderr, "engram multi-token dedup/sort mismatch against sequential lookup\n");
         return 1;
     }
+
+    auto ram_res = NvmeEngram::create(cfg, idx_res.value(), dir + "/engram_token_map.bin", true,
+                                      EngramScaleCacheMode::Ram, 0u);
+    if (!ram_res.ok()) {
+        std::fprintf(stderr, "NvmeEngram::create(ram) failed: %s\n", ram_res.status().message().c_str());
+        return 1;
+    }
+    auto eng_ram = ram_res.release();
+    if (!eng_ram.scale_ram_enabled() || eng_ram.scale_ram_bytes() != 36u) {
+        std::fprintf(stderr, "engram scale ram metadata mismatch\n");
+        return 1;
+    }
+    std::vector<std::uint64_t> hashes_ram;
+    eng_ram.compute_hashes(rep_tids, 6u, hashes_ram);
+    std::vector<std::uint16_t> ram_out;
+    eng_ram.start_prefetch(0u, hashes_ram.data(), 6u, idx_res.value(), ram_out);
+    st = eng_ram.wait_prefetch();
+    if (!st.ok() || ram_out != multi_out) {
+        std::fprintf(stderr, "engram scale ram bf16 mismatch against off mode\n");
+        return 1;
+    }
+    const auto ram_stats = eng_ram.io_stats();
+    if (ram_stats.scale_reqs != 0u || ram_stats.scale_bytes != 0u || ram_stats.weight_reqs == 0u) {
+        std::fprintf(stderr, "engram scale ram performed unexpected scale I/O: s_reqs=%llu w_reqs=%llu\n",
+                     static_cast<unsigned long long>(ram_stats.scale_reqs),
+                     static_cast<unsigned long long>(ram_stats.weight_reqs));
+        return 1;
+    }
+    const auto off_stats = eng.io_stats();
+    if (off_stats.scale_reqs == 0u) {
+        std::fprintf(stderr, "engram off mode expected non-zero scale_reqs\n");
+        return 1;
+    }
+
+    auto oom_res = NvmeEngram::create(cfg, idx_res.value(), dir + "/engram_token_map.bin", true,
+                                      EngramScaleCacheMode::Ram, UINT64_MAX - 1u);
+    if (!oom_res.ok() || oom_res.value().scale_ram_enabled()) {
+        std::fprintf(stderr, "engram scale ram OOM fallback failed\n");
+        return 1;
+    }
+    auto oom_eng = oom_res.release();
+    std::vector<std::uint64_t> hashes_oom;
+    oom_eng.compute_hashes(rep_tids, 6u, hashes_oom);
+    std::vector<std::uint16_t> oom_out;
+    if (!oom_eng.fetch_layer_bf16(0u, hashes_oom.data(), 6u, idx_res.value(), oom_out).ok() ||
+        oom_out != multi_out) {
+        std::fprintf(stderr, "engram scale ram OOM fallback lookup mismatch\n");
+        return 1;
+    }
+
     bool has_distinct = false;
     for (std::size_t i = 64u; i < multi_out.size(); ++i) {
         if (multi_out[i] != multi_out[i % 64u]) {
@@ -2984,6 +3034,85 @@ int test_expert_profile_alpha_and_validation() {
     return 0;
 }
 
+int test_dspark_expert_order_and_validation() {
+    Config cfg{};
+    cfg.num_nextn_predict_layers = 3u;
+    cfg.dspark_n_routed_experts = 6u;
+    cfg.dspark_num_experts_per_tok = 3u;
+
+    auto def_res = load_dspark_expert_order(cfg, "");
+    if (!def_res.ok() || def_res.value().size() != 3u) return 1;
+    for (std::uint32_t e = 0u; e < 6u; ++e) {
+        if (def_res.value()[0][e] != e) return 1;
+    }
+
+    const std::string ok_path = "/tmp/shelf_test_ds41_dspark_ok.json";
+    {
+        std::ofstream f(ok_path);
+        f << R"({
+  "format": "shelf-dspark-expert-stats/1",
+  "model": "deepseek41",
+  "n_layers": 3,
+  "n_experts": 6,
+  "top_k": 3,
+  "rows": [5, 0, 2],
+  "counts": [
+    [0, 5, 2, 5, 0, 3],
+    [0, 0, 0, 0, 0, 0],
+    [0, 0, 3, 0, 1, 2]
+  ]
+})";
+    }
+    auto ok_res = load_dspark_expert_order(cfg, ok_path);
+    if (!ok_res.ok()) {
+        std::fprintf(stderr, "dspark order ok failed: %s\n", ok_res.status().message().c_str());
+        return 1;
+    }
+    const std::uint32_t exp0[6] = {1u, 3u, 5u, 2u, 0u, 4u};
+    const std::uint32_t exp1[6] = {0u, 1u, 2u, 3u, 4u, 5u};
+    const std::uint32_t exp2[6] = {2u, 5u, 4u, 0u, 1u, 3u};
+    for (std::uint32_t i = 0u; i < 6u; ++i) {
+        if (ok_res.value()[0][i] != exp0[i]) return 1;
+        if (ok_res.value()[1][i] != exp1[i]) return 1;
+        if (ok_res.value()[2][i] != exp2[i]) return 1;
+    }
+
+    const std::string bad_fmt = "/tmp/shelf_test_ds41_dspark_bad_fmt.json";
+    {
+        std::ofstream f(bad_fmt);
+        f << R"({"format":"wrong/1","model":"deepseek41","n_layers":3,"n_experts":6,"top_k":3,"rows":[0,0,0],"counts":[[0,0,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0]]})";
+    }
+    if (load_dspark_expert_order(cfg, bad_fmt).ok()) return 1;
+
+    const std::string bad_dim = "/tmp/shelf_test_ds41_dspark_bad_dim.json";
+    {
+        std::ofstream f(bad_dim);
+        f << R"({"format":"shelf-dspark-expert-stats/1","model":"deepseek41","n_layers":2,"n_experts":6,"top_k":3,"rows":[0,0],"counts":[[0,0,0,0,0,0],[0,0,0,0,0,0]]})";
+    }
+    if (load_dspark_expert_order(cfg, bad_dim).ok()) return 1;
+
+    const std::string bad_neg = "/tmp/shelf_test_ds41_dspark_bad_neg.json";
+    {
+        std::ofstream f(bad_neg);
+        f << R"({"format":"shelf-dspark-expert-stats/1","model":"deepseek41","n_layers":3,"n_experts":6,"top_k":3,"rows":[0,0,0],"counts":[[-1,1,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0]]})";
+    }
+    if (load_dspark_expert_order(cfg, bad_neg).ok()) return 1;
+
+    const std::string bad_sum = "/tmp/shelf_test_ds41_dspark_bad_sum.json";
+    {
+        std::ofstream f(bad_sum);
+        f << R"({"format":"shelf-dspark-expert-stats/1","model":"deepseek41","n_layers":3,"n_experts":6,"top_k":3,"rows":[2,0,0],"counts":[[1,1,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0]]})";
+    }
+    if (load_dspark_expert_order(cfg, bad_sum).ok()) return 1;
+
+    std::remove(ok_path.c_str());
+    std::remove(bad_fmt.c_str());
+    std::remove(bad_dim.c_str());
+    std::remove(bad_neg.c_str());
+    std::remove(bad_sum.c_str());
+    return 0;
+}
+
 }
 
 int main() {
@@ -3002,5 +3131,6 @@ int main() {
     if (test_act_quant_and_cpu_bf16_merge() != 0) return 1;
     if (test_gpu_argmax_and_gather_from_ptr() != 0) return 1;
     if (test_expert_profile_alpha_and_validation() != 0) return 1;
+    if (test_dspark_expert_order_and_validation() != 0) return 1;
     return 0;
 }

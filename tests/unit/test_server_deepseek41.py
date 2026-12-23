@@ -131,6 +131,42 @@ class DeepSeek41ServerTest(unittest.TestCase):
         self.assertIn("--kv-cache-dtype", argv)
         self.assertEqual(argv[argv.index("--kv-cache-dtype") + 1], "v41")
 
+    def test_priority8_10_flags_forwarded(self):
+        opts = server.parse_args([
+            "--model-dir", str(self.model_dir),
+            "--gpu-argmax", "1",
+            "--dspark-head-trim", "1",
+            "--dspark-adaptive", "1",
+            "--dspark-expert-profile", "/tmp/ds_prof.json",
+            "--engram-scale-cache", "ram",
+        ])
+        opts.compute = "/bin/shelf-compute"
+        argv = server.build_compute_argv(opts)
+        self.assertEqual(argv[argv.index("--gpu-argmax") + 1], "1")
+        self.assertEqual(argv[argv.index("--dspark-head-trim") + 1], "1")
+        self.assertEqual(argv[argv.index("--dspark-adaptive") + 1], "1")
+        self.assertEqual(argv[argv.index("--dspark-expert-profile") + 1], "/tmp/ds_prof.json")
+        self.assertEqual(argv[argv.index("--engram-scale-cache") + 1], "ram")
+
+    def test_priority8_10_flags_rejected_for_other_models(self):
+        import asyncio
+        with tempfile.TemporaryDirectory() as other_dir:
+            (Path(other_dir) / "config.json").write_text(
+                json.dumps({"model_type": "qwen3"}),
+                encoding="utf-8",
+            )
+            for args in (
+                ["--gpu-argmax", "1"],
+                ["--dspark-head-trim", "1"],
+                ["--dspark-adaptive", "1"],
+                ["--dspark-expert-profile", "/tmp/ds_prof.json"],
+                ["--engram-scale-cache", "ram"],
+            ):
+                with self.subTest(args=args), self.assertRaises(SystemExit) as ctx:
+                    opts = server.parse_args(["--model-dir", other_dir] + args)
+                    asyncio.run(server._serve(opts))
+                self.assertIn("DeepSeek-V4.1", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

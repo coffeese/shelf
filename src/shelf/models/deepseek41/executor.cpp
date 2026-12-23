@@ -1234,6 +1234,10 @@ Executor::Executor(Executor&& other) noexcept
       stat_dspark_proposed_(other.stat_dspark_proposed_),
       stat_dspark_accepted_(other.stat_dspark_accepted_),
       stat_dspark_conf_stops_(other.stat_dspark_conf_stops_),
+      stat_dspark_rem_limited_(other.stat_dspark_rem_limited_),
+      stat_dspark_draft_calls_(other.stat_dspark_draft_calls_),
+      stat_dspark_adaptive_switches_(other.stat_dspark_adaptive_switches_),
+      stat_dspark_adaptive_k_sum_(other.stat_dspark_adaptive_k_sum_),
       stat_dspark_gpu_routes_(other.stat_dspark_gpu_routes_),
       stat_dspark_cpu_routes_(other.stat_dspark_cpu_routes_),
       stat_verify_rows_(other.stat_verify_rows_),
@@ -1252,7 +1256,15 @@ Executor::Executor(Executor&& other) noexcept
       recorded_prefill_tokens_(other.recorded_prefill_tokens_),
       recorded_decode_tokens_(other.recorded_decode_tokens_),
       recorded_decode_only_tokens_(other.recorded_decode_only_tokens_),
-      recorded_verify_tokens_(other.recorded_verify_tokens_) {
+      recorded_verify_tokens_(other.recorded_verify_tokens_),
+      dspark_route_counts_(std::move(other.dspark_route_counts_)),
+      dspark_recorded_rows_(std::move(other.dspark_recorded_rows_)) {
+    std::memcpy(stat_dspark_len_hist_, other.stat_dspark_len_hist_, sizeof(stat_dspark_len_hist_));
+    std::memcpy(stat_dspark_conf_stop_hist_, other.stat_dspark_conf_stop_hist_, sizeof(stat_dspark_conf_stop_hist_));
+    std::memcpy(stat_dspark_pos_proposed_, other.stat_dspark_pos_proposed_, sizeof(stat_dspark_pos_proposed_));
+    std::memcpy(stat_dspark_pos_verified_, other.stat_dspark_pos_verified_, sizeof(stat_dspark_pos_verified_));
+    std::memcpy(stat_dspark_pos_accepted_, other.stat_dspark_pos_accepted_, sizeof(stat_dspark_pos_accepted_));
+    std::memcpy(stat_dspark_pos_rejected_, other.stat_dspark_pos_rejected_, sizeof(stat_dspark_pos_rejected_));
     other.ckpt_ = nullptr;
     other.stream0_ = nullptr;
     other.d2h_stream_ = nullptr;
@@ -1817,6 +1829,12 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
         ex.decode_only_route_counts_.assign(n_layers, std::vector<std::uint64_t>(c.n_routed_experts, 0u));
         ex.verify_route_counts_.assign(n_layers, std::vector<std::uint64_t>(c.n_routed_experts, 0u));
     }
+    if (options.record_dspark_profile && checkpoint.has_dspark()) {
+        const auto& ds = checkpoint.dspark();
+        ex.dspark_route_counts_.assign(ds.num_layers,
+                                       std::vector<std::uint64_t>(c.dspark_n_routed_experts, 0u));
+        ex.dspark_recorded_rows_.assign(ds.num_layers, 0u);
+    }
 
     std::size_t total_gpu_slots = 0u;
     for (std::size_t d = 0; d < checkpoint.devices().size(); ++d) {
@@ -2074,6 +2092,16 @@ Status Executor::reset() {
     stat_dspark_proposed_ = 0;
     stat_dspark_accepted_ = 0;
     stat_dspark_conf_stops_ = 0;
+    stat_dspark_rem_limited_ = 0;
+    stat_dspark_draft_calls_ = 0;
+    std::memset(stat_dspark_len_hist_, 0, sizeof(stat_dspark_len_hist_));
+    std::memset(stat_dspark_conf_stop_hist_, 0, sizeof(stat_dspark_conf_stop_hist_));
+    std::memset(stat_dspark_pos_proposed_, 0, sizeof(stat_dspark_pos_proposed_));
+    std::memset(stat_dspark_pos_verified_, 0, sizeof(stat_dspark_pos_verified_));
+    std::memset(stat_dspark_pos_accepted_, 0, sizeof(stat_dspark_pos_accepted_));
+    std::memset(stat_dspark_pos_rejected_, 0, sizeof(stat_dspark_pos_rejected_));
+    stat_dspark_adaptive_switches_ = 0;
+    stat_dspark_adaptive_k_sum_ = 0;
     stat_dspark_gpu_routes_ = 0;
     stat_dspark_cpu_routes_ = 0;
     stat_verify_rows_ = 0;
@@ -2086,6 +2114,7 @@ Status Executor::reset() {
     stat_ngram_proposed_ = 0;
     stat_ngram_accepted_ = 0;
     ckpt_->engram().reset_sequence();
+    ckpt_->engram().reset_io_stats();
     Status st = hip_check(hipSetDevice(ckpt_->devices()[0]), "hipSetDevice", __FILE__, __LINE__);
     if (!st.ok()) return st;
     if (dspark_buf_base_ != nullptr) {
@@ -3702,6 +3731,16 @@ Status Executor::restore_prefix_checkpoint(const PrefixCheckpoint& cp) {
     stat_dspark_proposed_ = 0u;
     stat_dspark_accepted_ = 0u;
     stat_dspark_conf_stops_ = 0u;
+    stat_dspark_rem_limited_ = 0u;
+    stat_dspark_draft_calls_ = 0u;
+    std::memset(stat_dspark_len_hist_, 0, sizeof(stat_dspark_len_hist_));
+    std::memset(stat_dspark_conf_stop_hist_, 0, sizeof(stat_dspark_conf_stop_hist_));
+    std::memset(stat_dspark_pos_proposed_, 0, sizeof(stat_dspark_pos_proposed_));
+    std::memset(stat_dspark_pos_verified_, 0, sizeof(stat_dspark_pos_verified_));
+    std::memset(stat_dspark_pos_accepted_, 0, sizeof(stat_dspark_pos_accepted_));
+    std::memset(stat_dspark_pos_rejected_, 0, sizeof(stat_dspark_pos_rejected_));
+    stat_dspark_adaptive_switches_ = 0u;
+    stat_dspark_adaptive_k_sum_ = 0u;
     stat_dspark_gpu_routes_ = 0u;
     stat_dspark_cpu_routes_ = 0u;
     stat_verify_rows_ = 0u;
@@ -3725,6 +3764,7 @@ Status Executor::restore_prefix_checkpoint(const PrefixCheckpoint& cp) {
 
     if (ckpt_->engram().enabled()) {
         ckpt_->engram().restore_history(cp.tokens.data(), cp.tokens.size());
+        ckpt_->engram().reset_io_stats();
     }
 
     Status st = hip_check(hipSetDevice(ckpt_->devices()[0]), "hipSetDevice", __FILE__, __LINE__);
@@ -4044,10 +4084,17 @@ Status Executor::run_dspark_layer_moe(std::uint32_t mtp_idx, std::uint32_t token
 
     for (auto& v : dev_routes_) v.clear();
     cpu_routes_.clear();
+    const bool rec_ds = opt_.record_dspark_profile && mtp_idx < dspark_route_counts_.size();
+    if (rec_ds) {
+        dspark_recorded_rows_[mtp_idx] += tokens;
+    }
     for (std::uint32_t t = 0; t < tokens; ++t) {
         for (std::uint32_t k = 0; k < topk; ++k) {
             const std::uint32_t e = static_cast<std::uint32_t>(h_route_ids_[t * topk + k]);
             const float w = h_route_weights_[t * topk + k];
+            if (rec_ds && e < dspark_route_counts_[mtp_idx].size()) {
+                ++dspark_route_counts_[mtp_idx][e];
+            }
             const ExpertLocation loc = lw.expert_loc[e];
             if (loc.device_slot >= 0) {
                 dev_routes_[static_cast<std::size_t>(loc.device_slot)].push_back(
@@ -4303,13 +4350,14 @@ Status Executor::run_dspark_draft(std::uint32_t cur_pos, std::uint32_t anchor_to
     }
 
     const bool use_conf = (ds.confidence_proj != nullptr && opt_.dspark_conf_threshold > 0.0f && R > 0u);
+    const std::uint32_t k_steps = std::min(n_drafts, B);
     st = launch_mhc_pre_norm(cur_h, cur_pre, ds.norm, d_x_, B, HC, H, c.rms_norm_eps, stream0_,
                              use_conf ? d_sub_out_ : nullptr);
     if (!st.ok()) return st;
-    st = run_lm_head(d_x_, d_dspark_logits_, B);
+    const std::uint32_t head_rows = opt_.dspark_head_trim ? k_steps : B;
+    st = run_lm_head(d_x_, d_dspark_logits_, head_rows);
     if (!st.ok()) return st;
 
-    const std::uint32_t k_steps = std::min(n_drafts, B);
     out_drafts.clear();
     out_drafts.reserve(k_steps);
     if (out_draft_logits != nullptr) {
@@ -4370,6 +4418,7 @@ Status Executor::run_dspark_draft(std::uint32_t cur_pos, std::uint32_t anchor_to
                 cum_prob *= prob;
                 if (cum_prob < opt_.dspark_conf_threshold) {
                     ++stat_dspark_conf_stops_;
+                    if (i < 9u) ++stat_dspark_conf_stop_hist_[i];
                     break;
                 }
             }
@@ -4414,6 +4463,7 @@ Status Executor::run_dspark_draft(std::uint32_t cur_pos, std::uint32_t anchor_to
                 cum_prob *= prob;
                 if (cum_prob < opt_.dspark_conf_threshold) {
                     ++stat_dspark_conf_stops_;
+                    if (i < 9u) ++stat_dspark_conf_stop_hist_[i];
                     break;
                 }
             }
@@ -4460,6 +4510,7 @@ Status Executor::run_dspark_draft(std::uint32_t cur_pos, std::uint32_t anchor_to
                 cum_prob *= prob;
                 if (cum_prob < opt_.dspark_conf_threshold) {
                     ++stat_dspark_conf_stops_;
+                    if (i < 9u) ++stat_dspark_conf_stop_hist_[i];
                     break;
                 }
             }
@@ -4476,6 +4527,9 @@ Status Executor::run_dspark_draft(std::uint32_t cur_pos, std::uint32_t anchor_to
         rng_state = local_rng();
     }
 
+    ++stat_dspark_draft_calls_;
+    const std::size_t dl = std::min<std::size_t>(out_drafts.size(), 8u);
+    ++stat_dspark_len_hist_[dl];
     prof_dspark_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ds0).count();
     return Status::make_ok();
 }
@@ -4516,6 +4570,37 @@ Status Executor::save_expert_profile(const std::string& path) const {
     return Status::make_ok();
 }
 
+Status Executor::save_dspark_expert_profile(const std::string& path) const {
+    if (!opt_.record_dspark_profile || ckpt_ == nullptr || !ckpt_->has_dspark()) {
+        return Status::invalid_state("deepseek41: dspark profile recording was not enabled",
+                                     __FILE__, __LINE__);
+    }
+    using Json = nlohmann::json;
+    const auto& ds = ckpt_->dspark();
+    const auto& c = ckpt_->config();
+    Json root;
+    root["format"] = "shelf-dspark-expert-stats/1";
+    root["model"] = "deepseek41";
+    root["n_layers"] = ds.num_layers;
+    root["n_experts"] = c.dspark_n_routed_experts;
+    root["top_k"] = c.dspark_num_experts_per_tok;
+    root["rows"] = dspark_recorded_rows_;
+    root["counts"] = dspark_route_counts_;
+    std::ofstream out(path);
+    if (!out.is_open()) {
+        return Status::invalid_argument("deepseek41: cannot write dspark expert profile",
+                                        __FILE__, __LINE__)
+            .with_context(path);
+    }
+    out << root.dump() << "\n";
+    if (!out.good()) {
+        return Status::invalid_state("deepseek41: failed writing dspark expert profile",
+                                     __FILE__, __LINE__)
+            .with_context(path);
+    }
+    return Status::make_ok();
+}
+
 Status Executor::forward(const std::uint32_t* token_ids, std::uint32_t count,
                          std::vector<float>& out_last_logits) {
     if (count == 0u) return Status::invalid_argument("deepseek41: empty token sequence", __FILE__, __LINE__);
@@ -4547,6 +4632,7 @@ Result<std::vector<float>> Executor::eval_logprobs(const std::vector<std::uint32
     if (!st.ok()) return st;
     if (ckpt_->engram().enabled()) {
         ckpt_->engram().reset_sequence();
+    ckpt_->engram().reset_io_stats();
     }
 
     const std::size_t n = token_ids.size();
@@ -4709,6 +4795,19 @@ Result<GenerationResult> Executor::generate(
         std::vector<float> q_probs;
         std::vector<float> resid_probs;
         std::uniform_real_distribution<double> u01(0.0, 1.0);
+        const bool use_ds_adaptive =
+            dspark_enabled_ && opt_.dspark_adaptive && (sampling.temperature <= 0.0f) &&
+            (dspark_draft_tokens_ >= 2u);
+        std::uint32_t adapt_k = dspark_draft_tokens_;
+        std::uint32_t adapt_win_rounds = 0u;
+        std::uint64_t adapt_win_commit = 0u;
+        double adapt_win_ms = 0.0;
+        std::uint32_t adapt_pos_ver[8]{};
+        std::uint32_t adapt_pos_acc[8]{};
+        std::uint32_t adapt_prev_k = dspark_draft_tokens_;
+        double adapt_prev_rate = 0.0;
+        bool adapt_has_probe = false;
+        std::uint32_t adapt_windows_since_grow = 0u;
 
         while (!done_gen && out.tokens.size() < max_new_tokens) {
             if (should_cancel && should_cancel()) {
@@ -4725,8 +4824,12 @@ Result<GenerationResult> Executor::generate(
                 std::min(max_verify_tokens_ - 1u, std::min(rem - 1u, room - 1u));
             const std::uint32_t ng_cap =
                 opt_.enable_ngram ? std::min(ngram_.config().max_drafts, spec_max) : 0u;
+            const std::uint32_t ds_target_k = use_ds_adaptive ? adapt_k : dspark_draft_tokens_;
             const std::uint32_t ds_cap =
-                dspark_enabled_ ? std::min(dspark_draft_tokens_, spec_max) : 0u;
+                dspark_enabled_ ? std::min(ds_target_k, spec_max) : 0u;
+            if (dspark_enabled_ && ds_target_k > spec_max && spec_max > 0u) {
+                ++stat_dspark_rem_limited_;
+            }
             if (spec_max == 0u || (ng_cap == 0u && ds_cap == 0u)) {
                 st = forward_chunk(&anchor, 1u, &logits, false, nullptr, dspark_enabled_,
                                    nullptr, nullptr, nullptr, MoePhase::Decode);
@@ -4757,6 +4860,9 @@ Result<GenerationResult> Executor::generate(
             drafts.clear();
             draft_is_ngram.clear();
             draft_logits.clear();
+            const auto t_rnd_start = use_ds_adaptive ? std::chrono::steady_clock::now()
+                                                     : std::chrono::steady_clock::time_point{};
+            bool ran_dspark_this_round = false;
             if (ng_prep.skip_drafter) {
                 ++stat_ngram_direct_hits_;
                 if (dspark_enabled_) ++stat_ngram_dspark_skipped_;
@@ -4765,6 +4871,8 @@ Result<GenerationResult> Executor::generate(
                 draft_is_ngram.assign(drafts.size(), 1u);
             } else {
                 if (dspark_enabled_ && ds_cap > 0u) {
+                    ran_dspark_this_round = true;
+                    stat_dspark_adaptive_k_sum_ += ds_cap;
                     st = run_dspark_draft(pos_, anchor, ds_cap, sampling.temperature, draft_rng_state,
                                           drafts, sampling.temperature > 0.0f ? &draft_logits : nullptr);
                     if (!st.ok()) return st;
@@ -4842,8 +4950,12 @@ Result<GenerationResult> Executor::generate(
             std::uint32_t dspark_prop_rnd = 0u;
             std::uint32_t dspark_acc_rnd = 0u;
             for (std::uint32_t i = 0; i < cur_drafts; ++i) {
-                if (i < draft_is_ngram.size() && draft_is_ngram[i] != 0u) ++ngram_prop_rnd;
-                else ++dspark_prop_rnd;
+                if (i < draft_is_ngram.size() && draft_is_ngram[i] != 0u) {
+                    ++ngram_prop_rnd;
+                } else {
+                    if (dspark_prop_rnd < 8u) ++stat_dspark_pos_proposed_[dspark_prop_rnd];
+                    ++dspark_prop_rnd;
+                }
             }
 
             if (sampling.temperature <= 0.0f) {
@@ -4854,10 +4966,25 @@ Result<GenerationResult> Executor::generate(
                             : argmax_f32(verify_logits.data() + static_cast<std::size_t>(i) * vocab_size,
                                          vocab_size);
                     const bool matched = (i < cur_drafts && tok == drafts[i]);
+                    const bool is_ds_pos =
+                        (i < cur_drafts && (i >= draft_is_ngram.size() || draft_is_ngram[i] == 0u));
+                    if (is_ds_pos && i < 8u) {
+                        ++stat_dspark_pos_verified_[i];
+                        if (use_ds_adaptive) ++adapt_pos_ver[i];
+                    }
                     if (matched) {
                         ++accepted;
-                        if (i < draft_is_ngram.size() && draft_is_ngram[i] != 0u) ++ngram_acc_rnd;
-                        else ++dspark_acc_rnd;
+                        if (i < draft_is_ngram.size() && draft_is_ngram[i] != 0u) {
+                            ++ngram_acc_rnd;
+                        } else {
+                            ++dspark_acc_rnd;
+                            if (i < 8u) {
+                                ++stat_dspark_pos_accepted_[i];
+                                if (use_ds_adaptive) ++adapt_pos_acc[i];
+                            }
+                        }
+                    } else if (is_ds_pos && i < 8u) {
+                        ++stat_dspark_pos_rejected_[i];
                     }
                     out.tokens.push_back(tok);
                     if (on_token && !on_token(tok)) {
@@ -5022,6 +5149,51 @@ Result<GenerationResult> Executor::generate(
                 prof_commit_ms_ +=
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cm0).count();
             }
+            if (use_ds_adaptive && ran_dspark_this_round) {
+                const double rnd_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_rnd_start).count();
+                ++adapt_win_rounds;
+                adapt_win_commit += commit_count;
+                adapt_win_ms += rnd_ms;
+                if (adapt_win_rounds >= 16u && adapt_win_ms > 0.0) {
+                    const double cur_rate = static_cast<double>(adapt_win_commit) / adapt_win_ms;
+                    std::uint32_t next_k = adapt_k;
+                    if (adapt_has_probe) {
+                        if (cur_rate < adapt_prev_rate * 0.995) {
+                            next_k = adapt_prev_k;
+                        }
+                        adapt_has_probe = false;
+                        adapt_windows_since_grow = 0u;
+                    } else {
+                        const std::uint32_t tail_idx = adapt_k - 1u;
+                        const std::uint32_t tv = (tail_idx < 8u) ? adapt_pos_ver[tail_idx] : 0u;
+                        const std::uint32_t ta = (tail_idx < 8u) ? adapt_pos_acc[tail_idx] : 0u;
+                        const double tail_acc = (tv > 0u) ? (static_cast<double>(ta) / static_cast<double>(tv)) : 1.0;
+                        ++adapt_windows_since_grow;
+                        if (adapt_k > 1u && (tv == 0u || tail_acc < 0.35)) {
+                            adapt_prev_k = adapt_k;
+                            adapt_prev_rate = cur_rate;
+                            next_k = adapt_k - 1u;
+                            adapt_has_probe = true;
+                        } else if (adapt_k < dspark_draft_tokens_ &&
+                                   (tail_acc >= 0.55 || adapt_windows_since_grow >= 2u)) {
+                            adapt_prev_k = adapt_k;
+                            adapt_prev_rate = cur_rate;
+                            next_k = adapt_k + 1u;
+                            adapt_has_probe = true;
+                        }
+                    }
+                    if (next_k != adapt_k) {
+                        adapt_k = std::clamp(next_k, 1u, dspark_draft_tokens_);
+                        ++stat_dspark_adaptive_switches_;
+                    }
+                    adapt_win_rounds = 0u;
+                    adapt_win_commit = 0u;
+                    adapt_win_ms = 0.0;
+                    std::memset(adapt_pos_ver, 0, sizeof(adapt_pos_ver));
+                    std::memset(adapt_pos_acc, 0, sizeof(adapt_pos_acc));
+                }
+            }
             if (opt_.enable_ngram && out.tokens.size() > prev_out_len) {
                 ngram_.ingest_span(out.tokens.data() + prev_out_len, out.tokens.size() - prev_out_len);
             }
@@ -5120,6 +5292,17 @@ Result<GenerationResult> Executor::generate(
     out.stats.dspark_proposed = stat_dspark_proposed_;
     out.stats.dspark_accepted = stat_dspark_accepted_;
     out.stats.dspark_conf_stops = stat_dspark_conf_stops_;
+    out.stats.dspark_rem_limited = stat_dspark_rem_limited_;
+    out.stats.dspark_draft_calls = stat_dspark_draft_calls_;
+    std::memcpy(out.stats.dspark_len_hist, stat_dspark_len_hist_, sizeof(stat_dspark_len_hist_));
+    std::memcpy(out.stats.dspark_conf_stop_hist, stat_dspark_conf_stop_hist_, sizeof(stat_dspark_conf_stop_hist_));
+    std::memcpy(out.stats.dspark_pos_proposed, stat_dspark_pos_proposed_, sizeof(stat_dspark_pos_proposed_));
+    std::memcpy(out.stats.dspark_pos_verified, stat_dspark_pos_verified_, sizeof(stat_dspark_pos_verified_));
+    std::memcpy(out.stats.dspark_pos_accepted, stat_dspark_pos_accepted_, sizeof(stat_dspark_pos_accepted_));
+    std::memcpy(out.stats.dspark_pos_rejected, stat_dspark_pos_rejected_, sizeof(stat_dspark_pos_rejected_));
+    out.stats.dspark_adaptive_switches = stat_dspark_adaptive_switches_;
+    out.stats.dspark_adaptive_k_sum = stat_dspark_adaptive_k_sum_;
+    out.stats.dspark_limit_k = dspark_draft_tokens_;
     out.stats.dspark_gpu_routes = stat_dspark_gpu_routes_;
     out.stats.dspark_cpu_routes = stat_dspark_cpu_routes_;
     out.stats.verify_rows = stat_verify_rows_;
@@ -5143,6 +5326,9 @@ Result<GenerationResult> Executor::generate(
     out.stats.prof_dspark_ms = prof_dspark_ms_;
     out.stats.prof_verify_ms = prof_verify_ms_;
     out.stats.prof_commit_ms = prof_commit_ms_;
+    if (ckpt_ != nullptr && ckpt_->engram().enabled()) {
+        out.stats.engram_io_stats = ckpt_->engram().io_stats();
+    }
 
     return out;
 }

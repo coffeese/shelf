@@ -12,6 +12,27 @@
 
 namespace shelf::deepseek41 {
 
+enum class EngramScaleCacheMode : std::uint8_t {
+    Off = 0u,
+    Ram = 1u,
+};
+
+struct EngramIoStats {
+    std::uint64_t jobs = 0;
+    std::uint64_t weight_reqs = 0;
+    std::uint64_t weight_bytes = 0;
+    std::uint64_t scale_reqs = 0;
+    std::uint64_t scale_bytes = 0;
+    std::uint64_t direct_reqs = 0;
+    std::uint64_t fallback_reqs = 0;
+    std::uint64_t cache_hits = 0;
+    double prefetch_wait_ms = 0.0;
+    double scale_load_s = 0.0;
+    std::uint64_t scale_ram_bytes = 0;
+    std::uint64_t rss_bytes = 0;
+    std::uint64_t hwm_bytes = 0;
+};
+
 struct EngramLayerTable {
     std::uint32_t layer_id = 0;
     TensorEntry weight_entry{};
@@ -30,14 +51,22 @@ class NvmeEngram {
     NvmeEngram(NvmeEngram&& other) noexcept;
     NvmeEngram& operator=(NvmeEngram&& other) noexcept;
 
-    static Result<NvmeEngram> create(const Config& cfg, const SafetensorsIndex& index,
-                                     const std::string& token_map_path, bool advise_dontneed = true);
+    static Result<NvmeEngram> create(
+        const Config& cfg, const SafetensorsIndex& index,
+        const std::string& token_map_path, bool advise_dontneed = true,
+        EngramScaleCacheMode scale_cache_mode = EngramScaleCacheMode::Off,
+        std::uint64_t ram_reserve_bytes = std::uint64_t{4} << 30);
 
     bool enabled() const noexcept { return !layers_.empty(); }
     std::uint32_t hash_cols() const noexcept { return hash_cols_; }
     std::uint32_t head_dim() const noexcept { return head_dim_; }
     std::size_t num_layers() const noexcept { return layers_.size(); }
     bool direct_io_enabled() const noexcept;
+    bool scale_ram_enabled() const noexcept;
+    double scale_load_seconds() const noexcept;
+    std::uint64_t scale_ram_bytes() const noexcept;
+    void reset_io_stats() const noexcept;
+    EngramIoStats io_stats() const noexcept;
 
     void reset_sequence() noexcept { history_.clear(); }
     void restore_history(const std::uint32_t* token_ids, std::size_t count);

@@ -34,11 +34,14 @@ struct ExecutorOptions {
     std::uint32_t cpu_threads = 32;
     bool profile = false;
     bool record_expert_profile = false;
+    bool record_dspark_profile = false;
     bool enable_dynamic_cache = true;
     bool enable_hip_graph = true;
     bool enable_dspark = true;
     std::uint32_t dspark_draft_tokens = 0;
     float dspark_conf_threshold = 0.30f;
+    bool dspark_head_trim = false;
+    bool dspark_adaptive = false;
     bool enable_prefix_cache = true;
     std::uint32_t prefix_cache_max_checkpoints = 32u;
     std::size_t prefix_cache_max_bytes = std::size_t{2} << 30;
@@ -70,6 +73,17 @@ struct GenerationStats {
     std::uint64_t dspark_proposed = 0;
     std::uint64_t dspark_accepted = 0;
     std::uint64_t dspark_conf_stops = 0;
+    std::uint64_t dspark_rem_limited = 0;
+    std::uint64_t dspark_draft_calls = 0;
+    std::uint64_t dspark_len_hist[9]{};
+    std::uint64_t dspark_conf_stop_hist[9]{};
+    std::uint64_t dspark_pos_proposed[8]{};
+    std::uint64_t dspark_pos_verified[8]{};
+    std::uint64_t dspark_pos_accepted[8]{};
+    std::uint64_t dspark_pos_rejected[8]{};
+    std::uint64_t dspark_adaptive_switches = 0;
+    std::uint64_t dspark_adaptive_k_sum = 0;
+    std::uint32_t dspark_limit_k = 0;
     std::uint64_t dspark_gpu_routes = 0;
     std::uint64_t dspark_cpu_routes = 0;
     std::uint64_t verify_rows = 0;
@@ -93,6 +107,7 @@ struct GenerationStats {
     double prof_dspark_ms = 0.0;
     double prof_verify_ms = 0.0;
     double prof_commit_ms = 0.0;
+    EngramIoStats engram_io_stats{};
 };
 
 struct SamplingParams {
@@ -192,6 +207,7 @@ class Executor {
                                       std::uint32_t prefix_cache_save_hint = 0u);
 
     Status save_expert_profile(const std::string& path) const;
+    Status save_dspark_expert_profile(const std::string& path) const;
 
     std::uint32_t position() const noexcept { return pos_; }
     std::uint32_t max_seq_len() const noexcept { return opt_.max_seq_len; }
@@ -411,6 +427,16 @@ class Executor {
     std::uint64_t stat_dspark_proposed_ = 0;
     std::uint64_t stat_dspark_accepted_ = 0;
     std::uint64_t stat_dspark_conf_stops_ = 0;
+    std::uint64_t stat_dspark_rem_limited_ = 0;
+    std::uint64_t stat_dspark_draft_calls_ = 0;
+    std::uint64_t stat_dspark_len_hist_[9]{};
+    std::uint64_t stat_dspark_conf_stop_hist_[9]{};
+    std::uint64_t stat_dspark_pos_proposed_[8]{};
+    std::uint64_t stat_dspark_pos_verified_[8]{};
+    std::uint64_t stat_dspark_pos_accepted_[8]{};
+    std::uint64_t stat_dspark_pos_rejected_[8]{};
+    std::uint64_t stat_dspark_adaptive_switches_ = 0;
+    std::uint64_t stat_dspark_adaptive_k_sum_ = 0;
     std::uint64_t stat_dspark_gpu_routes_ = 0;
     std::uint64_t stat_dspark_cpu_routes_ = 0;
     std::uint64_t stat_verify_rows_ = 0;
@@ -431,6 +457,8 @@ class Executor {
     std::uint64_t recorded_decode_tokens_ = 0;
     std::uint64_t recorded_decode_only_tokens_ = 0;
     std::uint64_t recorded_verify_tokens_ = 0;
+    std::vector<std::vector<std::uint64_t>> dspark_route_counts_;
+    std::vector<std::uint64_t> dspark_recorded_rows_;
 };
 
 }

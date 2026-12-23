@@ -356,6 +356,16 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--dspark-conf-threshold", str(opts.dspark_conf_threshold)]
         if getattr(opts, "dspark_gpu_experts", None) is not None:
             argv += ["--dspark-gpu-experts", str(opts.dspark_gpu_experts)]
+        if getattr(opts, "dspark_expert_profile", None):
+            argv += ["--dspark-expert-profile", opts.dspark_expert_profile]
+        if getattr(opts, "dspark_head_trim", None) is not None:
+            argv += ["--dspark-head-trim", str(opts.dspark_head_trim)]
+        if getattr(opts, "dspark_adaptive", None) is not None:
+            argv += ["--dspark-adaptive", str(opts.dspark_adaptive)]
+        if getattr(opts, "gpu_argmax", None) is not None:
+            argv += ["--gpu-argmax", str(opts.gpu_argmax)]
+        if getattr(opts, "engram_scale_cache", None) is not None:
+            argv += ["--engram-scale-cache", opts.engram_scale_cache]
         if getattr(opts, "embed_on_host", None) is not None:
             argv += ["--embed-on-host", str(opts.embed_on_host)]
         if getattr(opts, "stream_prefill", None) is not None:
@@ -1439,6 +1449,16 @@ def build_server_parser(basic_only: bool = False):
                         help="DeepSeek-V4.1 DSpark の累積確信度打ち切り閾値（既定 0.30、0 で無効）")
     parser.add_argument("--dspark-gpu-experts", type=int, default=None,
                         help="DeepSeek-V4.1 DSpark の層あたり GPU 配置エキスパート数（既定 0 = CPU）")
+    parser.add_argument("--dspark-expert-profile", default=None,
+                        help="DeepSeek-V4.1 DSpark 頻度別 GPU 配置プロファイル JSON")
+    parser.add_argument("--dspark-head-trim", type=int, choices=(0, 1), default=None,
+                        help="DeepSeek-V4.1 DSpark lm_head 実行行数を k_steps に限定（既定 0）")
+    parser.add_argument("--dspark-adaptive", type=int, choices=(0, 1), default=None,
+                        help="DeepSeek-V4.1 DSpark Greedy 適応提案長制御（既定 0）")
+    parser.add_argument("--gpu-argmax", type=int, choices=(0, 1, 2), default=None,
+                        help="DeepSeek-V4.1 Greedy GPU Argmax モード（既定 0）")
+    parser.add_argument("--engram-scale-cache", choices=("off", "ram"), default=None,
+                        help="DeepSeek-V4.1 Engram Scale RAM 先読みモード（既定 off）")
     return parser
 
 
@@ -1471,6 +1491,9 @@ def parse_args(argv=None):
                 or opts.no_dspark or opts.dspark_drafts is not None
                 or opts.dspark_conf_threshold is not None
                 or opts.dspark_gpu_experts is not None or opts.cpu_threads is not None
+                or opts.dspark_expert_profile or opts.dspark_head_trim is not None
+                or opts.dspark_adaptive is not None or opts.gpu_argmax is not None
+                or opts.engram_scale_cache is not None
                 or opts.embed_on_host is not None or opts.stream_prefill is not None)
     )
     opts._prefill_chunk_explicit = opts.prefill_chunk is not None
@@ -1788,6 +1811,9 @@ async def _serve(opts) -> int:
             opts.no_dspark or opts.dspark_drafts is not None or
             opts.dspark_conf_threshold is not None or
             opts.dspark_gpu_experts is not None or opts.cpu_threads is not None or
+            opts.dspark_expert_profile or opts.dspark_head_trim is not None or
+            opts.dspark_adaptive is not None or opts.gpu_argmax is not None or
+            opts.engram_scale_cache is not None or
             opts.embed_on_host is not None or opts.stream_prefill is not None):
         raise SystemExit("DeepSeek-V4.1 以外では DeepSeek-V4.1 専用オプションを指定できません")
     if is_deepseek41:

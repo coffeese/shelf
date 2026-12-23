@@ -708,6 +708,135 @@ Result<std::vector<std::vector<float>>> load_expert_priors(const Config& cfg,
     }
 }
 
+Result<std::vector<std::vector<std::uint32_t>>> load_dspark_expert_order(
+    const Config& cfg, const std::string& profile_path) {
+    const std::uint32_t ds_layers = cfg.num_nextn_predict_layers;
+    const std::uint32_t ds_experts = cfg.dspark_n_routed_experts;
+    std::vector<std::vector<std::uint32_t>> orders(ds_layers);
+    for (std::uint32_t ml = 0; ml < ds_layers; ++ml) {
+        orders[ml].resize(ds_experts);
+        for (std::uint32_t e = 0; e < ds_experts; ++e) orders[ml][e] = e;
+    }
+    if (profile_path.empty() || ds_layers == 0u || ds_experts == 0u) {
+        return orders;
+    }
+    try {
+        std::ifstream f(profile_path);
+        if (!f.is_open()) {
+            return Status::invalid_argument("deepseek41: cannot open dspark expert profile",
+                                            __FILE__, __LINE__)
+                .with_context(profile_path);
+        }
+        const auto root = Json::parse(f);
+        if (!root.is_object() ||
+            !root.contains("format") || !root.at("format").is_string() ||
+            root.at("format").get<std::string>() != "shelf-dspark-expert-stats/1") {
+            return Status::invalid_argument("deepseek41: invalid dspark expert profile format",
+                                            __FILE__, __LINE__);
+        }
+        if (!root.contains("model") || !root.at("model").is_string() ||
+            root.at("model").get<std::string>() != "deepseek41") {
+            return Status::invalid_argument("deepseek41: invalid dspark expert profile model",
+                                            __FILE__, __LINE__);
+        }
+        if (!root.contains("n_layers") || !root.at("n_layers").is_number_unsigned() ||
+            root.at("n_layers").get<std::uint32_t>() != ds_layers) {
+            return Status::invalid_argument("deepseek41: dspark expert profile layer count mismatch",
+                                            __FILE__, __LINE__);
+        }
+        if (!root.contains("n_experts") || !root.at("n_experts").is_number_unsigned() ||
+            root.at("n_experts").get<std::uint32_t>() != ds_experts) {
+            return Status::invalid_argument("deepseek41: dspark expert profile expert count mismatch",
+                                            __FILE__, __LINE__);
+        }
+        if (!root.contains("counts") || !root.at("counts").is_array() ||
+            root.at("counts").size() != ds_layers) {
+            return Status::invalid_argument("deepseek41: dspark expert profile counts shape mismatch",
+                                            __FILE__, __LINE__);
+        }
+        std::uint32_t file_topk = cfg.dspark_num_experts_per_tok;
+        if (root.contains("top_k")) {
+            if (!root.at("top_k").is_number_unsigned()) {
+                return Status::invalid_argument("deepseek41: invalid top_k in dspark profile",
+                                                __FILE__, __LINE__);
+            }
+            file_topk = root.at("top_k").get<std::uint32_t>();
+            if (cfg.dspark_num_experts_per_tok > 0u && file_topk != cfg.dspark_num_experts_per_tok) {
+                return Status::invalid_argument("deepseek41: dspark profile top_k mismatch",
+                                                __FILE__, __LINE__);
+            }
+        }
+        const Json* rows_arr = nullptr;
+        if (root.contains("rows")) {
+            if (!root.at("rows").is_array() || root.at("rows").size() != ds_layers) {
+                return Status::invalid_argument("deepseek41: dspark profile rows shape mismatch",
+                                                __FILE__, __LINE__);
+            }
+            rows_arr = &root.at("rows");
+        }
+        const auto& counts = root.at("counts");
+        for (std::uint32_t ml = 0; ml < ds_layers; ++ml) {
+            const auto& row = counts[ml];
+            if (!row.is_array() || row.size() != ds_experts) {
+                return Status::invalid_argument("deepseek41: dspark profile row size mismatch",
+                                                __FILE__, __LINE__);
+            }
+            std::vector<std::uint64_t> cnt(ds_experts, 0u);
+            std::uint64_t row_sum = 0u;
+            for (std::uint32_t e = 0; e < ds_experts; ++e) {
+                const auto& elem = row[e];
+                if (!elem.is_number_integer() && !elem.is_number_unsigned()) {
+                    return Status::invalid_argument("deepseek41: invalid count type in dspark profile",
+                                                    __FILE__, __LINE__);
+                }
+                std::uint64_t v = 0u;
+                if (elem.is_number_unsigned()) {
+                    v = elem.get<std::uint64_t>();
+                } else {
+                    const std::int64_t sv = elem.get<std::int64_t>();
+                    if (sv < 0) {
+                        return Status::invalid_argument("deepseek41: negative count in dspark profile",
+                                                        __FILE__, __LINE__);
+                    }
+                    v = static_cast<std::uint64_t>(sv);
+                }
+                if (UINT64_MAX - row_sum < v) {
+                    return Status::invalid_argument("deepseek41: count overflow in dspark profile",
+                                                    __FILE__, __LINE__);
+                }
+                cnt[e] = v;
+                row_sum += v;
+            }
+            if (rows_arr != nullptr) {
+                if (!(*rows_arr)[ml].is_number_unsigned()) {
+                    return Status::invalid_argument("deepseek41: invalid rows entry in dspark profile",
+                                                    __FILE__, __LINE__);
+                }
+                const std::uint64_t r_cnt = (*rows_arr)[ml].get<std::uint64_t>();
+                if (file_topk > 0u && r_cnt > UINT64_MAX / file_topk) {
+                    return Status::invalid_argument("deepseek41: rows*top_k overflow in dspark profile",
+                                                    __FILE__, __LINE__);
+                }
+                if (row_sum != r_cnt * file_topk) {
+                    return Status::invalid_argument("deepseek41: dspark profile count sum mismatch",
+                                                    __FILE__, __LINE__);
+                }
+            }
+            if (row_sum > 0u) {
+                std::stable_sort(orders[ml].begin(), orders[ml].end(),
+                                 [&](std::uint32_t a, std::uint32_t b) {
+                                     if (cnt[a] != cnt[b]) return cnt[a] > cnt[b];
+                                     return a < b;
+                                 });
+            }
+        }
+        return orders;
+    } catch (const std::exception& e) {
+        return Status::invalid_argument(e.what(), __FILE__, __LINE__)
+            .with_context("dspark expert profile");
+    }
+}
+
 Result<std::vector<std::vector<std::uint8_t>>> load_expert_keep_mask(const Config& cfg,
                                                                      std::uint32_t active_layers,
                                                                      const std::string& keep_map_path) {
@@ -902,7 +1031,9 @@ Result<Checkpoint> Checkpoint::load(const std::string& model_dir, const LoadOpti
                 "deepseek41: engram_token_map.bin required (pass --engram-token-map or --no-engram)",
                 __FILE__, __LINE__);
         }
-        auto eng_res = NvmeEngram::create(ckpt.cfg_, ckpt.index_, map_path, options.engram_advise_dontneed);
+        auto eng_res = NvmeEngram::create(ckpt.cfg_, ckpt.index_, map_path,
+                                          options.engram_advise_dontneed,
+                                          options.engram_scale_cache);
         if (!eng_res.ok()) return eng_res.status();
         ckpt.engram_ = eng_res.release();
     }
@@ -1426,6 +1557,13 @@ Result<Checkpoint> Checkpoint::load(const std::string& model_dir, const LoadOpti
             if (!st.ok()) return st;
         }
 
+        auto ds_order_res = load_dspark_expert_order(
+            c, (dspark_gpu_per_layer > 0u && dspark_gpu_per_layer < c.dspark_n_routed_experts)
+                   ? options.dspark_expert_profile_path
+                   : std::string{});
+        if (!ds_order_res.ok()) return ds_order_res.status();
+        const auto ds_orders = ds_order_res.release();
+
         ds.layers.resize(ds.num_layers);
         for (std::uint32_t ml = 0; ml < ds.num_layers; ++ml) {
             auto& lw = ds.layers[ml];
@@ -1500,7 +1638,8 @@ Result<Checkpoint> Checkpoint::load(const std::string& model_dir, const LoadOpti
                 lw.expert_loc[e] = ExpertLocation{-1, e};
                 lw.host_experts[e] = HostMxfp4Expert{m1.value(), m2.value(), m3.value()};
             }
-            for (std::uint32_t e = 0; e < dspark_gpu_per_layer; ++e) {
+            for (std::uint32_t oi = 0; oi < dspark_gpu_per_layer; ++oi) {
+                const std::uint32_t e = ds_orders[ml][oi];
                 const std::string ep = p + "ffn.experts." + std::to_string(e) + ".";
                 auto ex_res = upload_mxfp4_expert_contiguous(ckpt.index_, ckpt.pools_[dspark_gpu_dev], ep, c,
                                                              ckpt.expert_layout_, staging, true);

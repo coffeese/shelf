@@ -74,6 +74,7 @@ void print_usage(FILE* fp) {
         "  --cpu-threads N (default 32)\n"
         "  --max-layers N (default all)\n"
         "  --engram-token-map FILE\n"
+        "  --engram-scale-cache off|ram (default off)\n"
         "  --no-engram\n"
         "  --expert-profile FILE\n"
         "  --expert-profile-alpha F (optional decode weight 0..1)\n"
@@ -86,6 +87,10 @@ void print_usage(FILE* fp) {
         "  --dspark-drafts N\n"
         "  --dspark-conf-threshold F\n"
         "  --dspark-gpu-experts N\n"
+        "  --dspark-expert-profile FILE\n"
+        "  --dump-dspark-profile FILE\n"
+        "  --dspark-head-trim 0|1 (default 0)\n"
+        "  --dspark-adaptive 0|1 (default 0)\n"
         "  --gpu-argmax 0|1|2 (default 0)\n"
         "  --lm-head-int8 0|1 (default 1)\n"
         "  --embed-on-host 0|1 (default 1)\n"
@@ -578,6 +583,7 @@ int run_compute(int argc, char** argv) {
     std::vector<std::string> input_ids_files;
     std::string dump_logits_path;
     std::string dump_profile_path;
+    std::string dump_dspark_profile_path;
     std::string eval_nll_json_path;
     std::string eval_nll_out_path;
     LoadOptions load_opt{};
@@ -660,6 +666,16 @@ int run_compute(int argc, char** argv) {
             std::string_view v;
             if (!need_val(v)) return 2;
             load_opt.engram_token_map_path = std::string(v);
+        } else if (arg == "--engram-scale-cache") {
+            std::string_view v;
+            if (!need_val(v)) return 2;
+            if (v == "off") {
+                load_opt.engram_scale_cache = EngramScaleCacheMode::Off;
+            } else if (v == "ram") {
+                load_opt.engram_scale_cache = EngramScaleCacheMode::Ram;
+            } else {
+                return 2;
+            }
         } else if (arg == "--no-engram") {
             load_opt.disable_engram = true;
         } else if (arg == "--expert-profile") {
@@ -715,6 +731,25 @@ int run_compute(int argc, char** argv) {
         } else if (arg == "--dspark-gpu-experts") {
             std::string_view v;
             if (!need_val(v) || !parse_u32(v, load_opt.dspark_gpu_experts_per_layer)) return 2;
+        } else if (arg == "--dspark-expert-profile") {
+            std::string_view v;
+            if (!need_val(v)) return 2;
+            load_opt.dspark_expert_profile_path = std::string(v);
+        } else if (arg == "--dump-dspark-profile") {
+            std::string_view v;
+            if (!need_val(v)) return 2;
+            dump_dspark_profile_path = std::string(v);
+            exec_opt.record_dspark_profile = true;
+        } else if (arg == "--dspark-head-trim") {
+            std::string_view v;
+            std::uint32_t flag = 0u;
+            if (!need_val(v) || !parse_u32(v, flag) || flag > 1u) return 2;
+            exec_opt.dspark_head_trim = (flag != 0u);
+        } else if (arg == "--dspark-adaptive") {
+            std::string_view v;
+            std::uint32_t flag = 0u;
+            if (!need_val(v) || !parse_u32(v, flag) || flag > 1u) return 2;
+            exec_opt.dspark_adaptive = (flag != 0u);
         } else if (arg == "--gpu-argmax") {
             std::string_view v;
             if (!need_val(v) || !parse_u32(v, exec_opt.gpu_argmax_mode) || exec_opt.gpu_argmax_mode > 2u) {
@@ -898,7 +933,7 @@ int run_compute(int argc, char** argv) {
         return 1;
     }
     auto exec = exec_res.release();
-    std::fprintf(stderr, "deepseek41: embed=%s lm_head=%s kv=%s(%u) stream_prefill=%s prefix_cache=%s(%u) ngram=%s\n",
+    std::fprintf(stderr, "deepseek41: embed=%s lm_head=%s kv=%s(%u) stream_prefill=%s prefix_cache=%s(%u) ngram=%s engram_scale=%s",
                  ckpt.embed_is_on_host() ? "host" : "gpu",
                  ckpt.head_is_int8() ? "int8" : "bf16",
                  exec.kv_cache_v41() ? "v41" : "bf16",
@@ -906,7 +941,14 @@ int run_compute(int argc, char** argv) {
                  exec.stream_prefill_enabled() ? "on" : "off",
                  exec.prefix_cache_enabled() ? "on" : "off",
                  exec.prefix_cache_enabled() ? exec.prefix_cache_max_checkpoints() : 0u,
-                 exec.ngram_active() ? "on" : "off");
+                 exec.ngram_active() ? "on" : "off",
+                 ckpt.engram().scale_ram_enabled() ? "ram" : "off");
+    if (ckpt.engram().scale_ram_enabled()) {
+        std::fprintf(stderr, "(load=%.2fs,%.2fGiB)", ckpt.engram().scale_load_seconds(),
+                     static_cast<double>(ckpt.engram().scale_ram_bytes()) /
+                         (1024.0 * 1024.0 * 1024.0));
+    }
+    std::fprintf(stderr, "\n");
     if (!ckpt.devices().empty()) {
         std::fprintf(stderr, "deepseek41 vram:");
         for (int dev_id : ckpt.devices()) {
@@ -1094,6 +1136,59 @@ int run_compute(int argc, char** argv) {
                              stats.prof_dspark_ms, stats.prof_verify_ms, stats.prof_commit_ms,
                              static_cast<unsigned long long>(stats.logits_d2h_bytes),
                              static_cast<unsigned long long>(stats.logits_d2h_syncs));
+                if (stats.dspark_draft_calls > 0u) {
+                    const double avg_k =
+                        static_cast<double>(stats.dspark_adaptive_k_sum) /
+                        static_cast<double>(stats.dspark_draft_calls);
+                    std::fprintf(stderr,
+                                 "deepseek41 dspark_pos: limit_k=%u calls=%llu rem_lim=%llu "
+                                 "adapt_sw=%llu avg_k=%.2f len_hist=%llu,%llu,%llu,%llu,%llu,%llu "
+                                 "stop_hist=%llu,%llu,%llu,%llu,%llu",
+                                 stats.dspark_limit_k,
+                                 static_cast<unsigned long long>(stats.dspark_draft_calls),
+                                 static_cast<unsigned long long>(stats.dspark_rem_limited),
+                                 static_cast<unsigned long long>(stats.dspark_adaptive_switches),
+                                 avg_k,
+                                 static_cast<unsigned long long>(stats.dspark_len_hist[0]),
+                                 static_cast<unsigned long long>(stats.dspark_len_hist[1]),
+                                 static_cast<unsigned long long>(stats.dspark_len_hist[2]),
+                                 static_cast<unsigned long long>(stats.dspark_len_hist[3]),
+                                 static_cast<unsigned long long>(stats.dspark_len_hist[4]),
+                                 static_cast<unsigned long long>(stats.dspark_len_hist[5]),
+                                 static_cast<unsigned long long>(stats.dspark_conf_stop_hist[0]),
+                                 static_cast<unsigned long long>(stats.dspark_conf_stop_hist[1]),
+                                 static_cast<unsigned long long>(stats.dspark_conf_stop_hist[2]),
+                                 static_cast<unsigned long long>(stats.dspark_conf_stop_hist[3]),
+                                 static_cast<unsigned long long>(stats.dspark_conf_stop_hist[4]));
+                    for (std::uint32_t pi = 0; pi < 5u; ++pi) {
+                        std::fprintf(stderr, " p%u=%llu/%llu/%llu/%llu", pi,
+                                     static_cast<unsigned long long>(stats.dspark_pos_proposed[pi]),
+                                     static_cast<unsigned long long>(stats.dspark_pos_verified[pi]),
+                                     static_cast<unsigned long long>(stats.dspark_pos_accepted[pi]),
+                                     static_cast<unsigned long long>(stats.dspark_pos_rejected[pi]));
+                    }
+                    std::fprintf(stderr, "\n");
+                }
+                if (ckpt.engram().enabled()) {
+                    const auto& es = stats.engram_io_stats;
+                    std::fprintf(stderr,
+                                 "deepseek41 engram_diag: jobs=%llu w_reqs=%llu w_bytes=%llu "
+                                 "s_reqs=%llu s_bytes=%llu direct=%llu fallback=%llu hits=%llu "
+                                 "pf_wait_ms=%.2f scale_load_s=%.2f scale_ram_mib=%.1f "
+                                 "rss_mib=%.1f hwm_mib=%.1f\n",
+                                 static_cast<unsigned long long>(es.jobs),
+                                 static_cast<unsigned long long>(es.weight_reqs),
+                                 static_cast<unsigned long long>(es.weight_bytes),
+                                 static_cast<unsigned long long>(es.scale_reqs),
+                                 static_cast<unsigned long long>(es.scale_bytes),
+                                 static_cast<unsigned long long>(es.direct_reqs),
+                                 static_cast<unsigned long long>(es.fallback_reqs),
+                                 static_cast<unsigned long long>(es.cache_hits),
+                                 es.prefetch_wait_ms, es.scale_load_s,
+                                 static_cast<double>(es.scale_ram_bytes) / (1024.0 * 1024.0),
+                                 static_cast<double>(es.rss_bytes) / (1024.0 * 1024.0),
+                                 static_cast<double>(es.hwm_bytes) / (1024.0 * 1024.0));
+                }
             }
         }
     }
@@ -1105,6 +1200,16 @@ int run_compute(int argc, char** argv) {
             return 1;
         }
         std::fprintf(stderr, "deepseek41: saved expert profile to %s\n", dump_profile_path.c_str());
+    }
+    if (!dump_dspark_profile_path.empty()) {
+        Status st_dp = exec.save_dspark_expert_profile(dump_dspark_profile_path);
+        if (!st_dp.ok()) {
+            std::fprintf(stderr, "deepseek41 save dspark expert profile failed: %s\n",
+                         st_dp.message().c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "deepseek41: saved dspark expert profile to %s\n",
+                     dump_dspark_profile_path.c_str());
     }
 
     Status st = exec.shutdown();
