@@ -1,5 +1,8 @@
 from ..model import Config, Model
 import os, json
+from pathlib import Path
+from .low_disk import atomic_write
+
 
 def update_config(
     config_dict: dict
@@ -12,10 +15,13 @@ def update_config(
 
 
 def create_quantization_config_json(
-    model_dir: str, side_models=()
+    model_dir: str, side_models=(), load_method: str | None = None
 ):
     # Create model instance without loading
-    config = Config.from_directory(model_dir)
+    if load_method is None:
+        config = Config.from_directory(model_dir)
+    else:
+        config = Config.from_directory(model_dir, load_method = load_method)
     model = Model.from_config(config)
 
     keys = dict.fromkeys(module.key for module in model if not module.modules)
@@ -59,5 +65,7 @@ def create_quantization_config_json(
     quantization_config["tensor_storage"] = storage_dict
 
     # Write
-    with open(os.path.join(model_dir, "quantization_config.json"), "w") as f:
-        f.write(json.dumps(quantization_config, indent = 4))
+    atomic_write(
+        Path(model_dir) / "quantization_config.json",
+        lambda path: Path(path).write_text(json.dumps(quantization_config, indent=4), encoding="utf-8"),
+    )

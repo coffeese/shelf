@@ -3,7 +3,6 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/status.h>
-#include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/weights/matrix_weight.h>
 #include <shelf/weights/pinned_host_arena.h>
@@ -262,16 +261,6 @@ inline shelf::weights::Exl3LinearShape mtp_exl3_linear_shape(
 struct Qwen4LoadOptions {
     std::uint32_t tp_size = 1;
     std::uint32_t tp_rank = 0;
-    // Routed expert IDs follow the expert-parallel rank. The backbone, shared expert and
-    // each local expert's matrix follow tp_size / tp_rank. ep_size == 0 means EP=1.
-    std::uint32_t ep_size = 0;
-    std::uint32_t ep_rank = 0;
-    bool ep_enabled = false;
-    // The backbone's TP geometry when it differs from the routed-expert TP. EP>1 with
-    // TP==1 uses the EP ranks as the backbone's tensor group, so the trunk is not
-    // replicated. Zero means "same as tp_size / tp_rank".
-    std::uint32_t backbone_tp_size = 0;
-    std::uint32_t backbone_tp_rank = 0;
     std::uint32_t lm_head_tp_size = 0;
     std::uint32_t lm_head_tp_rank = 0;
     bool verify_quantized_payload_crc = false;
@@ -287,11 +276,8 @@ struct Qwen4LoadOptions {
     // Routed experts kept in pinned host memory per layer. 0 keeps every expert in VRAM.
     // The remaining local experts stay in VRAM and are addressed by the slot map.
     std::uint32_t moe_host_experts = 0;
-    // Quantize the BF16 lm head to INT8 W32 while loading. Disabled by SHELF_LM_HEAD_INT8=0.
+    // Quantize the BF16 lm head to INT8 W32 while loading. Defaults to enabled.
     bool quantize_lm_head_int8_w32 = true;
-    // A pipeline stage loads only its own layer range. Embedding and final mixer / LM head
-    // follow the first / last rule. A stage combined with an expert-axis rank is not wired.
-    shelf::runtime::PipelineStage stage;
 };
 
 

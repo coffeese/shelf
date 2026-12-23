@@ -33,17 +33,16 @@ void run_verify_parity_suite(const char* tag,
         apply_hybrid_hc_bf16_int8_w32_weights(arena, cfg, weights, rng, 0.0005f);
     }
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    lopts.hidden_taps = tap_layers;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
-    check(lowered.ok(), "verify lower_qwen4_to_primitives");
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, make_qwen4_direct_opts(kMaxSeq, 64u, 64u, tap_layers));
+    check(lowered.ok(), "verify build_qwen4_direct_forward");
     if (!lowered.ok()) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
     const uint32_t gdn_layers = static_cast<uint32_t>(gdn_layout.num_gdn_states);
     const uint32_t capture_rows = m_rows - 1u;
-    const uint32_t ple_elems = m_rows * 3u * 8192u;
+    const size_t ple_elems = static_cast<size_t>(m_rows) *
+                             shelf::kernel::kQwen4_35bPleConvHist * 8192u;
     const uint32_t gdn_conv_stride = 3u * gdn_layout.conv_history_stride;
     const uint32_t gdn_conv_elems = gdn_layers * capture_rows * gdn_conv_stride;
     const uint32_t compact_delta_stride = m_rows * 32u * 128u;
@@ -84,7 +83,6 @@ void run_verify_parity_suite(const char* tag,
         input.model.geometry.vocab_size = cfg.vocab_size;
         input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
         input.model.embed_tokens = &weights.embed_tokens;
-        input.lowered = lowered.value();
         input.uses_qsa_state = true;
         input.qsa_layers = 10u;
         input.qsa_head_dim = 128u;
@@ -96,6 +94,7 @@ void run_verify_parity_suite(const char* tag,
 
         q35::ExecutorConfig ec;
         apply_qwen4_config(ec, cfg, weights);
+        apply_direct_build(input, ec, lowered.value());
         ec.max_batch_rows = std::max(8u, m_rows);
         ec.max_scheduled_requests = 1u;
         ec.max_scheduled_output_rows = std::max(8u, m_rows);
@@ -299,7 +298,8 @@ void run_verify_parity_suite(const char* tag,
         ref_res.logits.size() == static_cast<size_t>(m_rows) * kVocab &&
         mega_res.logits.size() == static_cast<size_t>(m_rows) * kVocab;
     check(have_logits, "verify logits size");
-    if (have_logits) {
+    if (!have_logits) return;
+    {
         for (uint32_t m = 0u; m < m_rows; ++m) {
             double dot = 0.0, na = 0.0, nb = 0.0, max_abs = 0.0;
             uint32_t arg_ref = 0u, arg_mega = 0u;
@@ -320,7 +320,7 @@ void run_verify_parity_suite(const char* tag,
             std::printf("[%s M=%u row=%u logits] cos=%.7f max_abs=%.6f top1=(%u,%u)\n",
                         tag, m_rows, m, cos_sim, max_abs, arg_ref, arg_mega);
             const bool fused_q_fixture = kv_dtype == shelf::kernel::KVCacheDType::ROTG4 &&
-                m_rows == 16u && std::getenv("SHELF_DISABLE_ATTN_Q_FUSION") == nullptr;
+                m_rows == 16u;
             const float ref_gap = ref_res.logits[base + arg_ref] - ref_res.logits[base + arg_mega];
             const float mega_gap = mega_res.logits[base + arg_mega] - mega_res.logits[base + arg_ref];
             const bool near_tie = fused_q_fixture && max_abs <= 0.005 &&
@@ -377,6 +377,8 @@ void run_verify_parity_suite(const char* tag,
         for (uint32_t l = 0u; l < 10u; ++l) {
             for (uint32_t m = 0u; m < m_rows; ++m) {
                 const uint32_t pc = ref_res.qsa_counts[l * qsa_count_stride + m * 2u + 1u];
+                check(pc <= 4u, "valid QSA partial count");
+                if (pc > 4u) continue;
                 for (uint32_t i = 0u; i < pc; ++i) {
                     const size_t base = static_cast<size_t>(l) * qsa_partial_stride +
                         static_cast<size_t>(m) * 4u * 128u + static_cast<size_t>(i) * 128u;
@@ -423,14 +425,12 @@ void test_verify_qsa_batch_size_invariance(hipStream_t stream) {
     build_synthetic_weights(arena, cfg, 4u, false, weights, rng);
 
     const std::vector<uint32_t> tap_layers = {19u, 23u, 27u, 31u, 35u};
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    lopts.hidden_taps = tap_layers;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
-    check(lowered.ok(), "batch_inv lower_qwen4_to_primitives");
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, make_qwen4_direct_opts(kMaxSeq, 64u, 64u, tap_layers));
+    check(lowered.ok(), "batch_inv build_qwen4_direct_forward");
     if (!lowered.ok()) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
     const std::vector<int32_t> common_tokens = {210, 223, 236, 249, 262, 275, 288, 301, 314};
 
     setenv("SHELF_QWEN4_35B_MEGAKERNEL", "1", 1);
@@ -447,7 +447,6 @@ void test_verify_qsa_batch_size_invariance(hipStream_t stream) {
     input.model.geometry.vocab_size = cfg.vocab_size;
     input.model.geometry.num_layers = static_cast<uint32_t>(cfg.num_hidden_layers);
     input.model.embed_tokens = &weights.embed_tokens;
-    input.lowered = lowered.value();
     input.uses_qsa_state = true;
     input.qsa_layers = 10u;
     input.qsa_head_dim = 128u;
@@ -459,6 +458,7 @@ void test_verify_qsa_batch_size_invariance(hipStream_t stream) {
 
     q35::ExecutorConfig ec;
     apply_qwen4_config(ec, cfg, weights);
+    apply_direct_build(input, ec, lowered.value());
     ec.max_batch_rows = 32u;
     ec.max_scheduled_requests = 4u;
     ec.max_scheduled_output_rows = 32u;

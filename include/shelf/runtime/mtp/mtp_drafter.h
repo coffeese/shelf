@@ -2,18 +2,22 @@
 
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/status.h>
-#include <shelf/runtime/online_ngram.h>
+#include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
 #include <shelf/inference/state/spec_state_history.h>
 #include <shelf/runtime/mtp/draft_geometry.h>
-#include <shelf/runtime/graph/lowered_primitives.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/gdn_spec_history.h>
-#include <shelf/runtime/scheduling_types.h>
+#include <shelf/runtime/spec/gdn_spec_history.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
 #include <shelf/weights/matrix_weight.h>
 #include <hip/hip_runtime.h>
@@ -21,6 +25,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <list>
 #include <memory>
 #include <span>
@@ -33,6 +39,9 @@ namespace mtp {
 
 constexpr uint32_t kMtpMaxDrafts = 31u;
 constexpr uint32_t kMtpMaxPrefillRows = 512u;
+
+int mtp_fused_verify_setting() noexcept;
+bool mtp_fused_verify_enabled_for_target(bool has_host_experts) noexcept;
 
 enum class AsyncVerifyProfile : uint8_t { Standard, Extended, FlashNext };
 
@@ -90,6 +99,9 @@ struct MtpIterationOutput {
 struct MtpTiming {
     uint32_t mcu_auto_rounds = 0;
     uint32_t mcu_verify_rounds = 0;
+    uint32_t mcu_ngram_replace_hits = 0;
+    uint32_t mcu_ngram_extend_hits = 0;
+    uint32_t mcu_ngram_full_skip_hits = 0;
     uint32_t rounds = 0;
     uint32_t full_accepts = 0;
     uint32_t partial_accepts = 0;
@@ -106,6 +118,7 @@ struct MtpTiming {
 
 
 struct MtpDrafterInput;
+struct MtpBatchBackend;
 
 struct MtpGdnRankBinding {
     const state::GdnStatePool* pool = nullptr;
@@ -253,6 +266,7 @@ struct MtpDrafter {
     uint32_t presence_token_count = 0u;
     uint32_t max_seq_len = 0;
     uint32_t num_drafts = 0;
+    uint32_t configured_drafts = 0;
     uint32_t verify_capacity = 0;
     uint32_t hidden_width = 0;
     bool wide_hidden = false;
@@ -267,10 +281,12 @@ struct MtpDrafter {
 // runs on grouped expert rows also names the workspace term those rows add, because the
 // shared executor estimate cannot take it from a dense intermediate width.
 struct MtpDrafterInput {
+    const MtpBatchBackend* batch_backend = nullptr;
     const shelf::weights::MatrixWeight* coarse_lm_head = nullptr;
     MtpDraftGeometry geometry;
     const shelf::weights::MatrixWeight* embed_tokens = nullptr;
     shelf::runtime::LoweredPrimitives lowered;
+    shelf::runtime::DirectForwardHooks direct_forward{};
     std::size_t token_row_intermediate = 0;
     std::size_t grouped_executor_bytes = 0;
     // Largest rotated-domain linear the draft block runs. An empty shape keeps the
@@ -280,6 +296,7 @@ struct MtpDrafterInput {
     // (hc * hidden); the target families feed the final normed hidden.
     std::uint32_t hidden_width = 0;
     bool wide_hidden = false;
+    bool has_host_experts = false;
     AsyncVerifyProfile async_verify = AsyncVerifyProfile::Standard;
 };
 
@@ -365,7 +382,11 @@ Result<MtpAutonomousOutput> mtp_spec_step_autonomous(
     uint32_t remaining_tokens,
     int32_t stop_after_token = -1,
     std::span<const int32_t> history_prefix = {},
-    bool ngram_requested = false);
+    bool ngram_requested = false,
+    std::span<const int32_t> history_suffix = {},
+    uint32_t drafts_override = 0u,
+    bool dyn_k_default = false,
+    uint32_t verify_row_budget = 0u);
 
 Result<MtpIterationOutput> mtp_spec_step(
     MtpDrafter& drafter,
@@ -384,6 +405,7 @@ struct MtpDraftResult {
     uint32_t drafts = 0u;
     uint32_t position = 0u;
     bool decode_only = false;
+    bool coupled = false;
 };
 
 struct MtpBoundaryCapture;
@@ -396,7 +418,8 @@ Result<MtpDraftResult> mtp_draft(
     uint32_t remaining_tokens, uint32_t page_tokens = 0u,
     MtpBoundaryCapture* boundary = nullptr,
     const int32_t* precomputed_drafts = nullptr,
-    uint32_t precomputed_count = 0u);
+    uint32_t precomputed_count = 0u,
+    bool allow_auto_coupling = true);
 
 struct MtpDraftSnapshot;
 
@@ -551,6 +574,24 @@ struct MtpBatchScratch {
     std::vector<DeviceCopyRange> draft_hidden_copies;
 };
 
+struct MtpSpecBatchContext;
+
+struct MtpBatchStepResult {
+    bool executed = false;
+    MtpSpecBatchOutput output{};
+};
+
+struct MtpBatchBackend {
+    Result<MtpBatchStepResult> (*step)(MtpSpecBatchContext&, std::span<const MtpSpecBatchSlot>);
+    Status (*pause)(MtpSpecBatchContext&) noexcept;
+    Status (*shutdown)(MtpSpecBatchContext&) noexcept;
+};
+
+struct MtpBatchRuntimeDeleter {
+    void (*destroy)(void*) noexcept = nullptr;
+    void operator()(void* p) const noexcept { destroy(p); }
+};
+
 struct MtpSpecBatchContext {
     Executor* target = nullptr;
     std::vector<std::unique_ptr<MtpDrafter>> drafters;
@@ -570,6 +611,13 @@ struct MtpSpecBatchContext {
     std::unique_ptr<MtpRankWorkerPool, MtpRankWorkerPoolDeleter> rank_workers;
     bool gdn_spec_write = false;
     MtpBatchScratch scratch;
+    const MtpBatchBackend* batch_backend = nullptr;
+    std::unique_ptr<void, MtpBatchRuntimeDeleter> mcu_batch_runtime;
+    bool keep_batch_resident = false;
+
+    Status pause_batch() noexcept {
+        return batch_backend && mcu_batch_runtime ? batch_backend->pause(*this) : Status::make_ok();
+    }
 };
 
 // The rows one fused verify round can produce: every request contributes its drafts plus
@@ -579,7 +627,7 @@ inline uint32_t mtp_spec_rows(uint32_t max_requests, uint32_t num_drafts,
                               uint32_t copy_drafts = 0u) noexcept {
     if (max_requests == 0u) return 0u;
     const std::uint64_t drafts = static_cast<std::uint64_t>(num_drafts) + 1u;
-    const std::uint64_t rows = std::max(static_cast<std::uint64_t>(max_requests) * drafts,
+    std::uint64_t rows = std::max(static_cast<std::uint64_t>(max_requests) * drafts,
         copy_drafts ? static_cast<std::uint64_t>(copy_drafts) + 1u : 0u);
     return rows < 0xffffffffull ? static_cast<uint32_t>(rows) : 0xffffffffu;
 }
@@ -647,21 +695,7 @@ bool mtp_sharded_head_screen_eligible(
 kernel::KVCacheDType mtp_drafter_kv_dtype(
     kernel::KVCacheDType target_kv_dtype) noexcept;
 
-uint32_t mtp_adaptive_drafts_for_batch(
-    uint32_t configured_drafts,
-    uint32_t active_requests,
-    uint32_t k1_min = 3u,
-    uint32_t ar_min = 7u) noexcept;
-
 bool mtp_drafter_can_draft_now(const MtpDrafter& drafter) noexcept;
-
-uint32_t mtp_adaptive_drafts(
-    uint32_t configured_drafts,
-    uint32_t active_requests,
-    bool wide_verify = false,
-    bool multi_rank_async = false,
-    uint32_t world_size = 1u,
-    AsyncVerifyProfile async_verify = AsyncVerifyProfile::Standard) noexcept;
 
 }  // namespace mtp
 
@@ -680,8 +714,8 @@ ScheduledBatch make_single_request_batch(
     bool speculative_verify,
     const SamplingConfig* sampling,
     uint64_t sampling_index,
-    ::shelf::runtime::TokenIdsLocation token_location =
-        ::shelf::runtime::TokenIdsLocation::Host);
+    ::shelf::scheduling::TokenIdsLocation token_location =
+        ::shelf::scheduling::TokenIdsLocation::Host);
 
 Result<BatchExecutionOutput> execute_aux_ranks(
     TpBatchHook& hook,

@@ -21,17 +21,32 @@ EXL3-INT8（mul24）および Ngram4 / Ngram5 のオフライン変換・検査�
 EXL3-INT8 変換器は、各層のキャリブレーションで KV キャッシュを使わずに順伝播を行う。量子化済みの線形層を再評価するときはトレリスから重みを復元し、行列積を計算する。ROCm と CUDA の両拡張がこの経路を提供する。
 
 - **既定ビット幅保護と `--projection-bpw`**: `create_q_strategy`（`--recipe` 除く）は既定で `self_attn`（`indexer` / `compressed_indexer` / `index_qk_proj` を除く。`GatedDeltaNet` も除外）および共有エキスパート（`shared_expert` / `shared_experts` / `shared_mlp`）の線形層のうち 5 bpw 未満の対象を 5 bpw へ底上げする（既に 5 bpw 以上の層、`lm_head`、Vision、GDN、ルーテッド expert は変更せず、MTP は `mtp_bits <= 8` のみ対象）。`--projection-bpw` は `gate`・`up`・`down`・`shared_expert`・`attn`・`attn_q`・`attn_kvo` を受け付け、モジュール明示指定（`shared_expert` / `attn` / `attn_q` / `attn_kvo`）と `--no-min-attn-shared-5bit` が既定底上げに優先する。
+- [高精度量子化の指定方法](../user/quantize.md)にかかわらず、トレリスの並び、乗数、FP16 の `suh` と `svh` の格納形式は共通である。
+  - `cholesky_fp64.py` は対称化した Hessian の Cholesky 因子をブロック単位で右から三角求解し、対角ブロックを単位行列に置き換える。変換時に全体の逆行列は作らない。`hinv_onepass_fp64` は逆行列が必要な場合の独立した関数である。
+  - `scale_refit.py` は入力・出力の回転を戻し、量子化前の重みと、保存時の入力スケールを掛けた復元列から出力スケールを求める。片側では列別に、両側では連立方程式を解いて全体で、FP16 に丸めた候補の損失を判定する。メモリ不足で再適合できないときは元のスケールを保つ。
+  - `twosided.py` は各層の対象行列だけを読み込み、同じ出力幅の射影ではパディング後の行列も共有する。出力側は FP64 で回転・分解し、16 × 16 タイルを右下から反対角線ごとに処理する。入力側の誤差を加えた残差を出力側に伝播する。
+  - `calibration_data.py` が作るマスクは校正行とともに保存する。ルーティング後は元のトークン位置でマスクを選び、重み付き Gram 行列と有効な重みの総和を集計する。
+  - `sensitivity_alloc.py` は 2 点の FP32 KL 差を想定二乗誤差の差で割って感度を求める。配分は各テンソルのレートと誤差の凸下包絡を使う貪欲法である。ビット数の増分が異なる場合、離散問題の大域的な最適性は保証しない。出力層などの補助対象は主幹の予算に含めない。
 - `--reuse-exl3` は元チェックポイントを共通とする mul24（`0x00DCD12D`）モデルから線形重みを読み込む。シャードと索引、禁止マーカー（`.s0` / `.mcg`）、`out_scales` を検査する。再利用する行列は trellis の型・寸法、F16 の `suh` / `svh`、行ブロック表、バイアスを照合する。`--share-input-su` では同じ層の routed expert の gate/up をまとめて扱い、全候補の `suh` がビット単位で一致する場合に再利用する。共通の変換器と Hy4-flash 専用変換器は、`suh` / `svh` またはバイアスに非有限値がある行列を再利用しない。バイアスはゼロの符号も照合する。`validate_exl3.py` は EXL3 のスケールと付随する浮動小数点バイアスの有限性を検査する。単独のスケールが別の有限値に変わった場合の検出には別途チェックサムなどが必要になる。
 - 中間層の線形重みをすべて再利用できる場合は元モデルから非線形テンソルを補い、その層で校正状態を更新する。部分再利用では元の層で Hessian を取得し、新旧の EXL3 を合わせて順伝播する。末尾の再利用可能な出力ヘッドはコピーだけで完了する。主幹・MTP・量子化対象の Vision の格納情報は出力シャードから生成する。チェックポイント付き部分再量子化では `--low-disk` でもコンパイル成功まで復帰用ファイルを保持する。
-- 低レベル変換器の `--resume` は作業ディレクトリの保護設定、再利用元の実体パス、出力スケール設定を引き継ぐ。保護機能の導入前に開始したジョブは従来の配分で継続する。
+- `convert_model.py` は `args.json` に変換設定を保存する。`shelf_quantize.py` の設定は `wrapper_args` に分ける。再開時は入力パス、主幹・出力層・MTP・Vision のビット幅、レシピの配分、校正条件、シードなどを照合する。新しいチェックポイントの `job.json` は固定設定の SHA-256、再開位置、除外した校正行、残り時間の推定に使う処理時間を保持する。設定の照合は入力ファイルの内容が同一であることまでは保証しない。校正データの並べ替えと回転の符号には保存済みのシードを使う。
+- `low_disk.py` は同じディレクトリに作った一時ファイルを同期してから置き換える。`ckpt_new` には状態と入力 ID、必要なマスクを書いた後で `job.json` を保存する。`ckpt` が欠けている場合やテンソルのヘッダーが壊れている場合は、完全な `ckpt_old`、`ckpt_new` の順に復旧を試みる。出力は同じファイルシステム上に組み立てる。ラッパーは後処理と検証を終えてからディレクトリを切り替える。索引外の INT8 モデルシャードは検証エラーになり、その他の索引外シャードには補助ファイルを除き警告が出る。
+- Mistral 5 の Vision は `vision_encoder`、`pre_mm_projector_norm`、`patch_merger`、`vision_language_adapter` の重みを BF16 で保持する。`validate_exl3.py` は構成に応じた各層の必須テンソル、データ型、値の有限性を検査する。
 - Hy4-flash の `tools/hy4_flash/quantize.py` は `allocation.py` の役割分類を使う。各層の開始状態から BF16 の Engram・MLA・MLP を通して更新対象の Hessian を集計する。次層に渡す状態は同じ開始状態から再計算し、保存済みの新旧 trellis、128 要素単位の入力 INT8 丸め、Octave KV、HC 残差を適用する。MoE の各射影は個別に再利用を判定する。
 - 元モデルと再利用元の構成、実テンソルの型と形状、mul24、出力スケール方針、バイアスを照合する。埋め込みは BF16 または `int8_w32`、FP8 Engram は E4M3FN 符号と BF16 行スケールを扱う。出力の索引、量子化設定、変換レポート、SHA-256 一覧は組み立てたシャードから作成する。既定では一時ディレクトリで `validate_exl3.py` の検査を完了してから出力名に変更する。配分と操作例は[利用者向け手順](../user/quantize.md)を参照する。
+- **Mistral 5 (`Mistral5ForCausalLM`) EXL3-INT8 量子化器**: `exllamav3/loader/mxfp4.py` が `src/shelf/quantization/mxfp4/mxfp4.cpp` とビット一致する OCP MXFP4（E2M1 偶=低/奇=高ニブル + UE8M0 バイアス 127・32 要素ブロック）のオンザフライ復元を行い、`exllamav3/architecture/mistral5.py` が `params.json` の `hybrid_layer_pattern` から物理ブロック（実モデル 44 ブロック + オプション `mtp_layers.0`）と共有 Hessian（全ルーテッド専門家 `w1` 共通 `latent_dim × latent_dim`）を構築する。各専門家の `w2` は GPU ごとに校正入力をホストに退避し、集約後に専門家ごとに FP32 Hessian を 1 枚ずつ計算してホストに戻す。出力テンソル命名は Mistral 5 原典の物理キー（`tok_embeddings`, `layers.<sublayer_idx>.*`, `wide_residual_readout.read_logit`, `norm.weight`, `output`, `mtp_*`）を維持し、EXL3 線形層は `.trellis`/`.suh`/`.svh`/`.mul1` (`0x00DCD12D`)、`tok_embeddings`/`output` は `int8_w32`（`output` は `--lm-head-quant bf16` で BF16 比較切替可）として出力し、`config.json`・`quantization_config.json`・`params.json`・`tekken.json`・`LICENSE.md` を同梱する。
+
+### Mistral 5 の重みと計算形式
+
+配布形式の MXFP4 と BF16 に加え、推論ローダーは EXL3-INT8、`int8_w32`、BF16 が混在するチェックポイントを扱う。各行列の `rate_x2` は 2 から 16 の偶数、または 5、7、9 を取る。エキスパートごとに異なるレートや、`w1` と `w2` の異なるレートを使える。TP 分割は 128 要素の Hadamard ブロック単位で行う。主幹の線形層は N-major に並べ替え、グループ化するエキスパートは K-major のまま使う。行ブロック別レートの重みは、分割前にオフセット表全体を実データの 32 ビット語数と照合する。この形式の K 方向の分割には対応しない。
+
+汎用 OCP MXFP8 は E4M3 符号と 1×32 要素ごとの UE8M0 スケールを使う。行内の指数差を誤差なく符号に反映できる場合に限り、行単位の指数にまとめる。1〜4 行は Wave32 の `dot4`、5 行以上は FP8 WMMA を使う。Mistral 5 では `SHELF_MISTRAL5_MXFP8=on` で `qscale_weight` を伴う対応射影を変換する。既定は無効。実行時の分割、グラフ、投機デコードは[実行境界](architecture.md#mistral-5-の実行境界)を参照。
 
 ### 複数 GPU による EXL3 変換
 
 校正と量子化後の順伝播では、各ワーカーが専用の GPU とモジュールの複製を持ち、連続した校正行を処理する。ルーティングされた `down_proj` の Gram 行列はトークンごとの外積の和である。各 expert の和と有効トークン数を先頭 GPU に集約してから、1,024 行に満たない expert に層平均を加える。浮動小数点の加算順序は行の分割で変わるため、一般の入力では丸め誤差が生じ得る。
 
-量子化ワーカーは行列の要素数と GPU の相対速度でグループを割り当て、自分のキューが空くと残りの予測処理時間が最大のキューから次のグループを取得する。共有 Hessian の初期化は Hessian ごとに排他する。入力の符号は校正入力の識別子（`qmap`）、出力の符号は射影の完全名と変換シードから、それぞれ専用の乱数生成器で決める。先行する射影のスケールを引き継ぐ `--share-input-su` では射影グループの処理順を固定する。ワーカーで例外が発生すると新規作業を止め、処理中のワーカーが終了してから呼び出し元へ例外を伝える。
+量子化ワーカーは行列の要素数と GPU の相対速度でグループを割り当て、自分のキューが空くと残りの予測処理時間が最大のキューから次のグループを取得する。共有 Hessian の初期化は Hessian ごとに排他する。入力の符号は校正入力の識別子（`qmap`）、出力の符号は射影の完全名と変換シードから、それぞれ専用の乱数生成器で決める。先行する射影のスケールを引き継ぐ `--share-input-su` では射影グループの処理順を固定する。ROCm の rocSOLVER 呼び出しはロック内で対象デバイスを同期し、非有限の解を拒否する。複数の GPU にタイルを分配する際は空のスライスを飛ばし、例外時にもすべての対象デバイスで同期を試みる。ワーカーで例外が発生すると新規作業を止め、処理中のワーカーが終了してから呼び出し元へ例外を伝える。
 
 ## フォーマット
 
@@ -152,7 +167,7 @@ preshuffle / runtime 経路は self-contained 量子化 model と同一である
 - `architecture` の値域は **Shelf の loader family 名**である（現在 `qwen35_dense` と
   `dflash2_draft`）。loader は自分の expected 値と照合する（dense は
   `model_weights.cpp`、drafter は `dflash2/weights.cpp`）。config.json の `model_type` を
-  写してはいけない。checkpoint の識別は `qwen_hybrid::check_config_identity` の gate が担う
+  写してはいけない。checkpoint の識別は `shelf::models::check_config_identity` の gate が担う
   （[architecture.md](architecture.md) の Checkpoint識別 節）
 
 ### axis-slice ロード
@@ -187,9 +202,8 @@ Result<MatrixWeight> load_fp8_matrix_axis_slice(
 現在の production model（Qwen3.8-27B Dense）は rank-3 weight を持たないため、
 この経路は generic weights layer の API としてのみ存在し、model 側からの呼び出し元は無い。
 
-MoE routed experts を layer あたり rank-3 の MXFP4 native SoA へ集約するロード経路
-（`shelf::qwen35::moe`、`MatrixWeight` の `experts` / batch stride フィールドを含む）は
-[qwen35moe.md](qwen35moe.md) を参照。
+`MatrixWeight` の `experts` / batch stride フィールドは、Qwen4 の routed experts の
+層ごとの集約レイアウトに使う。詳細は [multi-gpu.md](multi-gpu.md) を参照。
 
 ## Runtime contract
 
@@ -207,9 +221,8 @@ contract resolver が正本であり、launch 側の対応は
 
 ### Activation quantization contract
 
-production の Program Builder は linear の activation 量子化方針を
-`runtime/program/linear_quant_contract.h` の `resolve_linear_quant_contract`
-1箇所で決める。weight encoding と `compute_spec` の不一致は従来どおり
+linear の activation 量子化方針は `runtime/execution/linear_quant_contract.h` の
+`resolve_linear_quant_contract` 1箇所で決める。weight encoding と `compute_spec` の不一致は
 `invalid_argument` で失敗する。
 
 | weight encoding | compute_spec | linear kernel | activation | activation K padding | activation workspace |
@@ -278,7 +291,7 @@ production の Program Builder は linear の activation 量子化方針を
   0 で埋める。`Int8ActivationWorkspaceLayout` の scale row stride は
   `align16(ceil(k_padded / 128) * 4)` で、両 family 共通である。
   workspace のバイト数・stride は `ActivationQuantSpec` から導出せず、
-  `runtime/program/activation_workspace_layout.h` の
+  `runtime/execution/activation_workspace_layout.h` の
   `make_activation_workspace_layout` が返す layout を正本とする。
   この adapter は production の E4M3 spec に対して
   `Int8ActivationWorkspaceLayout::make(k_padded, max_rows)` と同一の
@@ -332,7 +345,7 @@ INT8 の重み行列は常駐しない。
 - 均一レートの trellis は `<k/16, n/16, 8*rate_x2>` の I16、`suh` は `[k]`、`svh` は `[n]` の
   F16。`k` と `n` は 128 の倍数、`k_padded == k`。
 - 半ビット・行ブロック形式のビット順と表の単位は [canonical_soa_payload.md](canonical_soa_payload.md) に記載する。Qwen の単一 GPU 経路は交互幅の GEMM と RB32 prefill を使う。行ブロックごとの設定はワークグループ内で共通である。
-- Qwen3.5 MoE の GPU 上の expert 群には射影ごと、expert ごとのレートを指定できる。Qwen4Exp のホスト退避・TP 用 expert plane は、射影内で expert の格納長が一定の形式を使う。
+- Qwen4Exp のホスト退避・TP 用 expert plane は、射影内で expert の格納長が一定の形式を使う。
   GPU に渡す引数では可変幅の expert 表を末尾に置き、従来のポインターとストライドの順序・オフセットを保つ。
 - 計算式は `Y = (X diag(suh)) H128 W_hat H128 diag(svh)`（`H128` は 128 要素ブロックの
   正規化 Sylvester Hadamard）。入力回転・INT8 量子化・codebook 復号・出力回転はすべて
@@ -385,7 +398,7 @@ INT8 の重み行列は常駐しない。
 | `use_dense && (n % 256 != 0 \|\| k % 64 != 0)` | **Prefill dense（int32 経路）** | 同じ tile を使えない形状は `decode` 経路の `mul24_gemm` で計算する |
 | `!use_dense`（decode・verify・小行数） | **Decode / 小・中行数（融合・K-split）** | 3 launch: `rotate_quantize` → `mul24_gemm`（`exl3_mul24_gemm_splits` が `rows <= 64` の K 分割数を決定）→ `rotate_out`。さらに下述の projection group 統合と producer / boundary 融合が条件成立時に適用される |
 
-`SHELF_EXL3_PREFILL_MODE=rb32_5_6bpw` を指定すると、K と N が 128 の倍数で作業領域が足りる BF16 出力の dense prefill で、均一の 5・6 ビット重みも入力回転・量子化と融合 GEMM の 2 回の起動で処理する。この経路は K 方向の 128 要素ごとに活性のスケールを使う。既定では、行単位の再量子化を使っていた形状で従来のスケールと生成結果を維持する。
+既定の `SHELF_EXL3_PREFILL_MODE=rb32` では、K と N が 128 の倍数で作業領域が足りる BF16 出力の dense prefill において、均一の 4・5・6 ビット重みを入力回転・量子化と融合 GEMM の 2 回の起動で処理する（K 方向の 128 要素ごとに活性スケールを適用）。均一の 5・6 ビット重みを行単位の再量子化経路へ戻す場合は `SHELF_EXL3_PREFILL_MODE=rb32_4bpw` を指定する。
 
 - **prefill tile の重み平面**: `recon_super64` が `(n tile, 64-K)` ごとに 1 KiB を書き、1 lane の 32 B が
   4 個の k16 フラグメントになる。GEMM は重みを LDS に置かずレジスタへ直読みし、活性だけを 64-K
@@ -434,15 +447,18 @@ rank-3 の grouped EXL3 は `LINEAR_EXL3_INT8_GROUPED`（`moe_dispatch.hip` →
   自動選択し、少数行 decode 等の inline 経路は従来どおり GEMM 内回転で融合 group 数 1 または 2（既定 2）を使う。
 - prefill の連続する `gate` + `up` + `SWIGLU` + `down`（`actual_rows > 16`、均一 3/4/5/6 bit・非ホスト退避・`n_tiles == 1`）では、
   `try_launch_moe_grouped_prefill_fused`（`moe_dispatch.hip`）が融合経路を選択する。
-  既存の `exl3_accum` または `exl3_dense` が `up` 用 INT8 平面を収容できる場合は、
+  4 または 6 グループの非空チャンクを作れ、`gate` と `up` の入力平面を分離し、どちらにも重ならない `down` 活性領域を確保できる場合は、
+  `launch_exl3_grouped_activate_pair` → `launch_exl3_mul24_grouped_prerot_gate_up_swiglu_activate` → `down` の 3 起動を使う。
+  同時投影では `gate` 出力を保存しないため、その領域も `down` 活性に使える。
+  同時投影が使えず、既存の `exl3_accum` または `exl3_dense` が `up` 用 INT8 平面を収容できる場合は、
   `launch_exl3_grouped_activate_pair`（入力 BF16 を 1 回読み `gate`/`up` 双方の INT8 活性・スケールと `Exl3GroupedChunkMap` を生成）→
   `gate` grouped GEMM → `launch_exl3_mul24_grouped_prerot_up_swiglu_activate`（`up` GEMM のエピローグに
   SwiGLU・`down.suh`・H128 回転・INT8 量子化を融合し、`up` / SwiGLU 中間出力の HBM 往復を省略）→ `down` grouped GEMM の 4 起動にまとめる。
   TP=4 Mod-4 等で `exl3_accum` / `exl3_dense` が `up` 用 INT8 平面より小さい場合は、追加 VRAM を確保せず
   `gate` 用の単一活性平面を `gate` GEMM 完了後に `up` 用へ上書き再利用する 2 パス構成（`exl3_grouped_activate_pair_kernel<false>`）へ自動で切り替え、
   `Exl3GroupedChunkMap` および `down` 用の一時 INT8 平面を `exl3_accum` / `exl3_dense` へ配置して融合経路を適用する。
-  また `down` の出力幅が 256 の倍数かつ十分な幅（1024 以上）で、エキスパートあたり平均行数が中規模（16〜63 行、またはトークン数 256 以上で 8〜15 行）の場合は、
-  融合グループ数 4 と `down` 側の `n_tiles = 2` を組み合わせて CTA 数と重み読出しを半減する。
+  自動選択で同時投影が有効な場合、または `down` の 2 タイル処理が可能な場合は、平均 16〜96 行（トークン数 256 以上なら 8〜96 行）で 4 グループを優先する。
+  このとき `down` の出力幅が 256 の倍数かつ 1,024 以上で、出力列方向の可変ブロック配置を使わない場合は、`down` 側の `n_tiles = 2` で CTA 数を半減する。
   `down` の出力領域が専用の BF16 ワークスペースで、トークン数 × `top_k`（最大 16）の行と、
   256 バイト境界に配置する変換表の全体が収まる場合に限り、同じ領域を再利用できる。
   行数の積は符号付き 32 ビットに収める。容量不足やビューの共有がある場合は通常の grouped 出力を使う。
@@ -472,16 +488,17 @@ rank-3 の grouped EXL3 は `LINEAR_EXL3_INT8_GROUPED`（`moe_dispatch.hip` →
 
 | dtype | code | scale / 構造 | 備考 |
 | --- | --- | --- | --- |
-| `bf16` | bf16 | なし | 既定。全モデル・TP / PP 対応 |
+| `bf16` | bf16 | なし | 既定。全モデル・TP 対応 |
 | `fp8` | fp8_e4m3 | per (token, kv_head) f32 | 長 context decode で split-KV（LDS LUT 経由 dequant） |
-| `rotg4` / `rotg4:k4v4` / `rotg4:k5v4` (`[:s0\|s16]`) | RHT-256 + `g=32` 6-bit 階層スケール + Adaptive 2-Mode (`Gauss4`/`MidRise16`) + `Sink-16` | FP16 `s_vec` + 8×6-bit sub-block + 1-bit mode + 既定先頭 16 token FP16 (`k_sink_pool`/`v_sink_pool`) | 16B アライン (`K=136/168 B, V=136 B`)。FP16 WMMA attention・TP/PP/QSA/DFlash2/MTP 対応。容量・性能は [../perf/kv-rotg4.md](../perf/kv-rotg4.md) |
+| `rotg4` / `rotg4:k4v4` / `rotg4:k5v4` (`[:s16]`) | RHT-256 + `g=32` 6-bit 階層スケール + Adaptive 2-Mode (`Gauss4`/`MidRise16`) + `Sink-16` | FP16 `s_vec` + 8×6-bit sub-block + 1-bit mode + 先頭 16 トークンを FP16 で保護 (`k_sink_pool`/`v_sink_pool`) | 16B アライン (`K=136/168 B, V=136 B`)。FP16 WMMA attention・TP/QSA/DFlash2/MTP 対応。容量・性能は [../perf/kv-rotg4.md](../perf/kv-rotg4.md) |
 
 RotG4 は head_dim 256 で使う。KV 入力の NaN と無限大はゼロに置き換え、入力と RHT 後の成分を FP16 の有限範囲に収める。Sink スロットとページ対応表は固定予約量に含まれる。空き KV 容量は追加トークンに割り当てられるページ本体のバイト数で表す。
 
 - `bf16` / `fp8` とも長 context decode で KV split/reduce（flash-decoding 型
   2 kernel、`max_visible >= 2048`）を使う。`rotg4` は decode / tree verify の分割に
   `rotg4_split_wmma`（FP16 WMMA）+ `rotg4_reduce`、prefill に 2048-tok ブロック展開
-  （`attention_paged_prefill_rotg4_unpack_block` → `attention_paged_prefill_bf16_impl`）を使う。
+  （`attention_paged_prefill_rotg4_unpack_block` → `attention_paged_prefill_bf16_hd256_fast`）を使う。
+  ヘッド次元 256 の BF16 と展開後の RotG4 は、Q を 64 行、KV を 32 トークンずつ処理する。末尾の不完全なページと因果境界は行ごとに判定し、ブロックマスクの有無でカーネルを選ぶ。
 - 未定義の `--kv-cache-dtype` 文字列は起動時に明示エラーで拒否する。
 
 ### fp8 KV の paged attention 数値契約

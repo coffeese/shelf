@@ -3,13 +3,14 @@
 checkpoint の MTP block（`mtp.*`）を drafter として使う compute / serve 経路である。
 DFlash2 とは排他的で、`--mtp` を指定したときだけ有効になる。
 
-MTP block は checkpoint が `mtp.*` として持つ tensor から作り、dense model、qwen35moe、Qwen4Exp で
+MTP block は checkpoint が `mtp.*` として持つ tensor から作り、dense model、Qwen4Exp で
 load / lower / 実行できる。MTP block を持たない checkpoint で `--mtp` を指定すると
 `LoadedModel::mtp_drafter_input` が `unsupported` を返す。dense model は
-`--tensor-parallel 2` と併用できる。`--pipeline-parallel 2` と `--dump-logits` との併用は
-起動時に拒否する。
+`--tensor-parallel 2` と併用できる。`--dump-logits` との併用は起動時に拒否する。
 
-qwen35moe の重みの形式と外部 MTP の読み込みは [qwen35moe.md](qwen35moe.md#mtp-block) を参照。
+## 自律ドラフトの共有メモリ
+
+Qwen4-35B の FP8 ドラフトでは、部分 RoPE で他の Wave の値を読み終えてから、同じ LDS 領域を K/V の絶対値最大値の集約に使う。CTA 内の全 Wave がこの境界で同期する。同じ CTA が次のヘッドを処理する場合は、スケールの読み出し後にも同期する。
 
 ## ドラフトの語彙射影と HyperConnection
 
@@ -36,14 +37,18 @@ Qwen4-35B-A3B の対象 Executor は、専用の制御キュー、ワーカー�
 
 単一 GPU で MCU の動的 MoE が有効な間と、MTP の制御ループが常駐している間は、通常の複数行実行に個別のカーネルを使う。
 全ブロックの常駐を前提にする HIP の協調起動は、MCU の制御ループが動作する間に
-グリッド全体のバリアを通過できない場合がある。専用 AQL 経路では、制御用に 1 WGP を確保し、
-ドラフトと検証のメガカーネルをワーカー 31 WGP 上で 128 ブロックずつ起動する。
-起動数とグリッド全体のバリアは同じ定数を参照する。シンボル名の末尾の `g124` は起動数を表さない。
-実機テストでは組み込み HSACO ごとに HIP から同時常駐数を取得し、31 WGP に収まることを確認する。
+グリッド全体のバリアを通過できない場合がある。専用 AQL 経路では、共通ヘルパー
+`gpu_mcu_select_coop_grid`（`include/shelf/components/gpu_mcu/infrastructure/worker_runtime.h`）が
+`gpu_mcu_coop_image_fits()` で埋め込み HSACO の物理資源（VGPR・LDS・同時常駐数）を検証し、
+共有 WGP 0 共存が収まり `SHELF_MCU_SHARED_WGP` が有効な場合は全 WGP 共有（R9700 では 128 ブロック）、
+収まらない場合または `SHELF_MCU_SHARED_WGP=0` 指定時は制御用 1 WGP を隔離した `N-1` WGP（R9700 では 124 ブロック）を
+単一の動的グリッド対応 HSACO に `active_grid` として渡して自動選択する。
+カーネル内のグリッド同期と分割計算はすべて `active_grid()`（`gridDim.x`）を参照し、`*_g124` / `*_g128` の二重 HSACO を持たない。
+実機テストでは組み込み HSACO ごとに HIP から同時常駐数を取得し、共有 `N`-WGP と隔離 `N-1`-WGP の両方に収まることを確認する。
 [常駐容量の検証範囲](gpu_mcu_formal_verification.md#監査と信頼境界)も参照。
 
 検証では HC 活性を BF16 で保持し、線形層と MoE の分割・加算順を通常の 128 ブロック構成に合わせる。
-EXL3 の 4 行積和は 16 チャンクずつ LDS を再利用する。QSA は行と KV ヘッドの組に CTA を均等に割り当て、
+EXL3 の積和では 4 行のときは 16 チャンク、5 行専用の Verify で 5 行をまとめて処理するときは 12 チャンクずつ LDS を再利用する。QSA は行と KV ヘッドの組に CTA を均等に割り当て、
 選択済みの最大 512 ブロックと末尾の 1 ブロックを処理する。空の分割は正規化の重みをゼロにする。
 自律ドラフトの候補や動的な検証行数が変わると、同じ生成済み接頭辞でも検証する行の組み合わせが変わる。
 数値を照合する場合は、候補を含めて各回の入力列と行数をそろえる。
@@ -54,11 +59,14 @@ EXL3 の 4 行積和は 16 チャンクずつ LDS を再利用する。QSA は�
 呼び出し元は仮予約を切り詰め、通常の検証を一度だけ実行する。実行後の異常時には
 通常経路で再試行しない。
 
-制約付き検証では HeadScreen の候補数にかかわらず、出力層の全 128 語単位のブロックを再計算する。
+制約付き検証またはペナルティ付き検証（`presence_penalty` / `frequency_penalty` / `repetition_penalty` / DRY / DFA）では HeadScreen の 3 ビット粗選別・選択・重複除去ノードをスキップし、出力層の全 128 語単位のブロックを非一時ロードで直接再計算する。ペナルティなしの温度付きサンプリング（`temperature > 0` かつペナルティ・DRY・DFA なし）では通常 MTP と同じく HeadScreen の 3 ビット粗選別ロジット＋上位ブロック精製を使う。
 各行の連続したロジットに対し、DFA で許可された有限値だけを対象に、反復、存在、頻度、DRY の順に
-ペナルティを適用する。同点では小さい ID を選ぶ。反復と頻度は内部 API で指定できる。
+ペナルティを適用する。O(1) ビット集合のみで完結する条件（`frequency_penalty == 0`、`penalty_last_n == 0`、DRY・DFA なし）では、AQL 経由のマルチ WGP 並列サンプリング段（貪欲＋存在ペナルティ 64 分割、`1 <= top_k <= 128` は 32 分割の局所 Top-K＋WGP 内 32-way マージ、`top_k == 0` は 64 分割の `lmax`/`Z`/4 試行 Gumbel-Max 事前評価）で全 64 CU を使って縮約し、WGP 内で最終決定する。貪欲時は同点では小さい ID を選ぶ。温度付きサンプリング時は `1 <= top_k <= 128` で標準の `sampling_topk_active_row` と同一の Top-K + `top_p` / `min_p` + Gumbel-Max（`attempt=0`）、それ以外では `sampling_sample_row` と同一の棄却サンプリング（最大 32 試行、上限超過時は `SamplingBudgetExceeded` でホストフォールバック）を実行し、各ラウンド終了時に検証行数 `rows` だけ `sample_index` を進める。単一 WGP の計算量上限を超える履歴リング線形走査（例: `top_k == 0` や `top_k > 128` で `penalty_last_n > 0` または `frequency_penalty != 0` が大規模リング走査を要する条件）も実行前にホストフォールバックへ逃がす。反復と頻度は内部 API で指定できる。
+また `serve` の `c=1` 自律ループでは `ngram` が有効（または `SHELF_MCU_MTP_NGRAM=1`）な場合にプロンプトおよび生成済み履歴を永続 Shadow N-gram リングへ供給し、同一要求のバースト境界ではリングとコピー状態を GPU 上に保持したまま増分運用し、要求切替・キャンセル・FSM 解放時に確実にリセットする。`SHELF_MCU_MTP_NGRAM` 未設定時に長尺一致（貪欲 8 語・確率 10 語以上で前方 5 語以上継続）を検知した場合はホスト側の多ドラフト Online N-gram 経路（最大 15 ドラフト）へ自動で譲り、一致終了後に GPU-MCU 自律ループへ復帰する。
+
+単一要求の自律ループでは、Shadow の有効化と提案幅の指定を分ける。Shadow 単独では基本 K を上限とし、同じ幅の中で候補を置換する。[拡幅の明示指定](../user/env_vars.md) があるときは、基本 K、Elastic-K、Shadow の各上限の最大値に 1 を加え、隠れ状態、GDN 履歴行数 + 1、QSA・PLE 履歴、バッチ容量、残り位置、16 行の最小値で制限する。この行数で検証用履歴を確保し、検証側でも実際の各履歴の容量を再確認する。拡幅の対象は Greedy に限る。
 反復係数は負値に掛け、非負値は係数で割る。存在判定は生成履歴全体のビット集合を使い、
-窓を指定した場合と頻度の計算にはリングを使う。投機した接頭辞は受理済みの行だけを加える。
+窓を指定した場合と頻度の計算にはリングを使う。履歴・ビット集合のホストステージングは初期化時に固定ホストメモリとして 1 回だけ確保する。投機した接頭辞は受理済みの行だけを加える。
 DRY は候補を含めた最長一致長を L とし、L が指定長 A 以上なら
 `min(上限, 倍率 × 底^(L-A))` を引く。区切り ID は一致に含めない。
 
@@ -83,12 +91,27 @@ GPU は各回に受理した入力行数に合わせて GDN の差分を確定�
 Conv1D、QSA、PLE の履歴を復元する。ホストは出力数と最終位置を検査し、
 確定した入力だけを PLE の履歴に反映する。
 
-単一 GPU の GPU-MCU MTP を有効にすると、Executor は制御キュー、命令、カーネル引数、
-固定ホストメモリを初期化時に確保する。サーバーの起動時には一時系列で通常の検証も予熱し、
+単一 GPU の GPU-MCU 実行ポリシーは `include/shelf/components/gpu_mcu/mcu_policy.h` で一元解決する。`SHELF_MCU` の既定値は `auto` であり、`include/shelf/core/gpu/display_output.h` が対象 HIP デバイスの PCI BDF（`hipDeviceGetPCIBusId` が返す `dddd:bb:dd.f`）を `/sys/class/drm/card*/device` シンボリックリンクと厳密照合する。`*-Writeback-*` を除外した非 Writeback コネクタが 1 件以上あり、全件の `enabled` を読み取れて値が `"disabled"`のときに限り `Headless` と判定し、`gfx1201` で `mcu_mtp=2`・`mcu_batch_decode=true`・`mcu_batch_mtp=true`・`mcu_shared_wgp=true` を既定有効化する。画面出力あり（`ConnectedDisplay`）または `/sys/class/drm` 不在・照合不可・空コネクタ等の `Unknown` では安全側で無効化し、起動時に 1 回だけ stderr へ案内を出力する。`SHELF_MCU=1` は画面出力あり GPU でも opt-in で有効化し（警告を 1 回出力、16 WGP ガードは維持）、`SHELF_MCU=0` や不正値は全項目を無効化する。`SHELF_MCU_MTP`・`SHELF_MCU_BATCH_DECODE`・`SHELF_MCU_BATCH_MTP`・`SHELF_MCU_SHARED_WGP` 等の個別環境変数が明示指定された場合は、その項目について個別指定が `SHELF_MCU` に優先する。
+
+貪欲生成のバッチ MTP は、オンライン N-gram の履歴があるスロットごとに、ピン留めしたホスト領域と GPU 上のバンクを割り当てる。初回確保や拡張の前に常駐 FSM を停止する。次のバーストでは、照合器・履歴の世代・系列スロット・同期済み履歴の指紋が一致し、追加トークンが 4 個以下ならバンクを再利用する。履歴をリセットした場合は再構築する。
+
+- 自動設定では 1～4 件で GPU 内の Shadow N-gram を使う。2～4 件すべてで同時に 8 トークン以上（設定した最小一致長がこれより長ければその長さ）の一致と 7 トークン以上の続きがある場合に限り、ホスト側の一括コピーに切り替える。1 件の場合の条件は最小 4 トークン一致と 1 トークンの続きである。
+- `SHELF_MCU_BATCH_MTP_NGRAM=1` は履歴のある最大 16 件で GPU 側の照合を有効にする。`0` は無効にする。GPU は全スロットで候補がそろった場合だけ後続のドラフト段を省く。完了したラウンドはコピーのクールダウンに算入する。
+- `SHELF_MCU_BATCH_MTP_BURST` の既定値は 8（範囲は 1～16）。他の処理や Prefill、予熱の待ちがあれば 1 ラウンドに短縮する。キャンセルはホストへ戻った時点で処理する。EOS、残りの生成数、系列長、プレフィックスの保存境界、スロットごとの出力上限（32 トークン）に従って停止する。
+
+生 AQL の投入前に `prepare_and_build_aql_packet` で HSACO の引数サイズと必須の隠し引数を検査する。`submit_host_checked` ではキューが確保した 1 スロットの範囲に制限する。連鎖時は `[384, 416)` バイトを `McuChainRec` 用に確保する。常駐セッションではテーブルの件数と引数領域の容量を転送前に、起動メタデータとの重なりを FSM 構成時に検査する。
+
+単一 GPU の GPU-MCU パイプライン（`mcu_mtp_verify.hip`・`mcu_batch_decode.hip`・`mcu_batch_mtp.hip`）は、
+共通の `GpuMcuWorkerSubstrate` と `GpuMcuPersistentSession`（`include/shelf/components/gpu_mcu/execution/persistent_session.h`）を通じて
+CU 分割・AQL キュー・制御ループ・コマンドテーブル・固定ホストメモリ・単調世代番号を統一管理する。
+サーバーの起動時には一時系列で通常の検証も予熱し、
 ドラフターをリセットして一時系列を解放する。予熱の結果は要求統計に含めない。
 制御 CTA の停止後に制御キューとワーカーキューの順でシステムスコープのバリア完了を確認し、
 常駐数を一度だけ減らす。停止が確認できなければ資源を保持し、再起動を拒否する。
 正常停止後の再起動では両キューを再利用し、完了通知、実行状態、障害情報を初期化する。
+リセット転送後、制御 CTA を再起動する前にホストがワーカーキューにシステムバリアを発行する。
+1 秒以内に完了と退役の両方を確認できなければ、世代を進めず再起動を拒否する。
+常駐を継続する通常のラウンドではこのバリアを発行しない。
 外部通知番号は 1 から始め、周回時も 0 を飛ばす。
 
 FSM の制御分岐はスレッド 0 で実行する。制御専用の述語は最初のアクティブレーンの
@@ -100,7 +123,7 @@ FSM の制御分岐はスレッド 0 で実行する。制御専用の述語は�
 
 dense model の TP=2 では、MTP block の重みは partition しない（TP partition plan に
 `mtp.*` の entry は無い）。各 rank が MTP block を複製して load し、drafter executor は
-rank0 だけで動かす。qwen4exp の単発生成と serve は、TP / EP の構成に合わせて MTP block を分割する。
+rank0 だけで動かす。qwen4exp の単発生成と serve は、TP の構成に合わせて MTP block を分割する。
 
 target の prefill / verify は `TpCoordinator::on_execute` で全 rank に同じ batch を流す。
 speculative verify は rank ごとの `ExecuteBatchOptions` を渡し、各 rank の
@@ -115,7 +138,7 @@ target sequence と対応付ける。MTP+TP のときは TP executor に
 MTP+TP では drafter と各 rank の GDN history / compact log 領域が KV pool の後ろに必要になる。
 `TpRankRuntime` は `MtpBatchReserveConfig` を受け取り、次の 2 項を working set reserve に加える。
 各 rank は verify 行分の共有 GDN history / compact log を
-`mtp_batch_rank_state_reserve_bytes` で計上する。qwen4exp の TP / EP 分割では各 rank が
+`mtp_batch_rank_state_reserve_bytes` で計上する。qwen4exp の TP 分割では各 rank が
 `mtp_shared_draft_reserve_bytes` で drafter 領域を予約する。単発生成の request 数は 1 とする。verify 行は
 `mtp_spec_rows(max_requests, num_drafts)` = `max_requests * (num_drafts + 1)` であり、
 drafter の prefill 行数（`max_batch_rows`）とは独立である。drafter の executor は
@@ -123,13 +146,13 @@ MTP block 自身の `mtp_exl3_linear_shape` で staging plane を見積もる。
 同じ drafter runtime 予算と共有 GDN history / compact log を計上するため、rank 間で
 予約量の整合が保たれる。
 
-qwen35moe の MTP は単一 GPU 用である。qwen4exp の TP / EP 構成ごとの対応範囲は[マルチ GPU 実行](multi-gpu.md)、実測条件は[性能の記録](../perf/current.md)を参照。
+qwen4exp の TP 構成ごとの対応範囲は[マルチ GPU 実行](multi-gpu.md)、実測条件は[性能の記録](../perf/current.md)を参照。
 
 qwen4exp の単発生成と serve は、分割した MTP block と target の語彙射影を各 rank で共有する。
 各 drafter executor は target と同じ rank の TP コンテキストで実行計画を作り、coordinator の
 barrier に接続する。実行計画には attention 出力と expert 出力の加算、および語彙を分割した
 構成の argmax が含まれる。GDN の受理済み行を再適用するときは各 rank の key head 数を使う。
-語彙分割された EXL3-INT8 6-bit `lm_head` を持つマルチ GPU 構成（例: `EP=4, --backbone-tp 2` や `TP=4`）では、
+語彙分割された EXL3-INT8 6-bit `lm_head` を持つマルチ GPU 構成（例: `TP=4`）では、
 `SHELF_MTP_COARSE_HEAD` 既定有効かつ厳密 logits 不要時に、各 rank がローカル語彙シャードに対して
 3-bit の粗い語彙表をアリーナに構築する。62,080 語・隠れ次元 2,560 ではコードとスケールが合計 62,080,000 バイト、アリーナの追加予約はこれに 1,024 バイトを加えた量となる。
 精査ブロック数は全体の設定値を分割数で割って切り上げ、ローカルブロック数を上限とする。既定の 32 ブロックを 4 分割すると各 rank 8 ブロックとなり、全体で 4,096 語を 6-bit で再評価する。語彙全体の FP32 logits を集約する必要はない。各 rank のローカル argmax 候補と厳密 6-bit ロジットは、
@@ -145,18 +168,20 @@ qwen4exp のように QSA / PLE の per-row state を持つ target は、MTP blo
 draft は depth 単位で request をまとめて 1 forward にする。draft 数 K に対して
 MTP forward は最大 K 回であり、request 数 N に比例しない。
 
-既定の verify は draft 列 `[pending, draft0, ...]` を 1 回の target forward（`K+1` 行）で
-まとめて確認し、最初の不一致までを採用する。target の state は受理した prefix
-だけを進める。`SHELF_MTP_FUSED_VERIFY=0` を指定すると、request ごとに 1 row ずつ
-target の `DECODE` で流す安全側の直列 verify に戻る。直列 verify は GDN history restore /
-compact log replay を必要としない。
+検証方式はエキスパートの実際の配置で決める。QSA / PLE の有無はドラフト実行器の共有条件である。
+エキスパートがすべて GPU にある場合は既定で融合検証を使い、`SHELF_MTP_FUSED_VERIFY=0` で直列検証に切り替える。
+Qwen4Exp でエキスパートをホストに退避した場合は、`SHELF_MTP_FUSED_VERIFY=1` を指定しても
+要求ごとに `[pending, draft0, ...]` を 1 行ずつ通常の `DECODE` で検証する。
+単体と TP の両方で、予約時と実行時に同じ配置情報を使う。共有ドラフトの直列検証では、
+融合検証用の GDN 履歴、圧縮ログ、QSA / PLE 履歴を確保しない。
 `SHELF_MTP_WAVEFRONT=1` では同じ深さの active な request を最大 4 request の
 Wavefront batch にまとめる。Wavefront は forward 数を減らすが、near-tie で
 target-only と分岐する prompt が残るため既定 off である。
 
-qwen4exp の融合 verify は、各要求の K+1 行を下記のチャンク上限までまとめて処理する。
-単一要求でも通常の 1 行ずつの生成とは演算の順序が異なる場合があり、生成 ID の一致は保証しない。
-TP serve の融合 verify は rank ごとに `mtp_batch_rank_state_reserve_bytes` を MTP reserve へ加算する。
+融合検証は、各要求の K+1 行を下記のチャンク上限まで
+まとめて処理する。単一要求でも通常の 1 行ずつの生成とは演算の順序が異なる場合があり、
+生成 ID の一致は保証しない。TP serve の融合 verify は rank ごとに
+`mtp_batch_rank_state_reserve_bytes` を MTP reserve へ加算する。
 
 Qwen4-35B-A3B の受理数、速度、通常生成との ID 一致範囲は
 [分割実行の実測](../perf/qwen4-mtp-ranks.md) を参照。
@@ -183,21 +208,19 @@ Qwen4-35B-A3B の単一 GPU では、[GPU-MCU の設定](../user/compute.md#gpu-
   ring 窓が有効な場合は、MTP 41 層目ウォームアップ自体を省略する。prefix cache 有効時は
   page 境界を保存するため admit 時に `mtp_spec_prefill` を使う。スナップショットは有効な KV の開始位置と sink・境界整列の状態も保存する。
 - 思考トークンの予算を指定した要求では、残りの予算で検証行数を制限する。予算を使い切った場合は次の生成位置に終了トークンを置き、その後のサンプリング設定を適用する。同じラウンドでは、検証バッチの空き枠に境界の要求を 1 行ずつ加える。入りきらない要求と、全要求のドラフト数が 0 のラウンドは `DECODE` で処理する。
-- 各 round では共通の Verify 行予算アロケータ（`include/shelf/runtime/speculative_budget.h`）により、全 active セッションの合計 Verify 行数 `Σ(1 + K_i) <= B` を満たすよう per-session のドラフト数 `K_i` を決定する。
+- 各 round では共通の Verify 行予算アロケータ（`include/shelf/components/spec/speculative_budget.h`）により、全 active セッションの合計 Verify 行数 `Σ(1 + K_i) <= B` を満たすよう per-session のドラフト数 `K_i` を決定する。
   - `--spec-verify-budget B`（既定は 0 で自動）と `--spec-budget-policy auto|concentrate|balanced`（既定は `auto`）を指定できる。Qwen4-35B-A3B と Qwen3.8-Flash-Next の ROTG4 構成では、最大 4 GPU まで [自動予算の適用条件](default_policies.md#自動予算の適用条件) に従う。
-  - `auto` ポリシーは余剰行 `B - c` が適格セッション数以上（`floor((B - c) / c) >= 1`）の間は `balanced` で均等配分し（`B = 64` では `c <= 21` で全員 `K = 2`、`c = 22..31` で `K = 2 / 1` 混在、`c = 32` で全員 `K = 1` の 1 ドラフト実行）、`B = 0` かつ `policy = auto` の自動運用時に `c > B / 2`（`B = 64` では `c >= 33`）へ達した場合は安全に AR へフォールバックする。明示的に `--spec-verify-budget B` または `--spec-budget-policy concentrate` を指定した場合は自動 AR フォールバックを適用せず、逼迫域でも `concentrate` により上位セッションへフル `K` を集中配分できる。
+  - `auto` ポリシーは余剰行 `B - c` が適格セッション数以上（`floor((B - c) / c) >= 1`）の間は `balanced` で均等配分し（`B = 64` では `c <= 21` で全員 `K = 2`、`c = 22..31` で `K = 2 / 1` 混在、`c = 32` で全員 `K = 1` の 1 ドラフト実行）、予算の指定値が 0、実効予算 `B > 0` かつ `policy = auto` の自動運用時に `c > B / 2`（`B = 64` では `c >= 33`）へ達した場合は安全に AR へフォールバックする。明示的に `--spec-verify-budget B` または `--spec-budget-policy concentrate` を指定した場合は自動 AR フォールバックを適用せず、逼迫域でも `concentrate` により上位セッションへフル `K` を集中配分できる。
   - `concentrate` は各セッションの受理率 EMA と粘着ヒステリシス（`fairness_quantum` ラウンド内の継続ボーナス＋待機セッションへの穏やかな aging）に基づき、上位の eligible セッションへ優先的にフル `K` を集中配分し、残りを `K = 0`（1 行アンカー）とする。`needs_block_align` 待ちで当ステップのドラフトが不可能なスロットは割当前に `eligible = false` として除外する。
   - `K = 0` のスロットはドラフタ forward を実行せず、同じ Target Verify チャンクに 1 行アンカーとして混載する（全スロットが `K = 0` のラウンドやチャンク超過分は単一のバッチ `DECODE` forward で実行する）。
   - AR 実行後に同時実行数が減って MTP へ復帰する際は、ring 窓マスクの 4-token ブロック境界
     （`last_position % 4 == 0`）に揃った時点で `kv_valid_from` を更新して未書込 KV 参照を防ぐ。ring 窓を使わずにドラフト KV に欠落が生じた要求は、終了まで AR を続ける。
-  - 行予算を使わない分割ドラフターの非同期実行では、Qwen4Exp のうち Flash-Next の構成（隠れ層の幅 2,560、48 層、512 エキスパートから 10 個を選択）で 4 ランクかつ K=2 または K=3 の場合、実行可能な要求が 16 件までは設定した K を使い、17 件から AR に切り替える。4 ランクの他の K と 5 ランク以上では 4 件から AR に切り替える。ほかの Qwen4Exp 構成および 2 ランクの Flash-Next では、K=1 は 9 件、K≥2 は 17 件から AR に切り替える。事前充填後のドラフターの暖機と各ラウンドで同じ判定規則を使う。
-  - 正の `--spec-verify-budget` は適応制御の環境変数より優先する。明示予算がない場合の固定 K としきい値の指定方法は[環境変数](../user/env_vars.md)を参照。
+  - 実効予算が 0 の場合、事前充填後の暖機と各ラウンドで同時要求数による制限を設けず、設定した K を上限にする。単一要求の GPU-MCU は [Dyn-K](../user/env_vars.md) により候補の得点差に応じて検証を早める。
 - 融合 verify ではチャンク内の要求を 1 回の forward で検証する。
   ラウンドごとに要求数と検証幅が変わる（下記「verify の行数と出力の比較」）。
 - `token` event を request ごとに emit し、`done` で `generated_ids` を返す。
 - MTP block は backbone の TP 軸で分割する。TP を使う構成では全 rank が block の
-  shard を持ち、EP の axes overlap では EP グループが backbone の TP 軸になるため
-  同じく全 rank が shard を持つ。分割しない構成では rank0 だけが block 全体を持つ。
+  分割した重みを持ち、分割しない構成ではランク 0 がブロック全体を保持する。
 - 融合 verify の TP では `TpCoordinator` の per-rank options 経路を使い、rank ごとの
   GDN / QSA / PLE history と compact log で rollback する。qwen4exp の Wavefront 検証は
   通常の TP decode 経路を使う。
@@ -209,8 +232,8 @@ TP mirror を restore する。同じ checkpoint には `MtpDraftSnapshot` も�
 
 - snapshot は leader と全 peer の MTP KV ring、leader の hidden cache、last token /
   position、sample index を持つ。
-- key は prefix token 列と target position の hash である。snapshot の保持数は
-  `--prefix-cache-checkpoints` に従い、参照・保存から最も時間が経ったものから破棄する。
+- ドラフターに RotG4 を指定した場合は、注意窓の設定とは独立に先頭 16 トークンを含むページをリング内に固定する。各ランクの K と V のスナップショット末尾に FP16 の保護領域を 1 回ずつ保存する。復元先では物理ページに対応する新しいスロットへ書き戻す。
+- キーはプレフィックスのトークン列と本体の位置から計算する。サーブ時の `MtpSnapshotCache` は保護領域を含めて最大 1 GiB、256 件まで保持し、参照・保存から最も時間が経ったものから破棄する。
 - prefill の page-aligned chunk 境界で保存する。最初の境界、tail
   （`align_down(input_len - 1, page_tokens)`）、page-aligned な入力末尾は必ず保存し、
   以後は直前の保存から `prefix_cache_save_interval` 以上進んだ境界でも保存する
@@ -242,8 +265,7 @@ TP mirror を restore する。同じ checkpoint には `MtpDraftSnapshot` も�
 `attention_tuning_rows = 1` を使い、複数要求では実際の行数を使う。
 
 縮約順や実行カーネルが変わると、上位候補のスコアが近い位置で選択される ID が変わりうる。
-通常の AR と MTP では事前充填と生成を組み合わせる順序も異なる。適応制御の変更を検証する場合は、
-同じ入力と生成長で、比較元に同じしきい値を明示した場合の生成列も照合する。
+通常の AR と MTP では事前充填と生成を組み合わせる順序も異なる。検証時は入力、生成長、行予算、Dyn-K の設定をそろえて生成列を照合する。
 Wavefront は既定で無効であり、有効にすると最大 4 要求ずつ検証する。
 
 ## verify の 1 forward 上限
@@ -255,8 +277,7 @@ Verify Megakernel の経路では、実行器が返す行予算と commit の 64
 GDN の commit カーネルは `(num_v_heads * vgroups, num_requests, num_gdn_states)` の 3 次元グリッドで全要求を並列に確定し、2 ランク・4 ランクのワンショット AllReduce も `rows <= 64` まで単一カーネルで実行する。
 事前充填を含まない複数要求の疎な QSA 検証は、合計 64 行まで各行のスロットと位置を参照して一括実行する。65 行以上では検証要求ごとに処理範囲を分ける。
 Hyper-Connection の融合 INT8 射影は、gfx1201 で重みの読み出し境界を満たす 3〜16 行に WMMA を使う。W8A8 の Split-K は各区間で 32 要素ごとの整数内積にスケールを掛け、FP32 の部分和を 4 または 8 個保存して合計する。作業領域は出力要素数 × 分割数 × 4 バイト。容量不足の場合は非分割の WMMA を使う。加算順序が異なるため、BF16 出力の丸めが変わることがある。
-qwen4exp の既定経路は融合 verify を使う。`SHELF_MTP_FUSED_VERIFY=0` で 1 request /
-1 行ずつの直列 verify に戻せる。融合 verify の chunk はこの上限で分割する。
+融合検証では、この上限に従ってチャンクを分割する。
 
 MTP の batch context 自体は `min(max_num_batched_tokens, 512)` 行まで request を保持でき、
 各要求の検証列を分割せず、要求数と合計行数の両方が上限に収まるようにまとめる。
@@ -327,7 +348,9 @@ MTP 層は target とは独立した KV pool を持つ。
   physical page を release も truncate もせず `position` だけを戻す。ring を使わない
   ときは必要な page 数を残して余剰 page を release する。
 - sequence の release は block table の alias を dedupe し、ring page を 1 回ずつ返す。
-- `mtp_split` では rank ごとに local KV head 数の MTP pool と sequence を持つ（`tp_rank_model.cpp` の `load_mtp_layers` 有効時、Qwen4-35B の `TP=2, EP=1` で各ヘッド数が 2 で割り切れる場合と、`TP=1` で EP が有効な場合に既定で有効）。
+- GPU-MCU MTP（`mtp_spec_step_autonomous`・`mcu_batch_mtp`）もリング折り返し後の位置で動作する。`draft_ring_wraps` 時は固定 `ring_pages * page_tokens` で打ち切らず、ローリング領域の物理ページ数が `window_tokens + lookahead` を衝突なく収容できるか fail-closed 判定し、`block_table_stride * page_tokens` まで有効化する（余裕が狭い場合は `max_verify_rows` を安全側へ自動縮小する）。ドラフト側の FP8 窓注意（`mtp_draft_megakernel`・`mcu_batch_mtp_draft`）は `[0, sink_len) ∪ [win_beg, visible)` の 2 区間均等 split-K と `uint2` コアレス読込＋RDNA4 ハードウェア `v_cvt_pk_f32_fp8` 復号を用いる。
+- Tree D2 では同じ位置の各候補を単独で実行した場合と集約順序をそろえるため、FP8 注意の分割数を候補数によらず位置 64 未満で 1、64 以上で 7 とする。
+- `mtp_split` では rank ごとに local KV head 数の MTP pool と sequence を持つ（`tp_rank_model.cpp` の `load_mtp_layers` 有効時、Qwen4-35B の `TP=2` で各ヘッド数が 2 で割り切れる場合に既定で有効）。
   leader の `MtpDrafter` は peer の executor と sequence を保持し、既定の非同期マルチランク経路
   （`SHELF_MTP_MULTI_RANK_ASYNC=1`、既定有効。`0` で従来の同期フォールバックへ切替可能）では、
   常駐ワーカーが各 rank のストリームへ最大 4 段を連続投入する。K=2・3 では最終段で各ストリームの完了を待ち、全段の実行状態を検査する。
@@ -438,19 +461,22 @@ MTP 側の first pass は独立に `kMtpMaxPrefillRows`（512）行以下へ分�
 
 ## Sampling
 
-- MTP の draft は常に greedy である。draft の sampling config は使わない。
-- target verify は `--temperature` などの要求された sampling config を使う。
-  acceptance は target の sampled token との greedy longest-prefix である。
-- `sample_index` は target の実行 row 数だけ進める。prefill の最終 sample は 1、
-  verify は `K+1`、単一 decode は 1 である。MTP の greedy draft は index を使わない。
+- [サンプリングの設定](sampling.md#投機サンプリングカップリング) が有効な要求では、提案側が検証側と同じ温度、Top-K、Top-P、Min-P、シードを使う。存在ペナルティと日本語の混入抑止は検証側だけで適用する。既定の `auto` では、単一 GPU・非分割出力層の MTP-2 並列検証で、全出力要求が同じ `top_k`（1〜64）を使う確率的なバッチに限って乱数を共有する。事前計算した提案や、一部の要求だけを N-gram の提案に差し替えるバッチは対象外となる。
+- 検証側は要求の設定で抽出し、提案と一致した先頭部分を受理する。提案のステップ `d` では検証側の `sample_index + d` を使う。次のラウンドに進むときは、検証で実行した行数を加算する。
+- 提案の連続実行では 2 個のホスト側スロットを交互に使い、再利用前に完了を確認する。複数行の初回処理と後続の 1 行処理は、それぞれの形状に対応する HIP Graph を使う。
 
 ## CLI
 
 - `--mtp`: MTP を drafter として有効化する。
 - `--mtp-drafts N`: 1 round の draft 数（未指定時は自動選択: `Qwen4Exp` / `Qwen4Moe`
-  の 1 層 MTP は 2、その他は `shelf-compute` 単発・`--serve-stdio` 単独時 7、`shelf-server`
-  経由時 4、指定範囲 `1..31`）。上限 31 は target verify の `K+1 <= 32` を WmmaVerify の
-  M32 row 契約に合わせるためである。`--mtp-drafts N` を明示すると自動選択を上書きする。
+  の 1 層 MTP は基本値 2 とし、単一 GPU の GPU-MCU 自律ループ（`SHELF_MCU_MTP=2`・`c=1`）では
+  自動的に `K=4`（`M==5` 高速 Verify）+ `Dyn-K`（`th1=1.0`, `th3=3.0`）を適用、同時実行
+  （`c >= 2`）では `Dyn-K` をバイパスして固定 `K=2` を使用する。その他は `shelf-compute` 単発・
+  `--serve-stdio` 単独時 7、`shelf-server` 経由時 4、指定範囲 `1..31`）。上限 31 は target verify の
+  `K+1 <= 32` を WmmaVerify の M32 row 契約に合わせるためである。`--mtp-drafts N` を明示すると
+  自動選択を上書きする。検証予算が 5 行未満の場合も自動昇格しない。
+  `SHELF_MCU_MTP_DYN_K=1` は明示した幅を上限に Dyn-K を有効にする（`SHELF_MCU_MTP_DYN_K=0` / `SHELF_MTP_DYN_K=0`
+  で自動 Dyn-K を無効化できる。両変数を設定した場合は前者が優先される）。
 - `--mtp-stats 0|1`: `MTP_*` 統計行の出力（default 1）。
 
 `--mtp` は `--dflash2-model-dir` と同時に指定できない。
@@ -475,9 +501,9 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
 
 ## 制約
 
-- MTP block を持たない checkpoint では使えない。dense model と Qwen4Exp は block が
-  あれば load される。Qwen3.5 MoE の MTP block は未対応である。
-- `--pipeline-parallel 2` / `--dump-logits` は未対応である。
+- MTP block を持たない checkpoint では使えない。dense model と Qwen4Exp / Qwen4Moe は block が
+  あれば load される。
+- `--dump-logits` は未対応である。
 - prefix cache は MTP 経路でも使う。target state に加えて、drafter の KV ring、
   hidden cache、last token / position を同じ checkpoint に保存し、復元後は suffix の
   prefill だけを実行する。
@@ -489,16 +515,16 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
 - RotG4 target と併用した MTP KV は既定で FP8（`FP8_E4M3`、`SHELF_MTP_KV_DTYPE` で切替可能）であり、target の descriptor を MTP block へ
   伝播しない。
 - qwen4exp の drafter は pre-mixer の wide residual（`hc * hidden`）を入力に取る。
-  TP / EP の配置と検証方式は [Tensor parallel](#tensor-parallel) を参照。
-  この経路および融合 verify の生成列は標準 target 経路（B=1 megakernel が有効な場合は
-  `SHELF_QWEN4_35B_MEGAKERNEL=0`。有効時は浮動小数点 near-tie 差により分岐しうる）と
-  一致する。起源の logits は target の語彙分割 lm_head を TP combine して得る。
+  TP の配置と検証方式は [Tensor parallel](#tensor-parallel) を参照。
+  target の語彙分割 lm_head の出力を TP で集約して logits を得る。
+  B=1 Megakernel の有無でも丸めが変わり得る。標準経路と比較するときは
+  `SHELF_QWEN4_35B_MEGAKERNEL=0` を指定する。
 - verify の split-K は行容量で固定する。mul1 / mul24 の両方と QSA sparse attention が
   この値に従う。融合 verify を使う family では、これがないと同居する request 数で
   argmax が変わる。
 - 融合 verify を使う family では、split を固定しても MoE grouped path などの数値は
   完全な行数不変ではない。near-tie が多い checkpoint では target-only との bit 一致が
-  保証されないため、QSA / PLE を持つ qwen4exp は上記の 1 行検証経路を使う。
+  保証されない。ホストにエキスパートを退避した場合は、上記の 1 行検証を使う。
 
 ## Source map
 
@@ -506,7 +532,7 @@ draft が depth 単位で batch 化されるため、`draft_forwards` は round 
 - `src/shelf/inference/execution/optimized_dispatch.hip`（mul24 split の容量固定）
 - `src/shelf/inference/execution/paged_attention_dispatch.hip`（QSA split の容量固定）
 
-- `include/shelf/kernels/fused/mtp_batch_ops.h` / `src/shelf/kernels/fused/mtp_batch_ops.hip`（`launch_mtp_restore_spec_state_batch` / `launch_mtp_depth_handoff` / `launch_mtp_sharded_argmax_handoff`）
+- `include/shelf/kernels/arch/mtp/mtp_batch_ops.h` / `src/shelf/kernels/arch/mtp/mtp_batch_ops.hip`（`launch_mtp_restore_spec_state_batch` / `launch_mtp_depth_handoff` / `launch_mtp_sharded_argmax_handoff`）
 - `include/shelf/runtime/mtp/mtp_drafter.h`（`MtpDrafterInput`、`mtp_drafter_rows`、`MtpBatchScratch`）
 - `include/shelf/models/qwen35/model/lower_to_primitives.h`（`emit_normed_token_hidden`）
 - `src/shelf/models/qwen35/model/lower_to_primitives.cpp`
@@ -531,7 +557,7 @@ required test:
   `test_compute_mtp_drafts_reject_over_ceiling`
 - `test_mtp_prefill_batch` / `test_mtp_prefill_1tok`（1 トークン prefill 時のバッチ集計・prefix-cache 残余 1 トークン回帰・複数スロット N-gram ハイブリッド検証）
 - `test_mtp_batch_ops`（`launch_mtp_restore_spec_state_batch`・`launch_mtp_depth_handoff`・`launch_mtp_sharded_argmax_handoff` のビット一致および境界検証）
-- `test_mtp_reserve`（マルチ GPU 3-bit `head_screen` 予約・精査ブロック配分・適応 K しきい値検証）
+- `test_mtp_reserve`（マルチ GPU 3-bit `head_screen` 予約・精査ブロック配分・モデル構成の判定）
 
 optional external test:
 
@@ -546,4 +572,4 @@ step の先頭で何も draft せず `finished=true`（出力 0 個）を返す�
 
 ## Online N-gram との併用
 
-単一 GPU 構成（`tp == 1 && ep == 1 && pp == 1`）では、`--mtp` 指定時に `--no-ngram` が無ければ Online N-gram ハイブリッド投機を既定で有効にする。単一要求時は強一致でのドラフタ省略・末尾連結（最大 15 候補）を行い、2〜4 要求時は全スロットが強一致した場合のみドラフタを省略して検証形状の乱れを抑え、5 要求以上では通常 MTP ドラフトを維持してバッチ処理と HIP Graph 効率を保つ。[照合と検証の仕様](online_ngram.md)
+単一 GPU 構成（`tp == 1`）では、`--mtp` 指定時に `--no-ngram` が無ければ Online N-gram ハイブリッド投機を既定で有効にする。単一要求時は強一致でのドラフタ省略・末尾連結（最大 15 候補）を行い、2〜4 要求時は全スロットが強一致した場合のみドラフタを省略して検証形状の乱れを抑え、5 要求以上では通常 MTP ドラフトを維持してバッチ処理と HIP Graph 効率を保つ。[照合と検証の仕様](online_ngram.md)

@@ -17,23 +17,24 @@
 
 ## カテゴリ別インデックス
 
-| カテゴリ | 主に効く領域 | 未着手・進行中 | P0 / P1 件数 |
-| :--- | :--- | :---: | :---: |
-| **A. 推論速度（単体 `tok/s`・制御遅延・帯域削減）** | 単一要求のスループット上限・AQL バリア／バブル削減・HeadScreen / MALL 帯域圧縮 | 10 件 | P0: 4 / P1: 3 |
-| **B. 投機的デコードの高度化** | 1 ラウンド受理長の拡大・結合分布/OT 検証・動的ツリー・マルチドラフター・非 MTP / バッチ拡散 | 12 件 | P1: 1 |
-| **C. 長文コンテキスト（長文速度・長文精度・KV 効率）** | 16K〜128K+ での QSA / LSH 帯域圧縮・2bit/4bit 混合量子化・自律 KV 回収・動的トークンマージング | 9 件 | — |
-| **D. 生成品質・推論精度・探索アルゴリズム** | 確率サンプリング解放・Thinking 制御・ハルシネーション抑止・高精度ルーティング・自律巻き戻し | 8 件 | P1: 2 |
-| **E. 構造化出力・Tool Calling・制約生成** | JSON Schema / Regex 一般化・強制注入・ノー・ドラフト多択投機 | 3 件 | — |
-| **F. サービング・マルチリクエスト・バッチ制御** | `shelf-server` の SSE 低遅延・無停止バッチ・KV オンデマンド確保・小バッチ投機・MLFQ 優先制御 | 9 件 | P1: 3 |
-| **G. マルチ GPU・大容量モデルオフロード** | TP / EP の通信完全隠蔽・32 GB 超モデルの PCIe ゼロコピー先読み | 2 件 | — |
+| カテゴリ | 主に効く領域 | 完了 | 未着手・進行中 | 残 P0 / P1 件数 |
+| :--- | :--- | :---: | :---: | :---: |
+| **A. 推論速度（単体 `tok/s`・制御遅延・帯域削減）** | 単一要求のスループット上限・AQL バリア／バブル削減・HeadScreen / MALL 帯域圧縮 | 3 件 | 7 件 | P0: 2 / P1: 2 |
+| **B. 投機的デコードの高度化** | 1 ラウンド受理長の拡大・結合分布/OT 検証・動的ツリー・マルチドラフター・非 MTP / バッチ拡散 | 1 件 | 12 件 | — |
+| **C. 長文コンテキスト（長文速度・長文精度・KV 効率）** | 16K〜128K+ での QSA / LSH 帯域圧縮・2bit/4bit 混合量子化・自律 KV 回収・動的トークンマージング | 0 件 | 10 件 | — |
+| **D. 生成品質・推論精度・探索アルゴリズム** | 確率サンプリング解放・Thinking 制御・ハルシネーション抑止・高精度ルーティング・自律巻き戻し | 0 件 | 8 件 | P1: 2 |
+| **E. 構造化出力・Tool Calling・制約生成** | JSON Schema / Regex 一般化・強制注入・ノー・ドラフト多択投機 | 0 件 | 3 件 | — |
+| **F. サービング・マルチリクエスト・バッチ制御** | `shelf-server` の SSE 低遅延・無停止バッチ・KV オンデマンド確保・小バッチ投機・MLFQ 優先制御 | 2 件 | 7 件 | P1: 2 |
+| **G. マルチ GPU・大容量モデルオフロード** | TP の通信完全隠蔽・32 GB 超モデルの PCIe ゼロコピー先読み | 0 件 | 2 件 | — |
 
-### 優先度クイックガイド（P0 / P1 着手候補）
+### 優先度クイックガイド（残 P0 / P1 着手候補）
 
-- **P0（最優先・基盤遅延削減）**: **A-1** 共有 WGP 制御優先度化 / **A-2** Deadline-Guided `s_sleep` / **A-3** `Pick`/`Dedup`/`PLE` の In-WGP 吸収 / **A-4** ループ終了テール無バリア並列化
+- **P0（最優先・基盤遅延削減）**: **A-1** 同居上限 4 CTA 検証（優先度制御は完了） / **A-3** `HeadScreen` `Pick`/`Dedup` の In-WGP 吸収（`PLE Gather` 継続側は完了）
 - **P1（単体速度・実用化直結）**:
-  - 推論速度・投機: **A-5** Draft Hot-Vocab / **A-6** Target `HeadScreen` 動的 `hot` 圧縮＆早期打ち切り / **A-7** Draft＋`RotatePrep` 融合 / **B-1** 弾性ドラフト深度（`K=1..5`）
-  - 品質・サンプリング: **D-1** In-WGP 確率的サンプリング＋Rejection Sampling / **D-2** `ja_langmix_guard`・`logit_bias` 常駐化
-  - サービング基盤: **F-1** `SCOPE_SYS` 即時配信＋Stop マッチャ / **F-2** Paged KV オンデマンド確保 / **F-3** Continuous Batching 無停止化
+  - 推論速度・投機: **A-6** 棄却行 `RefineArgmax` 早期打ち切り（動的 `hot` 圧縮は完了） / **A-7** Verify 側 `RotatePrep`・`Bit2 FwdR1` 融合（Draft 側 `RotatePrep` 融合は完了）
+  - 品質・サンプリング: **D-1** 投機結合の対象拡張（確率サンプリング・`1<=top_k<=64` Gumbel-Max Coupling は完了） / **D-2** `ja_langmix_guard`・`logit_bias` 常駐化
+  - サービング基盤: **F-1** `SCOPE_SYS` 即時配信＋Stop マッチャ / **F-3** Continuous Batching 無停止化（自律複数歩デコードは完了）
+- **完了済み P0 / P1 / P2**: **A-2**（Deadline-Guided `s_sleep`） / **A-4**（終了テール無バリア並列化＋In-WGP 吸収） / **A-5**（Draft Hot-Vocab・既定 ON） / **B-1**（弾性ドラフト深度・Opt-In） / **F-2**（Paged KV GPU フリーリスト・既定 ON） / **F-6**（Batched GPU-MCU MTP `c=1..16`・既定 ON）
 
 ---
 
@@ -41,72 +42,72 @@
 
 | ID | Priority | 状態 | テーマ | 主な対象ファイル | 難易度 | 期待インパクト・効果 |
 | :--- | :---: | :--- | :--- | :--- | :---: | :--- |
-| **A-1** | **P0** | 未着手 | 共有 WGP 0 の制御優先度化＆同居枠最適化 | `aql.hip`, `micro_fsm.hip`, `cu_partition.hip` | 低〜中 | 共有 WGP での制御遅延低減と高密度化 |
-| **A-2** | **P0** | 未着手 | `wall_clock64()` 予測ベースの Deadline-Guided `s_sleep` | `micro_fsm_run_once.h` | 低 | 同居 Worker 干渉を抑えつつ主要バリアの起床オーバーシュートを 10〜15 µs → 1 µs 未満へ圧縮 |
-| **A-3** | **P0** | 未着手 | `HeadScreen`（`Pick` / `Dedup`）と `PLE Gather` の In-WGP 吸収 | `mcu_mtp_verify.hip`, `micro_fsm_in_wgp_router.h` | 中 | 1 ラウンド 6〜10 回の微小ディスパッチ・AQL バリア（20〜40 µs/round）とコールドスタートを削減 |
-| **A-4** | **P0** | 未着手 | ループ終了テール（`co_rollback` / `co_gdn_commit` / `co_copy_hidden`）の無バリア並列化＋In-WGP 吸収 | `mcu_mtp_verify.hip`, `micro_fsm_in_wgp_router.h` | 低 | `shelf-server`（既定 `BURST=8`）や `c=1 ↔ c>=2` 切替時に頻発する終了テールの直列ロスを削減 |
-| **A-5** | **P1** | 未着手 | Draft 専用「Session Hot-Vocab 1段目ショートリスト」 | `mcu_mtp_verify.hip`, `micro_fsm_in_wgp_router.h` | 中 | Draft 段の `lm_head` HBM 読込量を最大 1/64 へ削減（出力品質劣化ゼロ） |
-| **A-6** | **P1** | 未着手 | Target `HeadScreen` の動的 `hot` ブロック圧縮＋棄却行 `RefineArgmax` 早期打ち切り | `mcu_mtp_verify.hip`, `micro_fsm_in_wgp_router.h` | 低〜中 | 高確信行の精査 HBM 読込削減と `draft0` 棄却時の後続行計算スキップ |
-| **A-7** | **P1** | 未着手 | Draft 経路の `co_mtp_draft`＋`RotatePrep`＋`Bit2 FwdR1` 融合 | `mtp_draft_megakernel.hip`, `mcu_verify_megakernel.hip`, `mcu_mtp_verify.hip` | 中 | 1 ラウンド最大 4 回のフル GPU バリアと隠れ状態 VRAM 往復を消去し Draft 起動コストを最小化 |
+| **A-1** | **P0** | 一部実装（優先度制御済） | 共有 WGP 0 の制御優先度化＆同居枠最適化 | `aql.hip`, `micro_fsm.hip`, `cu_partition.hip` | 低〜中 | 共有 WGP での制御遅延低減と高密度化 |
+| **A-2** | **P0** | 完了 | `wall_clock64()` 予測ベースの Deadline-Guided `s_sleep` | `micro_fsm_run_once.h` | 低 | 同居 Worker 干渉を抑えつつ主要バリアの起床オーバーシュートを 10〜15 µs → 1 µs 未満へ圧縮 |
+| **A-3** | **P0** | 一部実装（PLE 継続側済） | `HeadScreen`（`Pick` / `Dedup`）と `PLE Gather` の In-WGP 吸収 | `mcu_mtp_verify.hip`, `micro_fsm_in_wgp_router.h` | 中 | 1 ラウンド 6〜10 回の微小ディスパッチ・AQL バリア（20〜40 µs/round）とコールドスタートを削減 |
+| **A-4** | **P0** | 完了 | ループ終了テール（`co_rollback` / `co_gdn_commit` / `co_copy_hidden`）の無バリア並列化＋In-WGP 吸収 | `mcu_mtp_verify.hip`, `micro_fsm_in_wgp_router.h` | 低 | `shelf-server`（既定 `BURST=8`）や `c=1 ↔ c>=2` 切替時に頻発する終了テールの直列ロスを削減 |
+| **A-5** | **P1** | 完了（既定 ON） | Draft 専用「Session Hot-Vocab 1段目ショートリスト」 | `mcu_mtp_verify.hip`, `micro_fsm_in_wgp_router.h` | 中 | Draft 段の `lm_head` HBM 読込量を最大 1/64 へ削減（出力品質劣化ゼロ） |
+| **A-6** | **P1** | 一部実装（動的 `hot` 圧縮済） | Target `HeadScreen` の動的 `hot` ブロック圧縮＋棄却行 `RefineArgmax` 早期打ち切り | `head_screen.hip`, `mcu_mtp_verify.hip`, `micro_fsm_in_wgp_router.h` | 低〜中 | 高確信行の精査 HBM 読込削減と `draft0` 棄却時の後続行計算スキップ |
+| **A-7** | **P1** | 一部実装（Draft 側 `RotatePrep` 融合済） | Draft 経路の `co_mtp_draft`＋`RotatePrep`＋`Bit2 FwdR1` 融合 | `mtp_draft_megakernel.hip`, `mcu_verify_megakernel.hip`, `mcu_mtp_verify.hip` | 中 | 1 ラウンド最大 4 回のフル GPU バリアと隠れ状態 VRAM 往復を消去し Draft 起動コストを最小化 |
 | **A-8** | **P2** | 未着手 | `wall_clock64()` 自律テレメトリによるオンライン自己チューニング | `micro_fsm_run_once.h`, `micro_fsm_in_wgp_router.h` | 中 | コード・散文・Thinking 混在での固定閾値ロス解消 |
 | **A-9** | **P2** | 未着手 | 頻度順 HeadScreen ブロック配置＋ノルム上界による Branch-and-Bound 早期打ち切り | `mcu_mtp_verify.hip`, HeadScreen 語彙表・カーネル群 | 中〜高 | MALL 常駐ヒット率向上と、Target Verify でも厳密性 100% のまま後半ブロック走査を早期打ち切り |
 | **A-10** | **P3** | 未着手 | MCU 主導の能動的 MALL（64 MB）プリウォーム | `micro_fsm_run_once.h`, `micro_fsm_in_wgp_router.h` | 低〜中 | 小型高再利用テンソル先読みによる帯域端の底上げ |
 
 ### A-1. `[P0]` 共有 WGP（WGP 0）の制御優先度化＆同居枠の最適化
 
-- [ ] **Control 用 AQL キューのハードウェア優先度引き上げ**
-  - `src/shelf/runtime/gpu_mcu/infrastructure/aql.hip` の `GpuMcuAqlQueue::create` にオプションのキュー優先度指定を追加し、Control キューへ `hsa_amd_queue_set_priority(..., HSA_AMD_QUEUE_PRIORITY_HIGH)` を設定する。
-  - `aql.hip` 起動ログ／エラー処理で非対応環境時のフォールバックを確認する。
-- [ ] **MCU 側の動的 Wave 発行優先度（`s_setprio`）導入**
-  - `src/shelf/runtime/gpu_mcu/execution/detail/micro_fsm_run_once.h` および `micro_fsm_in_wgp_router.h` で、AQL パケット構築・Doorbell 発行・`In-WGP` 処理の直前に `__builtin_amdgcn_s_setprio(3)` を発行する。
-  - `WaitChain` の `s_sleep` ループ突入直前に `__builtin_amdgcn_s_setprio(0)` へ戻し、待機中に WGP 0 同居 Worker の SIMD 発行を阻害しないことを実機計測で確認する。
+- [x] **Control 用 AQL キューのハードウェア優先度引き上げ（実装済み）**
+  - `src/shelf/components/gpu_mcu/infrastructure/aql.hip` の `GpuMcuAqlQueue::create` / `create_with_mask` に `AqlQueuePriority` を追加し、`micro_fsm_host.h` から Control キューへ `HSA_AMD_QUEUE_PRIORITY_HIGH` を設定（非対応時はフォールバック）。
+- [x] **MCU 側の動的 Wave 発行優先度（`s_setprio`）導入（実装済み）**
+  - `src/shelf/components/gpu_mcu/execution/detail/micro_fsm_run_once.h` / `micro_fsm_control.h` に `mcu_set_wave_prio<3>()` / `mcu_set_wave_prio<0>()` を導入し、`WaitChain` 等の待機ループ突入時は優先度 0、制御・AQL 発行・In-WGP 処理時は優先度 3 へ動的切替。
 - [ ] **常駐 FSM の VGPR / LDS 棚卸しと同居上限の検証**
-  - `shelf_gpu_mcu_fsm_kernel` の `vgpr_count` / 静的＋動的 LDS バイト数を精査し、`spill=0` を維持したまま WGP 0 の Worker 同居上限（現行 `3 CTA`）を `4 CTA` へ引き上げ可能か検証する。
+  - `shelf_gpu_mcu_fsm_kernel` の `vgpr_count` / 静的＋動的 LDS バイト数を精査し、`spill=0` を維持したまま WGP 0 の Worker 同居上限（現行 `cu_partition.hip` で `3 CTA` 固定）を `4 CTA` へ引き上げ可能か検証する。
   - 変更がある場合は `cu_partition.hip` および `formal/gpu_mcu/ShelfMcu/CuPartitionCoop.lean` の容量モデルを同期更新する。
 
 ### A-2. `[P0]` `wall_clock64()` 予測ベースの Deadline-Guided `s_sleep`（`WaitChain` 遅延削減）
 
-- **背景**: `micro_fsm_run_once.h` の `WaitChain` は現在 `s_sleep(2) → s_sleep(16) → s_sleep(127) × 4` の指数バックオフで待機しており、最長段では 1 回の待機粒度が約 3.2 万サイクル（10〜15 µs）に達する。
-- [ ] **フェーズ別 EMA 実行時間に基づく 2 段階スリープ制御**
-  - 前ラウンドで計測した各フェーズ（Verify / Draft / HeadScreen）の `wall_clock64()` EMA 実行時間を使い、推定完了時刻の約 90% までは長い `s_sleep` で一気に待機し、残り 10% のみ `s_sleep(1)` で細粒度ポーリングする。
-  - 共有 WGP 0 の同居 Worker への干渉を抑えつつ、各主要バリアでの起床オーバーシュートを 10〜15 µs → 1 µs 未満へ圧縮できることを実機計測する。
+- **背景**: 従来の `WaitChain` は `s_sleep(2) → s_sleep(16) → s_sleep(127) × 4` の指数バックオフで待機しており、最長段では 1 回の待機粒度が約 3.2 万サイクル（10〜15 µs）に達していた。
+- [x] **フェーズ別 EMA 実行時間に基づく 2 段階スリープ制御（実装済み）**
+  - `micro_fsm_run_once.h` の `mcu_wait_chain_counter` に `wall_clock64()` と `wait_ema[64]` を導入し、`coarse_end`（EMA の 7/8）までは残余時間に応じた長 `s_sleep`、`fine_end` までは `s_sleep(1)` で細粒度ポーリングする 2 段階待機を実装済み。
 
 ### A-3. `[P0]` `HeadScreen`（`Pick` / `Dedup`）と `PLE Gather` の In-WGP 吸収（AQL バリア削減）
 
-- **背景**: `mcu_mtp_verify.hip` では `RotatePrep → FwdR4 → Pick → Dedup → RefineArgmax` と Draft 側の各段、さらに `co_ple_gather` が個別の Worker AQL ディスパッチ＋ハードウェアバリアとして並んでいる。
-- [ ] **微小ステージの MCU WGP 吸収**
-  - 計算量が極小な `Pick` / `Dedup`（数百ブロックの上位抽出・重複排除）や `PLE Gather`（1〜4 行の埋め込み収集）を Worker 起動から MCU WGP（256 スレッド＋128 KB LDS）の In-WGP 処理へ吸収する。
-  - 1 ラウンドあたり 6〜10 回前後の微小カーネル起動・AQL バリアのバブル（計 20〜40 µs/round）と小グリッドのコールドスタート削減量を実機計測する。
+- **背景**: `mcu_mtp_verify.hip` では `RotatePrep → FwdR4 → Pick → Dedup → RefineArgmax` と Draft 側の各段が個別の Worker AQL ディスパッチ＋ハードウェアバリアとして並んでいる。
+- [x] **`PLE Gather` の継続ループ側 In-WGP 吸収（実装済み）**
+  - 自律ループ継続時の `PLE Gather` は `bg0`〜`bg2` の In-WGP 処理へ統合済み（計画ノードから個別 `km_ple_gather` ディスパッチを除去）。
+- [ ] **`HeadScreen`（`Pick` / `Dedup`）の MCU WGP 吸収**
+  - 計算量が極小な `Pick`（var 4） / `Dedup`（var 5）（数百ブロックの上位抽出・重複排除）を Worker 起動から MCU WGP（256 スレッド＋128 KB LDS）の In-WGP 処理へ吸収する。
+  - 1 ラウンドあたりの微小カーネル起動・AQL バリアのバブルと小グリッドのコールドスタート削減量を実機計測する。
 
 ### A-4. `[P0]` ループ終了テール（`co_rollback` / `co_gdn_commit` / `co_copy_hidden`）の無バリア並列化＋In-WGP 吸収
 
-- **背景**: `mcu_mtp_verify.hip` の `h_plan` 終了経路（`pc=39..41`, `pc=55..57`）では、`co_rollback`（80 blocks）・`co_gdn_commit`（128×1×30）・`co_copy_hidden`（16 blocks）がすべて `kHwBar` 付きで直列実行されているが、これらが触るメモリ領域（QSA/Conv1D・GDN 状態・出力隠れベクトル）は独立している。
-- [ ] **`co_copy_hidden` の In-WGP 吸収と `co_rollback` / `co_gdn_commit` 同時実行**
-  - 1 ベクトル分のコピーにすぎない `co_copy_hidden` を `InWgpMtpAccept` へ吸収する。
-  - `co_rollback` と `co_gdn_commit` 間の `kHwBar` を外して並列実行させ、`shelf-server`（既定 `SHELF_MCU_SERVE_MTP_BURST=8`）や `c=1 ↔ c>=2` 切替時に頻発する終了テールのロス削減を計測する。
+- **背景**: 従来の `mcu_mtp_verify.hip` 終了経路では、`co_rollback`・`co_gdn_commit`・`co_copy_hidden` が独立したメモリ領域を触るにもかかわらず `kHwBar` 付きで直列実行されていた。
+- [x] **`co_copy_hidden` の In-WGP 吸収と `co_rollback` / `co_gdn_commit` 同時実行（実装済み）**
+  - `co_copy_hidden` を `micro_fsm_in_wgp_router.h` の `mcu_in_wgp_mtp_accept_copy_hidden` へ吸収済み。
+  - `mcu_mtp_verify.hip` の終了経路（`pc=44..47`, `pc=59..62`）で `co_rollback`（Lane 0）と `co_gdn_commit`（Lane 1・`kHwNoBarSigLane1`）を無バリア並列実行化済み。
 
 ### A-5. `[P1]` Draft 専用「Session Hot-Vocab 1段目ショートリスト」（Draft LM Head の帯域削減）
 
 - **背景**: 現行の `MtpDraft` は `bit2` 化しても毎ステップ（`draft0..2`）で 262K 語彙全体を走査する。一方、実ワークロード（コード・日本語・JSON）の 9 割前後は「プロンプト出現語＋直近生成語＋高頻度上位 2K〜4K 語」に集中する。
-- [ ] **Verify 裏でのセッション内アクティブ語彙表の維持**
-  - Verify 裏で MCU がセッション内のアクティブ語彙表（2,048〜4,096 語）を維持し、`draft1` / `draft2`（あるいは全 Draft）でまず Hot-Vocab 分だけの `lm_head` 内積（HBM 読込量 1/64）を実行する。
-- [ ] **マージン判定による全語彙 `HeadScreen` スキップと厳密フォールバック**
-  - 1 位と 2 位のマージンが閾値を超えたら全語彙 `HeadScreen` を丸ごとスキップして即確定し、低マージン時のみ従来の `bit2` 全語彙 `HeadScreen` へフォールバックする。
-  - Target Verify は常に全語彙厳密評価するため、出力品質の劣化ゼロで Draft 帯域を削減できることを検証する。
+- [x] **Verify 裏でのセッション内アクティブ語彙表の維持（実装済み・既定 ON）**
+  - `McuDraftHotVocabState`（`SHELF_MCU_DRAFT_HOT_VOCAB` 既定 ON、既定 32 ブロック）により、Verify 裏でセッション内アクティブ語彙ブロック表を維持し、Draft 1 段目で Hot-Vocab のみを先行評価する経路を `mcu_mtp_verify.hip` / `micro_fsm_in_wgp_router.h` に実装済み。
+- [x] **マージン判定による全語彙 `HeadScreen` スキップと厳密フォールバック（実装済み・既定 ON）**
+  - 1 位−2 位マージン判定（`SHELF_MCU_DRAFT_HOT_MARGIN` 既定 `5.0` / `_DROP` 既定 `3.0`）で高確信時は全語彙 `HeadScreen` をスキップし、低マージン時のみ全語彙 `HeadScreen` へフォールバック（Gumbel-Max Coupling 時は安全側で無効化）。
 
 ### A-6. `[P1]` Target `HeadScreen` の動的 `hot` ブロック圧縮＋棄却行 `RefineArgmax` の早期打ち切り
 
-- **背景**: `HeadScreen` は現在、各行に対して固定数の `hot` ブロックを精査し、全 $M$ 行分の `RefineArgmax` を一括で回している。
-- [ ] **高確信行に対する動的 `hot` ブロック圧縮**
-  - `Pick` が算出した粗スコアの 1 位−2 位ギャップが大きい行（高確信行）について、MCU が `RefineArgmax` の対象ブロック数を動的に絞る（例: 32 → 4〜8 ブロック）ことで、精査段の HBM 読込を削減する。
+- **背景**: 従来の `HeadScreen` は各行に対して固定数の `hot` ブロックを精査し、全 $M$ 行分の `RefineArgmax` を一括で回していた。
+- [x] **高確信行に対する動的 `hot` ブロック圧縮（実装済み・既定 ON）**
+  - `head_screen.hip` の `prune_cfg` および `mcu_mtp_verify.hip`（`SHELF_MCU_HS_MIN_HOT` 既定 `4`、`SHELF_MCU_HS_PRUNE_GAP` 既定 `6.0`）により、粗スコア 1 位−2 位ギャップが大きい行の精査ブロック数を動的に圧縮済み。
 - [ ] **`draft0` 棄却時の後続行 `RefineArgmax` 早期打ち切り**
   - Row 0 の `RefineArgmax` 結果を MCU が先に評価し、`draft0` が外れた時点で後続行（Row 1..3）の `RefineArgmax` と状態更新を即打ち切る。
 
 ### A-7. `[P1]` Draft 経路の `co_mtp_draft`＋`RotatePrep`＋`Bit2 FwdR1` 融合（バリア＆往復削減）
 
-- **背景**: 現在の `h_plan`（`pc=0..28`）では、Draft 1 歩ごとに `co_mtp_draft` → `co_hs_rot_prep`（48 blocks）→ `co_hs_fwd_r1`（1,940 blocks）→ `co_hs_pick`（3 blocks）→ `co_hs_refine_argmax`（96 blocks）と 5 本のカーネルを `kHwBar` で直列実行している。`M=1` の Draft 隠れ状態はわずか 1 ベクトル（数 KB）であるにもかかわらず、毎歩「VRAM 書出 → バリア → `RotatePrep` 読込・書出 → バリア → `FwdR1` 読込」が発生している。
-- [ ] **`co_hs_rot_prep` の `co_mtp_draft` / `co_verify_*` 末尾融合**
-  - まず `co_hs_rot_prep` を `co_mtp_draft`（および `co_verify_*`）の末尾へ融合し、1 ラウンドあたり最大 4 回のフル GPU バリアと隠れ状態の VRAM 往復を消去する。
+- **背景**: 従来の `h_plan`（`pc=0..28`）では、Draft 1 歩ごとに `co_mtp_draft` → `co_hs_rot_prep`（48 blocks）→ `co_hs_fwd_r1`（1,940 blocks）→ `co_hs_pick`（3 blocks）→ `co_hs_refine_argmax`（96 blocks）と 5 本のカーネルを `kHwBar` で直列実行していた。`M=1` の Draft 隠れ状態はわずか 1 ベクトル（数 KB）であるにもかかわらず、毎歩「VRAM 書出 → バリア → `RotatePrep` 読込・書出 → バリア → `FwdR1` 読込」が発生していた。
+- [x] **`co_hs_rot_prep` の `co_mtp_draft` 末尾融合（実装済み）**
+  - `mtp_draft_megakernel.hip`（`shelf_gpu_mcu_qwen4_35b_mtp_draft_fp8`）末尾へ LDS 追加なしの wave32 レジスタシャッフル FWHT-128 `rotate_prep`（`hidden == 2048`、`spill=0`・`VGPR=119`・`SGPR=66`）を融合し、`mcu_mtp_verify.hip` で独立 `rotate_prep` AQL ノード（`h_bind[3]`, `h_bind[13]`）を無効化済み（1 ラウンドあたり 2〜3 回の独立 `rotate_prep` ディスパッチおよびフル GPU バリアを削減）。
+- [ ] **`co_hs_rot_prep` の `co_verify_*` 末尾融合**
+  - Target Verify 側（`co_verify_*`）の末尾にも `co_hs_rot_prep` を融合し、残るフル GPU バリアと隠れ状態の VRAM 往復を削減する。
 - [ ] **`Bit2 FwdR1` を含む Draft 1 メガカーネル化の検討・検証**
   - `spill=0` および共有 WGP 常駐容量を維持したまま `Bit2 FwdR1` まで 1 メガカーネル化できるか検証し、Draft 側の起動コスト最小化と E2E `tok/s` 改善幅を計測する。
 
@@ -138,25 +139,26 @@
 
 | ID | Priority | 状態 | テーマ | 主な対象ファイル | 難易度 | 期待インパクト・効果 |
 | :--- | :---: | :--- | :--- | :--- | :---: | :--- |
-| **B-1** | **P1** | 未着手 | 弾性ドラフト深度（Elastic `K=1..5`）による EXL3 帯域余剰の使い切り | `mcu_mtp_verify.hip`, `micro_fsm_in_wgp_router.h` | 中 | 高確信区間の 1 ラウンド受理数を 3.x → 4.5〜5.5 へ引き上げ単体 `tok/s` 上限を拡大 |
+| **B-1** | **P1** | 完了（Opt-In） | 弾性ドラフト深度（Elastic `K=1..5`）による EXL3 帯域余剰の使い切り | `mcu_mtp_verify.hip`, `micro_fsm_in_wgp_router.h`, `mtp_drafter.cpp` | 中 | 高確信区間の 1 ラウンド受理数を 3.x → 4.5〜5.5 へ引き上げ単体 `tok/s` 上限を拡大 |
 | **B-2** | **P2** | 未着手 | 2 本目 Worker AQL キューによる低占有テール（`RefineArgmax` / `PLE`）と投機 `Draft0` の並列オーバーラップ | `aql.hip`, `micro_fsm_run_once.h`, `mcu_mtp_verify.hip` | 中〜高 | 低占有区間（`Pick`/`Dedup`/`PLE`/`RefineArgmax`）の空き WGP で次ラウンド `PLE`/`Draft0` を先走り並列実行 |
 | **B-3** | **P2** | 未着手 | 固定 Verify 予算内での「鎖 ↔ ツリー」毎ラウンド動的変形（Adaptive Tree Topology Morphing） | `mcu_mtp_verify.hip`, `micro_fsm_in_wgp_router.h` | 中〜高 | 毎ラウンドの確率分布に応じ深さ vs 幅の期待受理長を最大化（高確信は細長い鎖、高エントロピーは扇型ツリー） |
 | **B-4** | **P2** | 未着手 | Speculative Speculative Decoding（SSD, 2026）— Verify 結果自体を投機する並列先走り | 補助 Worker AQL キュー, `micro_fsm_run_once.h`, `mcu_mtp_verify.hip` | 高 | Verify 裏で受理／棄却回復（fan-out $F$）の次 Draft を並列先走りし、単機で直列 Draft 待ちをさらに圧縮 |
-| **B-5** | **P2** | 未着手 | Block Verification（Google Research, 2024）— 「結合分布 DP」によるロスレス受理長の理論上界突破 | `include/shelf/runtime/gpu_mcu/sampling/*`, `micro_fsm_in_wgp_router.h` | 中 | `K=3..5` の結合確率逆方向 DP と残差再構成を LDS 数 µs で完結させ、100% ロスレスのまま期待受理長を底上げ |
-| **B-6** | **P2** | 未着手 | SpecTr（NeurIPS 2023/2024）— 最適輸送（OT）による複数ドラフト候補の最適受理 | `include/shelf/runtime/gpu_mcu/sampling/*`, `micro_fsm_in_wgp_router.h` | 中 | `InWgpMtpAccept` の LDS 内で軽量逐次 OT カップリングを解き、`temp > 0` ミニツリー受理率を理論上限近くへ引き上げ |
+| **B-5** | **P2** | 未着手 | Block Verification（Google Research, 2024）— 「結合分布 DP」によるロスレス受理長の理論上界突破 | `include/shelf/components/gpu_mcu/sampling/*`, `micro_fsm_in_wgp_router.h` | 中 | `K=3..5` の結合確率逆方向 DP と残差再構成を LDS 数 µs で完結させ、100% ロスレスのまま期待受理長を底上げ |
+| **B-6** | **P2** | 未着手 | SpecTr（NeurIPS 2023/2024）— 最適輸送（OT）による複数ドラフト候補の最適受理 | `include/shelf/components/gpu_mcu/sampling/*`, `micro_fsm_in_wgp_router.h` | 中 | `InWgpMtpAccept` の LDS 内で軽量逐次 OT カップリングを解き、`temp > 0` ミニツリー受理率を理論上限近くへ引き上げ |
 | **B-7** | **P2** | 未着手 | DySpec / Dynamic Depth Decoding（DDD, 2025）— 動的ツリー構築＋確率積ベースの深さ打ち切り | `mcu_mtp_verify.hip`, `micro_fsm_in_wgp_router.h` | 中〜高 | 確率積ソート・枝刈り・極小ツリーマスク生成を 128 KB LDS 内で 0 µs 完結させ、固定深さツリーを超える高速化を達成 |
 | **B-8** | **P2** | 未着手 | マルチドラフター動的アンサンブル（0-Host オンラインバンディット切替） | `micro_fsm_run_once.h`, `micro_fsm_in_wgp_router.h` | 低〜中 | Shadow N-gram / MTP / SparseSpec / DFA 強制注入を直近「受理数/サイクル」で毎ラウンド 0 µs 自動切替 |
 | **B-9** | **P3** | 未着手 | 非 MTP モデル向け投機制御の MCU 化（DFlash2 / 外部小型ドラフター・Draft Forest） | `dflash2_spec_decoder.cpp`, `speculative_budget.cpp`, `micro_fsm_run_once.h`, `micro_fsm_in_wgp_router.h` | 高 | MTP 非搭載モデル（Qwen3.8-27B 等）でも GPU 完結の 0-Host 投機ループを実現 |
 | **B-10** | **P3** | 未着手 | Lookahead Decoding（Jacobi 反復並列デコード）の 0-Host 完結 | `micro_fsm_run_once.h`, `micro_fsm_in_wgp_router.h` | 高 | 収束判定・N-gram プール・2D マスク書換えを MCU 完結させ、ドラフター非搭載モデルでも並列デコードを実現 |
 | **B-11** | **P3** | 未着手 | ブロック拡散（`dflash2` 等）の「信頼度閾値ベース動的アンマスク＆再マスク」 | `dflash2_spec_decoder.cpp`, `micro_fsm_run_once.h`, `micro_fsm_in_wgp_router.h` | 中〜高 | 確信度閾値超え位置の一括アンマスク・残存圧縮・ゼロ残数早期打ち切りを MCU 完結させ拡散ステップ数を大幅削減 |
 | **B-12** | **P3** | 未着手 | バッチ・ブロック拡散の「シーケンス別・動的トークン間引き」（2026） | `dflash2_spec_decoder.cpp`, `micro_fsm_in_wgp_router.h`, Ragged Attention | 高 | 各スロットの残存未確定トークン位置を LDS 圧縮し Ragged 記述子を直接書換え、可変長バッチ拡散を 0-Host 実行 |
+| **B-13** | **P2** | 未着手 | GPU 共有コーパス型 Suffix Decoding＋オンライン Adaptive Verification（vLLM MRV2, 2026-11 参考） | `micro_fsm_in_wgp_router.h`, `mcu_mtp_verify.hip`, `mcu_batch_decode.hip` | 中 | 完了リクエスト共有 GPU リングバッファ（2/4-gram ハッシュ＋頻度投票）と生存確率ベースの Verify 予算配分で 0-Host ノー・ドラフト投機を単体〜高並行まで拡張 |
 
 ### B-1. `[P1]` 弾性ドラフト深度（Elastic `K=1..5`）による EXL3 帯域余剰の使い切り
 
-- **背景**: 現行 `McuMtpVerifyPayload` は `draft0..2` の最大 `K=3`（`M=4`）固定だが、`gfx1201` 上の EXL3 Verify は `M=6〜8` 付近まで重み読込帯域律速が続くため、`M=4` と `M=6` の Verify 時間はほぼ変わらない。
-- [ ] **連続高マージン時の動的ドラフト延伸（`draft3` / `draft4`）**
-  - `draft0..2` が連続して高マージンだった場合のみ、MCU が動的に `draft3`・`draft4` までドラフトループを伸ばしてから Verify を起動する（**A-5** の Hot-Vocab ドラフトと組み合わせることで追加 Draft コストも極小化できる）。
-  - コード・JSON・定型説明などの予測しやすい区間で 1 ラウンドあたりの受理トークン数を 3.x → 4.5〜5.5 へ引き上げ、単体 `tok/s` の上限拡大を計測する。
+- **背景**: 従来の `McuMtpVerifyPayload` は `draft0..2` の最大 `K=3`（`M=4`）固定だった。
+- [x] **連続高マージン時の動的ドラフト延伸（`draft3` / `draft4`）（Opt-In 実装済み）**
+  - `mcu_mtp_verify.hip` / `micro_fsm_in_wgp_router.h` / `mtp_drafter.cpp` に `SHELF_MCU_MTP_ELASTIC_K=2..5`・`SHELF_MCU_MTP_ELASTIC_TH`（既定 `4.0`）を実装済み。
+  - 注記: 現行 `mcu_verify_megakernel.hip` は非 WMMA 4 行タイル（`kQwen4_35bVerifyTileM = 4`）のため `M >= 5` では重み HBM が 2 パス読込になる。既定有効化には WMMA `M <= 16` 1-pass Verify（**B-3** 第 2 段階）との連携が必要であり、現時点では Opt-In 扱い。
 
 ### B-2. `[P2]` 2 本目 Worker AQL キューによる低占有テール（`RefineArgmax` / `PLE`）と投機 `Draft0` の並列オーバーラップ
 
@@ -167,10 +169,21 @@
 
 ### B-3. `[P2]` 固定 Verify 予算内での「鎖 ↔ ツリー」毎ラウンド動的変形（Adaptive Tree Topology Morphing）
 
-- **背景**: 現行の Top-2 ミニツリーは分岐形状がほぼ固定だが、実際にはトークンごとに分布のエントロピーが大きく変動する。
-- [ ] **Draft 確率分布に基づく期待受理長最大の木形状 0 µs 動的切替**
-  - 高確信区間（1 位が 95% 以上）では同じ `M=4〜6` の Verify 枠を「細長い鎖（幅 1 × 深さ 4〜5）」に割り当てて一気に進み、高エントロピー区間（`temp > 0` で 1〜3 位が 35% / 30% / 25% に割れた瞬間等）では深さ 2 以降が外れやすいため同じ `M=4` 枠を「幅 3〜4 × 深さ 1 の扇型ツリー」へ MCU が 0 µs で組み替える。
-  - LDS に保持した Draft の確率分布から毎ラウンド「深さ vs 幅」の期待受理長が最大になる木構造を算出し、Attention マスクと AQL パケットを動的に書き換える（**D-1**・**B-1** と連携）。
+- **背景**: 現行の Top-2 ミニツリーは分岐形状がほぼ固定だが、実際にはワークロード（コード／JSON vs 自然文／Thinking）やトークン位置ごとに分布のエントロピーと受理特性が大きく変動する。
+  - **実測プローブ根拠（`Qwen4-35B-A3B`, `K=2`, `rotg4:k4v4`, 384 tok, N-gram OFF）**:
+    - **日本語自然文（`novel_ja`）**: `d0` 全体で Top-1 的中 `62.8%` に対し **Top-2 に `+14.0%`**（低マージン区間は `38.2%` に対し **Top-2 `+23.5%`**）、`d1` 全体で Top-1 `54.3%` に対し **Top-2 `+18.5%`**、さらに **`d1` 低マージン区間では Top-1（`25.0%`）より Top-2（`33.3%`）の方が的中**。
+    - **英語自然文（`prose_cont`）**: Top-2 救済は `d0: +4.2%` / `d1: +6.7%` と確率の裾が広く、幅 2 だけでは不足し、深さ 2〜3 × 幅 2〜4（計 8〜16 ノード）のツリーが必要。
+    - **コード（`code_edit`）**: 逆に `K=2 → K=3` の深さ優先（鎖）で `acc/r = 1.95 → 2.95`（`286 → 338 tok/s`）と圧倒的に伸びる。
+    - **隠れ状態ドリフト要因**: 1 層 MTP の `d0` は Target 真隠れ状態（`cos = 1.0`）から予測できるのに対し、`d1` 以降は Draft 出力の劣化隠れ状態（実測 `cos = 0.42〜0.50`・Target/Draft RMS 比 `2.7〜3.2x`）を再帰入力するため、自然文・Thinking では深さを掘るほど急激に外れる（詳細は `docs/mcu/failures.md`）。
+- [ ] **コード／定型区間（深さ優先）vs 自然文／Thinking 区間（幅優先）の 0 µs オンライン判定とトポロジ切替**
+  - 直近ラウンドの実測受理率 EMA、`d0`/`d1` の Top-1–Top-2 マージン分布、`<think>` フェーズや生成トークン傾向から「いま深さ優先（コード・定型）か幅優先（自然文・Thinking）か」を MCU 内で 0 µs 判定する。
+  - **深さ優先モード（コード・高確信区間）**: Verify 枠を細長い鎖（幅 1 × 深さ 3〜5）へ割り当てて一気に進める（**B-1** と連携）。
+  - **幅優先モード（自然文・Thinking・高エントロピー区間）**: 深さは 2〜3 程度に抑え、複数候補（Top-2〜Top-4 分岐）を並列 Verify して 1 ラウンドあたりの受理率を底上げする（**D-1** と連携）。
+  - LDS に保持した Draft の確率分布から毎ラウンド「深さ vs 幅」の期待受理長が最大になる木構造を算出し、Attention マスクと AQL パケットを動的に書き換える。
+- [ ] **R9700（`gfx1201`）における Verify タイル幅の段階設計（`M <= 4` 1-pass vs WMMA `M <= 16` 1-pass）**
+  - 現行 `mcu_verify_megakernel.hip` は `kQwen4_35bVerifyTileM = 4`（非 WMMA 4 行タイル）のため、`M >= 5` では重み HBM を 2 パス以上読み直して 1 ラウンド時間が激増する（実測 `M=4: 11.6 ms → M=6: 19.7 ms`）。
+  - **第 1 段階（`M <= 4` 枠内）**: 1 パス上限の 4 行内で「鎖（`1+1+1+1`）」↔「`d0` Top-2 並列付きミニツリー（`1+2+1` や `1+3` 扇型）」を動的切替する。
+  - **第 2 段階（WMMA `M <= 16` 1-pass Verify）**: `mcu_batch_decode_m16` と同様に WMMA 16×16×16 タイルで `M <= 16` を Dense 重み 1 パス読込化し、Tree-Parent GDN Recurrence および Tree QSA Mask に対応させることで、深さ 3 × 8〜16 ノードの幅優先ツリーを自然文・Thinking でも DRAM 帯域律速の枠内でペイさせる。
 
 ### B-4. `[P2]` Speculative Speculative Decoding（SSD, 2026）— 「Verify の結果自体」を投機して並列先走り
 
@@ -209,7 +222,7 @@
 - [ ] **MTP 専用 FSM プランの一般化**
   - `micro_fsm_run_once.h` / `micro_fsm_in_wgp_router.h` の MTP 専用ループを一般化し、「ドラフター起動 → 候補木（Draft Forest）／マスク生成 → ターゲット Verify → 受理・状態更新」のループ制御自体を MCU に持たせる。
 - [ ] **DFlash2 / 外部小型ドラフターおよび投機予算判定の GPU 移管**
-  - `src/shelf/runtime/dflash2_spec_decoder.cpp` と `src/shelf/runtime/speculative_budget.cpp` が CPU 側で回しているブロック拡散ドラフト反復・木構造構築・予算判定を MCU 側へ移管し、MTP 非搭載モデル（Qwen3.8-27B 等）でも GPU 完結の 0-Host 投機ループを展開する。
+  - `src/shelf/runtime/dflash2_spec_decoder.cpp` と `src/shelf/components/spec/speculative_budget.cpp` が CPU 側で回しているブロック拡散ドラフト反復・木構造構築・予算判定を MCU 側へ移管し、MTP 非搭載モデル（Qwen3.8-27B 等）でも GPU 完結の 0-Host 投機ループを展開する。
 
 ### B-10. `[P3]` Lookahead Decoding（Jacobi 反復並列デコード）の 0-Host 完結
 
@@ -229,6 +242,16 @@
 - [ ] **LDS によるスロット別残存トークン位置圧縮と Ragged 記述子の直接書換え**
   - **B-11** の単一拡散動的アンマスクをマルチリクエストバッチへ拡張し、バッチ各スロットの残存未確定トークン位置を MCU が LDS で圧縮して Ragged 記述子と KV 索引を直接書き換え、ホスト同期ゼロで可変長バッチ拡散を実行する。
 
+### B-13. `[P2]` GPU 共有コーパス型 Suffix Decoding＋オンライン Adaptive Verification（vLLM MRV2, 2026-11 参考）
+
+- **背景**: CPU 上のサフィックスツリー（Arctic Inference 等）は毎ステップのトークン D2H 同期を要求し非同期スケジューリングを阻害するため、vLLM v0.34.0（MRV2）では完全 GPU 常駐の Suffix Decoding へ刷新された。現行 `shelf` の GPU-MCU Shadow N-gram はホスト同期ゼロだが参照範囲が「自リクエスト履歴のみ」に限られ、また高並行時の固定 `K` 検証による赤字を抑える予算配分機構を持たない。
+- [ ] **完了リクエスト共有 GPU リングバッファ＋2/4-gram ハッシュ表と後続頻度投票**
+  - 完了した他リクエストの応答（＋冒頭ブートストラップ用のプロンプト末尾数トークン）を GPU 上の FIFO リングバッファ（既定 1M トークン ≒ 4 MB）へ蓄積し、2-gram / 4-gram の 2 本の GPU ハッシュ表で索引化する。
+  - 自リクエスト履歴の最長一致走査とグローバル共有コーパスのハッシュ検索を Verify 裏（`bg0_step`）または軽量カーネルで統合し、複数ヒット時は後続トークンの頻度投票（Continuation Voting）で候補列を生成する。エージェントの連続ターン・反復コード編集・定型 JSON で新規リクエスト 1 トークン目からヒットすることを検証する。
+- [ ] **`(ソース × 一致長 × 位置)` オンライン生存確率による Adaptive Verification**
+  - `(一致ソース × 一致長 × スロット位置)` ごとの受理率（生存確率）を GPU 上の数 KB テーブルでオンライン更新し、バッチ全体の Verify 予算を高確信スロットへ優先配分する（低確信リクエストは自動で投機スロットを削減）。
+  - 単体〜高並行（**F-6** 連携）および MTP 非搭載モデルで、ドラフト重みゼロのまま高負荷時にも非投機を下回らないことを実機計測する。
+
 ---
 
 ## C. 長文コンテキスト（長文速度・長文精度・KV メモリ効率）
@@ -244,6 +267,7 @@
 | **C-7** | **P3** | 未着手 | MagicPIG（ICLR 2025）— LSH 重要度サンプリング Attention の GPU 完結回収 | `micro_fsm_in_wgp_router.h`, QSA Attention カーネル群 | 高 | Verify/GDN 裏で LSH バケット検索・重複排除・重要度重みを LDS 完結し、2〜5% 計算量でロングテール層精度を向上 |
 | **C-8** | **P3** | 未着手 | 層別・動的トークンマージング（Dynamic Token Merging）— 可変長パイプライン | `micro_fsm_run_once.h`, `micro_fsm_in_wgp_router.h` | 高 | 層ごとのマージ後残存トークン数 $N_\ell$ に応じて次層 `grid_override` を 0 µs 書換えし、後半層の Attention/FFN 計算量を削減 |
 | **C-9** | **P3** | 未着手 | Kitty（MLSys 2026 Oral）— 推論時「動的チャネル別 2bit/4bit 混合」KV 量子化 | `micro_fsm_in_wgp_router.h`, `mcu_mtp_verify.hip` | 高 | Verify 裏でチャネル感度評価＋Dense 2bit / Sparse 上位 2bit 分解パッキングを完結し、ほぼ無劣化で KV を約 8 倍圧縮 |
+| **C-10** | **P3** | 未着手 | Slow-Fast Inference（SFI, arXiv:2603.12038, 2026）— 文内サポート安定性による Fast/Slow 2 段階 Attention | `qsa_indexer_batch.h`, `micro_fsm_in_wgp_router.h`, `mcu_mtp_verify.hip` | 中 | 文中は直前の選択済みスパース KV 集合を再利用（`qsa_select` スキップ）し、句読点・改行・最大間隔でのみ Slow Step 再選別して超長文／Host L2 帯域を圧縮 |
 
 ### C-1. `[P2]` SparseSpec（MLSys 2026）— ドラフト重みゼロの「超スパース自己投機」
 
@@ -307,49 +331,58 @@
 - [ ] **Verify 裏無料枠でのチャネル感度評価＋2bit/4bit 分解パッキングとページ差替え**
   - **C-3**（Verify 裏ローリング KV 量子化 →RotG4）のさらに発展形として、Verify 裏の空き時間に MCU の 256 スレッド＋128 KB LDS でチャネル感度評価と Dense 2bit＋Sparse 上位 2bit＋`Boost_IDX_uint8` への分解パッキングを完結させ、ページ表を原子的に差し替えて 4bit KV の約半分まで帯域を圧縮する。
 
+### C-10. `[P3]` Slow-Fast Inference（SFI, arXiv:2603.12038, 2026）— 文内サポート安定性による Fast/Slow 2 段階 Attention
+
+- **背景**: 長文コンテキストや長い Thinking（CoT）デコードでは、1 つの文（意味的に一貫した短いスパン）の内部でモデルが参照する遠方の重要 KV トークン集合（Attention Support）がほぼ変化しない。Slow-Fast Inference（SFI）は学習不要で、大半のトークンを直前の選択済みスパース KV 集合のみ再利用する **Fast Step**（ページ選別スキップ・定数 KV 読込）で進め、意味境界（句読点・改行）または最大更新間隔到達時のみフル Attention で再選別する **Slow Step** を発火させることで長文スループットを $1.6\times \sim 14.4\times$ 引き上げる。通常エンジンでは生成トークンのデリミタ判定と Fast/Slow 経路切替で CPU 同期・グラフ分断が生じやすい。
+- [ ] **In-WGP 意味境界判定による QSA Fast/Slow 0 µs 切替と Host L2 遠方ページ固定**
+  - `InWgpMtpAccept` / `LoopStep` 内で生成トークンのデリミタ（句読点・改行）およびリフレッシュ間隔カウンタを 0 µs 判定し、Fast Step 中は `qsa_select` をスキップして直前 Slow Step の選択済みブロック集合＋直近ページを再利用、Slow Step 時のみフル Indexer を再実行する。
+  - 32K〜128K+ 超長文・長大 Thinking および RotG4 Host L2 オフロード（Far-LRU）併用時に、Slow Step で取得した遠方ページを文中で VRAM 保持し続けて PCIe 越境アクセスと QSA 帯域を削減できることを検証する（**C-1**・**C-2** と連携、非ロスレスのため Opt-In）。
+
 ---
 
 ## D. 生成品質・推論精度・探索アルゴリズム（サンプリング・Thinking・品質保証）
 
 | ID | Priority | 状態 | テーマ | 主な対象ファイル | 難易度 | 期待インパクト・効果 |
 | :--- | :---: | :--- | :--- | :--- | :---: | :--- |
-| **D-1** | **P1** | 未着手 | In-WGP 確率的サンプリング＋厳密 Speculative Rejection Sampling | `include/shelf/runtime/gpu_mcu/sampling/*`, `mcu_mtp_verify.hip` | 中〜高 | `temp > 0 / top_p / min_p` で MCU-MTP を無損失解放 |
-| **D-2** | **P1** | 未着手 | `ja_langmix_guard` と `logit_bias` の In-WGP 常駐化 | `ja_langmix_guard.cpp`, `logit_bias.cpp`, `include/shelf/runtime/gpu_mcu/sampling/*`, `mcu_batch_decode.hip` | 低〜中 | 混入ガード・バイアス有効時でも 280+ tok/s 帯の MCU 自律ループを維持 |
-| **D-3** | **P2** | 未着手 | Thinking 予算強制＆フェーズ別サンプリング動的切替（Reasoning State Machine） | `include/shelf/runtime/gpu_mcu/sampling/*`, `micro_fsm_in_wgp_router.h`, `mcu_mtp_verify.hip` | 中 | 0-Host で `</think>` 強制注入とフェーズ別サンプリング切替を 0 µs 完結 |
+| **D-1** | **P1** | 一部実装（確率サンプリング・Gumbel-Max 結合済） | In-WGP 確率的サンプリング＋厳密 Speculative 結合サンプリング | `include/shelf/components/gpu_mcu/sampling/*`, `mcu_mtp_verify.hip`, `mcu_batch_mtp.hip` | 中〜高 | `temp > 0 / top_p / min_p` で MCU-MTP を無損失解放 |
+| **D-2** | **P1** | 未着手 | `ja_langmix_guard` と `logit_bias` の In-WGP 常駐化 | `ja_langmix_guard.cpp`, `logit_bias.cpp`, `include/shelf/components/gpu_mcu/sampling/*`, `mcu_batch_decode.hip` | 低〜中 | 混入ガード・バイアス有効時でも 280+ tok/s 帯の MCU 自律ループを維持 |
+| **D-3** | **P2** | 一部実装（ホスト連携の思考予算内実行済） | Thinking 予算強制＆フェーズ別サンプリング動的切替（Reasoning State Machine） | `include/shelf/components/gpu_mcu/sampling/*`, `micro_fsm_in_wgp_router.h`, `mcu_mtp_verify.hip`, `serve.hip` | 中 | 0-Host で `</think>` 強制注入とフェーズ別サンプリング切替を 0 µs 完結 |
 | **D-4** | **P2** | 未着手 | 「無料」Contrastive Decoding（MTP Draft × Target 対比デコード / DoLa） | `micro_fsm_in_wgp_router.h`, `mcu_mtp_verify.hip` | 低 | 既存 Draft/Target ロジット差を LDS 内で 0 µs 適用し、追加学習なしでハルシネーション・反復を削減 |
-| **D-5** | **P2** | 未着手 | 閉ループ制御サンプリング（Mirostat / EDT 動的温度制御） | `include/shelf/runtime/gpu_mcu/sampling/*`, `micro_fsm_in_wgp_router.h` | 低 | `InWgpMtpAccept` の FP32 3 命令で毎トークン PI 制御し、280+ tok/s バーストを止めずにパープレキシティ安定化 |
+| **D-5** | **P2** | 未着手 | 閉ループ制御サンプリング（Mirostat / EDT 動的温度制御） | `include/shelf/components/gpu_mcu/sampling/*`, `micro_fsm_in_wgp_router.h` | 低 | `InWgpMtpAccept` の FP32 3 命令で毎トークン PI 制御し、280+ tok/s バーストを止めずにパープレキシティ安定化 |
 | **D-6** | **P3** | 未着手 | 外れ値トークン限定の「動的・高精度フォールバック（Outlier-Aware Per-Token Precision Routing）」 | `mcu_mtp_verify.hip`, `micro_fsm_run_once.h` | 中 | 外れ値スパイク時のみ `variant_override` で高精度経路へ逃がし、99.5% 超を最速 4bit で維持しつつ品質劣化を防止 |
 | **D-7** | **P3** | 未着手 | マイクロ・バックトラッキング（高エントロピー点への自律巻き戻し探索） | `mcu_mtp_verify.hip`, `micro_fsm_in_wgp_router.h` | 中〜高 | 高エントロピー分岐点からの確信度崩壊・ループを検知し自律 16 tok 巻き戻し、約 1.2 倍コストで Best-of-8 級の正答率 |
 | **D-8** | **P3** | 未着手 | 高確信スキップ付き CFG（Adaptive Classifier-Free Guidance） | `mcu_batch_decode.hip`, `micro_fsm_in_wgp_router.h` | 中 | `B=2` ペアのロジット合成を 0 µs 完結しつつ高確信トークンで無条件ブランチをスキップし 2 倍コストを約 1.2 倍へ圧縮 |
 
-### D-1. `[P1]` In-WGP 確率的サンプリング＋厳密 Speculative Rejection Sampling
+### D-1. `[P1]` In-WGP 確率的サンプリング＋厳密 Speculative 結合サンプリング
 
-- [ ] **MCU WGP 向け PRNG と決定論的シード契約**
-  - `include/shelf/runtime/gpu_mcu/sampling/` に Philox（または SplitMix64）のデバイス／ホスト共通実装を追加し、ラウンド番号・位置インデックスから再現可能な乱数列を生成する。
-- [ ] **Wave32 並列 Softmax＋Top-K / Top-P / Min-P フィルタ**
-  - 128 KB LDS 予算内で動作する `temperature` スケーリング・Softmax・`top_k` / `top_p` / `min_p` フィルタを `in_wgp_sampling_engine.h` へ実装する。
-  - `InWgpSamplingLayout` の LDS 予算計算と `formal/gpu_mcu/ShelfMcu/InWgpSamplingSafety.lean` の境界検査を更新する。
-- [ ] **Draft / Target 確率比による厳密 Rejection Sampling**
-  - Draft ステップ側で採用トークンの確率 $q(x)$ を保存し、Accept ステップ（`mcu_in_wgp_mtp_accept`）で Target 確率 $p(x)$ と比較して $\min(1, p(x)/q(x))$ で受理判定する。
-  - 拒絶時は残差分布 $\mathrm{norm}(\max(0, p - q))$ から MCU WGP 内で再サンプリングし、`SHELF_MCU_MTP` の Greedy 専用制限を解除する。
-- [ ] **CPU オラクル一致テスト**
-  - 既存の `SHELF_MCU_SAMPLING_CHECK=1` を拡張し、同一シード・同一ロジット下で CPU 側リファレンスとトークン列が完全一致することを検証する。
+- [x] **MCU WGP 向け PRNG と決定論的シード契約（実装済み）**
+  - `include/shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h` に SplitMix64（`in_wgp_splitmix64` / `in_wgp_gumbel`）のデバイス／ホスト共通実装を追加し、`(seed, sample_index, attempt, token_id)` から再現可能な乱数列を生成。
+- [x] **Wave32 並列 Softmax＋Top-K / Top-P / Min-P フィルタ（実装済み）**
+  - 128 KB LDS 予算内で動作する `temperature` スケーリング・`top_k` / `top_p` / `min_p` フィルタを `in_wgp_sample_stochastic_wgp` へ実装済み（`SHELF_MCU_MTP=2` の Greedy 専用制限を解除）。
+- [x] **Draft / Target 間の厳密結合サンプリング（Gumbel-Max Coupling 方式で実装済み）**
+  - 当初案の確率比 $\min(1, p(x)/q(x))$ による Rejection Sampling＋残差再サンプリングに代わり、共有 Gumbel ノイズによる **Gumbel-Max Sampling Coupling**（既定 `Auto`、`1 <= top_k <= 64`）を `c=1` MTP と Batch MTP の双方へ適用済み。
+- [ ] **`top_k == 0` / `top_k > 64`・DFA / DRY 併用時の投機結合拡張**
+  - 現行 Gumbel-Max Coupling は同質 `1 <= top_k <= 64`（DFA / DRY 非併用）を対象としているため、それ以外の条件での投機結合対応は必要性を計測のうえ検討する。
+- [x] **CPU オラクル一致テスト（実装済み）**
+  - `test_gpu_mcu_in_wgp_sampling_cpu` / `test_gpu_mcu_in_wgp_sampling_gpu` および `c=1` / Batch MTP の Gumbel-Max 結合単体テストで、同一シード・同一ロジット下での CPU リファレンス一致と不偏性を検証済み。
 
 ### D-2. `[P1]` `ja_langmix_guard`（他言語混入ガード）と `logit_bias` の In-WGP 常駐化
 
 - [ ] **語彙クラス表・疎ハッシュ表のデバイス常駐化**
-  - `src/shelf/runtime/ja_langmix_guard.cpp`（`ja_langmix_tables.h`）の語彙クラス表（`uint8_t* classes` を数 bit 圧縮して数十 KB 規模に格納）と `src/shelf/runtime/logit_bias.cpp` の疎ハッシュ表を、MCU から直接参照できるデバイスバッファへ配置する。
+  - `src/shelf/components/sampling/ja_langmix_guard.cpp`（`ja_langmix_tables.h`）の語彙クラス表（`uint8_t* classes` を数 bit 圧縮して数十 KB 規模に格納）と `src/shelf/components/sampling/logit_bias.cpp` の疎ハッシュ表を、MCU から直接参照できるデバイスバッファへ配置する。
 - [ ] **In-WGP Accept / 候補採点経路での一括適用とフォールバック解除**
-  - `include/shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h`、`mcu_in_wgp_mtp_accept`、`mcu_batch_decode.hip`（`batch_greedy_sampling_eligible` の `logit_bias_enabled()` 除外等）を拡張し、候補採点・Accept 時に語彙クラスガードとトークン別バイアスを一括適用する。
+  - `include/shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h`、`mcu_in_wgp_mtp_accept`、`mcu_batch_decode.hip`（`batch_greedy_sampling_eligible` の `logit_bias_enabled()` 除外等）を拡張し、候補採点・Accept 時に語彙クラスガードとトークン別バイアスを一括適用する。
   - 日本語生成の簡体字混入ガードや API の `logit_bias` を有効にしても通常 HIP 経路へ落とさず、280+ tok/s 帯の MCU 自律ループを維持できることを実機計測する。
 
 ### D-3. `[P2]` Thinking 予算強制＆フェーズ別サンプリング動的切替（Reasoning State Machine）
 
+- [x] **ホスト連携による思考予算内 `c=1` MCU-MTP 実行と `</think>` 境界停止（実装済み）**
+  - `serve.hip` の `ScopedMcuStopTokensGuard` / `post_thinking` により、思考予算内での `c=1` GPU-MCU MTP 実行および `</think>` 到達時のホスト側フェーズ別サンプリング切替（`presence_penalty` 等）に対応済み。
 - [ ] **LDS 常駐 Reasoning State Machine の実装**
   - MCU の LDS に小さな状態機械（`IN_THINKING` → `FORCE_CLOSE_INJECT` → `IN_ANSWER`）を持たせ、`<think>` / `</think>` の通過・思考トークン数（`reasoning_budget`）・思考ループ検知を GPU 完結でカウント・監視する。
 - [ ] **思考予算超過時の 0-Host `</think>` 強制注入**
   - 思考トークン上限到達または思考ループ検知時に、ホスト同期ゼロで `FORCE_CLOSE_INJECT` 状態へ遷移し、`</think>` トークン列を強制注入して回答フェーズへ移行させる。
-- [ ] **フェーズ別サンプリングパラメータの 0 µs 動的切替**
+- [ ] **フェーズ別サンプリングパラメータの GPU 内 0 µs 動的切替**
   - `in_wgp_sampling_abi.h` / `in_wgp_sampling_engine.h` にフェーズ別サンプリング設定を持たせ、「Thinking 中は DRY 強め＋高温度、回答フェーズ移行後は自動で DRY 弱め＋低温度」のような切替を 0 µs で完結させる。
 
 ### D-4. `[P2]` 「無料」Contrastive Decoding（MTP Draft × Target 対比デコード / DoLa）
@@ -393,21 +426,21 @@
 
 | ID | Priority | 状態 | テーマ | 主な対象ファイル | 難易度 | 期待インパクト・効果 |
 | :--- | :---: | :--- | :--- | :--- | :---: | :--- |
-| **E-1** | **P2** | 一部実装（平坦 JSON 済） | In-WGP 圧縮 DFA 文法ゲートの一般化（配列・入れ子・JSON Schema / Regex） | `include/shelf/runtime/gpu_mcu/sampling/in_wgp_json_dfa.h` | 中〜高 | 実用的な構造化出力全般をホスト往復ゼロで制約生成 |
+| **E-1** | **P2** | 一部実装（平坦 JSON 済） | In-WGP 圧縮 DFA 文法ゲートの一般化（配列・入れ子・JSON Schema / Regex） | `include/shelf/components/gpu_mcu/sampling/in_wgp_json_dfa.h` | 中〜高 | 実用的な構造化出力全般をホスト往復ゼロで制約生成 |
 | **E-2** | **P2** | 未着手 | バッチ内の動的「強制トークン注入（Forced Prefill / Tool Output 差し込み）」 | `in_wgp_json_dfa.h`, `micro_fsm_in_wgp_router.h`, `mcu_mtp_verify.hip` | 中 | 定型構文・JSON キー名を一括消化し Tool Calling の実効速度を向上 |
 | **E-3** | **P2** | 未着手 | 文法制約からの「ノー・ドラフト多択投機（Grammar-Guided Branch Speculation）」 | `in_wgp_json_dfa.h`, `micro_fsm_in_wgp_router.h`, `mcu_mtp_verify.hip` | 中〜高 | 2〜4 択に絞られた構造化出力区間で Draft・全語彙走査ゼロのまま複数トークンを一括確定 |
 
 ### E-1. `[P2]` In-WGP 圧縮 DFA 文法ゲートの一般化（配列・入れ子・JSON Schema / Regex）
 
 - [x] **平坦な JSON オブジェクト向け圧縮 DFA（実装済み）**
-  - `include/shelf/runtime/gpu_mcu/sampling/in_wgp_json_dfa.h` に実装済み。
+  - `include/shelf/components/gpu_mcu/sampling/in_wgp_json_dfa.h` に実装済み。
 - [ ] **配列・入れ子構造・JSON Schema / Regex への一般化**
   - VRAM / LDS 予算（128 KB）内で扱えるプッシュダウン／階層状態表現へ拡張し、配列・ネストした JSON オブジェクト・一般的な JSON Schema / Regex 制約をホスト往復ゼロのまま `HeadScreen` / `refine_argmax` 直前で適用できるようにする。
 
 ### E-2. `[P2]` バッチ内の動的「強制トークン注入（Forced Prefill / Tool Output 差し込み）」
 
 - [ ] **DFA / Stop マッチャによる一意確定区間の In-WGP 検知**
-  - `include/shelf/runtime/gpu_mcu/sampling/in_wgp_json_dfa.h` の DFA や Stop マッチャで、Tool Calling の構造化タグ（例: `{"name": "` などの確定プレフィックス）など次に出るトークン列が 1 通りに一意確定した区間を MCU が検知する。
+  - `include/shelf/components/gpu_mcu/sampling/in_wgp_json_dfa.h` の DFA や Stop マッチャで、Tool Calling の構造化タグ（例: `{"name": "` などの確定プレフィックス）など次に出るトークン列が 1 通りに一意確定した区間を MCU が検知する。
 - [ ] **サンプリング省略＋`verify_tokens` への一括流し込み**
   - 一意確定区間ではサンプリングをスキップし、ホストへ戻って Prefill をやり直さずに、その確定トークン列をそのまま次ラウンドの `verify_tokens`（複数トークン一括処理）へ流し込んで GPU 完結で一括消化する。
   - JSON キー名や定型構文を多く含む Tool Calling ワークロードで、実効生成速度の向上と出力一致を検証する。
@@ -426,11 +459,11 @@
 | ID | Priority | 状態 | テーマ | 主な対象ファイル | 難易度 | 期待インパクト・効果 |
 | :--- | :---: | :--- | :--- | :--- | :---: | :--- |
 | **F-1** | **P1** | 未着手 | `SCOPE_SYS` 即時トークンストリーミング＋In-WGP マルチトークン Stop マッチャ | `micro_fsm_in_wgp_router.h`, `mcu_mtp_verify.hip`, `serve.hip` | 中 | 長バースト維持のまま SSE 低遅延化・即停止 |
-| **F-2** | **P1** | 未着手 | Paged KV のオンデマンド・ページ確保（GPU 側フリーリスト管理） | `continuous_batcher.cpp`, `mcu_batch_decode.hip`, `micro_fsm_in_wgp_router.h` | 中 | 過剰予約による VRAM 浪費と予約切れバースト打ち切りを同時解消 |
+| **F-2** | **P1** | 完了（既定 ON） | Paged KV のオンデマンド・ページ確保（GPU 側フリーリスト管理） | `continuous_batcher.cpp`, `mcu_batch_decode.hip`, `mcu_batch_lm_head.hip` | 中 | 過剰予約による VRAM 浪費と予約切れバースト打ち切りを同時解消 |
 | **F-3** | **P1** | 一部実装（`c=1..16` 自律複数歩済） | GPU 側 Continuous Batching スケジューラ（無停止リング差し込み・動的バッチ伸縮） | `mcu_batch_decode.hip`, `mcu_batch_decode*_megakernel.hip` | 高 | 常駐ループを止めないマルチリクエスト動的スケジューリング（サービング用途で大） |
 | **F-4** | **P2** | 未着手 | Straggler 対策（LPT 事前ソート＋動的 Split-K タスク記述子表） | `micro_fsm_in_wgp_router.h`, `mcu_batch_decode*_megakernel.hip` | 中 | `B=4..16`・混在長での `grid_barrier` テール遅延削減 |
-| **F-5** | **P2** | 未着手 | `logprobs` / `top_logprobs`・エントロピーの 0-Copy 抽出 | `include/shelf/runtime/gpu_mcu/sampling/*`, `mcu_mtp_verify.hip`, `mcu_batch_decode.hip` | 低〜中 | 全語彙 D2H コピーを排除し `logprobs` 有効時の減速をほぼゼロ化 |
-| **F-6** | **P2** | 未着手 | 小バッチ（`c=2..4`）向け Batched GPU-MCU MTP / Shadow N-gram | `mcu_batch_decode.hip`, `mcu_mtp_verify.hip`, `serve.hip` | 中〜高 | 2〜4 並列サービング時の 1 ユーザー `tok/s` とシステム合算 `tok/s` を重み読込増なしで同時底上げ |
+| **F-5** | **P2** | 未着手 | `logprobs` / `top_logprobs`・エントロピーの 0-Copy 抽出 | `include/shelf/components/gpu_mcu/sampling/*`, `mcu_mtp_verify.hip`, `mcu_batch_decode.hip` | 低〜中 | 全語彙 D2H コピーを排除し `logprobs` 有効時の減速をほぼゼロ化 |
+| **F-6** | **P2** | 完了（`c=1..16` 既定 ON） | 小バッチ〜中バッチ（`c=1..16`）向け Batched GPU-MCU MTP / Shadow N-gram | `mcu_batch_mtp.hip`, `mcu_batch_mtp_draft.hip`, `batch_mtp_abi.h`, `serve.hip` | 中〜高 | 並列サービング時の 1 ユーザー `tok/s` とシステム合算 `tok/s` を重み読込増なしで同時底上げ |
 | **F-7** | **P3** | 未着手 | Verify 裏での Prefix Cache 用チャンクハッシュ事前計算 | `prefix_cache.cpp`, `micro_fsm_in_wgp_router.h`, `mcu_mtp_verify.hip` | 低〜中 | リクエスト終了時の Prefix Cache 登録・次リクエスト照合の CPU 負荷を削減 |
 | **F-8** | **P3** | 未着手 | バッチ内の「ライブ KV ページ重複排除（Cross-Request KV Deduplication）」 | `micro_fsm_in_wgp_router.h`, `mcu_batch_decode.hip`, GPU KV フリーリスト | 高 | `c=2..16` の共通チャンクをライブ重複排除し VRAM 節約と MALL/L2 共有ヒット率向上を同時達成 |
 | **F-9** | **P3** | 未着手 | FastServe（2026）— トークン粒度の Skip-Join MLFQ プリエンプション | `mcu_batch_decode.hip`, `micro_fsm_in_wgp_router.h` | 中〜高 | `c=1..16` 常駐ループ内で生成長に応じ優先度を動的降格し、ホスト介入ゼロで Head-of-Line ブロッキングと JCT を改善 |
@@ -449,12 +482,12 @@
 
 ### F-2. `[P1]` Paged KV のオンデマンド・ページ確保（GPU 側フリーリスト管理）
 
-- [ ] **GPU 側ロックフリー空き KV ページ・スタックの導入**
-  - `src/shelf/runtime/continuous_batcher.cpp` の `SHELF_MCU_BATCH_BURST` で行っている事前 Banker 過剰予約（`reserve_sequence_append` による最悪ケース分の空きページ確保と終了後回収）を置き換え、GPU 上にロックフリーの空き KV ページ・スタックを配置する。
-- [ ] **ページ境界跨ぎ時の MCU 完結 `pop` とページ表の直接更新**
-  - `micro_fsm_in_wgp_router.h` / `mcu_batch_decode.hip` で、ページ境界（例: 16 トークン）を跨いだ瞬間に MCU が 1 命令で空きページを `pop` し、デバイス側 KV ページ表（`block_table`）を直接更新する。
-- [ ] **空きページ閾値通知によるホスト補充連携**
-  - 空きページ残数が低水位閾値を割った時のみ `SCOPE_SYS` 経由でホストへ補充通知を行い、過剰予約による VRAM 浪費と予約切れによるバースト強制終了を同時に解消する。
+- [x] **GPU 側ロックフリー空き KV ページ・スタックの導入（実装済み・既定 ON）**
+  - `multi_req_batch_abi.h`（`McuMultiReqKvFreeList`）・`multi_req_batch_options.h`（`SHELF_MCU_KV_FREELIST` 既定 ON）・`mcu_batch_decode.hip` でデバイス可視フリーリストを導入済み。
+- [x] **ページ境界跨ぎ時の MCU 完結 `pop` とページ表の直接更新（実装済み・既定 ON）**
+  - `mcu_batch_lm_head.hip` のループ確定ステップで、ページ境界を跨いだ行に対しデバイス側スタックから `pop` して `dev_block_tables` を直接更新し、`alloc_log` へ記録する経路を実装済み。
+- [x] **空きページ閾値通知によるホスト補充連携（実装済み・既定 ON）**
+  - 低水位到達時に `low_watermark_hit` を `SCOPE_SYS` 公開し、`src/shelf/runtime/continuous_batcher.cpp` で確保ログの会計検証と未使用ページ返却を実施（`test_gpu_mcu_multireq_gpu` で検証済み）。
 
 ### F-3. `[P1]` GPU 側 Continuous Batching スケジューラ（常駐ループ無停止化）
 
@@ -480,12 +513,12 @@
 - [ ] **Pinned 出力リングへの相乗り転送と API 連携**
   - 算出した上位 N 件の `(token_id, logprob)` とエントロピーを Pinned 出力リングへトークン ID と一緒に格納し、OpenAI 互換 API（`logprobs=true, top_logprobs=5`）および評価ベンチマーク実行時のスループット低下をほぼゼロに抑える。
 
-### F-6. `[P2]` 小バッチ（`c=2..4`）向け Batched GPU-MCU MTP / Shadow N-gram
+### F-6. `[P2]` 小バッチ〜中バッチ（`c=1..16`）向け Batched GPU-MCU MTP / Shadow N-gram
 
-- **背景**: 現行の `shelf-server` では `c=1` のみ `SHELF_MCU_MTP` が動き、`c>=2` になると 1 トークン/歩の通常 `SHELF_MCU_BATCH_DECODE` へ落ちる。しかし `c=2..4` の小バッチ帯でも EXL3 は依然として重み帯域律速である。
-- [ ] **小バッチ各スロットへの軽量投機付与と 16 行 WMMA 一括 Verify**
-  - `c=2..4` の同時要求に対して、各スロットに `K=1..2` の軽量 MTP Draft（または Verify 裏 Shadow N-gram 候補）を付け、合計 `M=4..8` 行を既存の 16 行 WMMA バッチデコード経路で一括 Verify する。
-  - 2〜4 並列サービング時の 1 ユーザーあたり `tok/s` とシステム合算 `tok/s` を、重み読込量を増やさずに同時底上げできることを実機計測する。
+- **背景**: 従来の `shelf-server` では `c=1` のみ `SHELF_MCU_MTP` が動き、`c>=2` は 1 トークン/歩の通常デコードへ落ちていたが、小〜中バッチ帯でも EXL3 は依然として重み帯域律速である。
+- [x] **バッチ各スロットへの MTP Draft / Shadow N-gram 付与と一括 Verify（実装済み・ヘッドレス `gfx1201` で既定 ON）**
+  - `mcu_batch_mtp.hip` / `mcu_batch_mtp_draft.hip` / `batch_mtp_abi.h` により、当初想定の `c=2..4` を超えて `c=1..16` 同時要求（自律 `SHELF_MCU_BATCH_MTP_BURST=8`、スロット別 Shadow N-gram `SHELF_MCU_BATCH_MTP_NGRAM`、Greedy＋同質確率バッチ `1 <= top_k <= 64` の Gumbel-Max Coupling）へ対応し、ヘッドレス `gfx1201` の `SHELF_MCU=auto` で既定有効化済み。
+  - 受理数確定後の `seq_lens[]` 更新・GDN/KV ロールバック・Attention 窓長参照はデバイス側（GPU-MCU）で完結し、CPU/GPU 単体テスト（`test_gpu_mcu_batch_mtp_cpu` / `_gpu`）で検証済み（**B-13** の共有コーパス Suffix Decoding・生存確率ベース予算配分との連携は B-13 側の実装待ち）。
 
 ### F-7. `[P3]` Verify 裏での Prefix Cache 用チャンクハッシュ事前計算
 
@@ -510,22 +543,20 @@
 
 ---
 
-## G. マルチ GPU・大容量モデルオフロード（TP / EP / PCIe）
+## G. マルチ GPU・大容量モデルオフロード（TP / PCIe）
 
 | ID | Priority | 状態 | テーマ | 対象構成 / 主な対象ファイル | 難易度 | 期待インパクト・効果 |
 | :--- | :---: | :--- | :--- | :--- | :---: | :--- |
-| **G-1** | **P2** | 一部実装（TP=2 P2P AllReduce 済） | 0-Host P2P Tensor / Expert Parallel の高度化 | マルチ GPU / `p2p_allreduce_mcu.hip`, `mcu_tp_p2p.hip` | 高 | 独立ブランチ裏での通信隠蔽・動的 EP 展開（マルチ GPU で特大） |
+| **G-1** | **P2** | 一部実装（TP=2 P2P AllReduce 済） | 0-Host P2P Tensor Parallel の高度化 | マルチ GPU / `p2p_allreduce_mcu.hip`, `mcu_tp_p2p.hip` | 高 | 独立ブランチ裏での通信隠蔽（マルチ GPU で特大） |
 | **G-2** | **P3** | 未着手 | PLE / Cold Expert の PCIe ゼロコピー先読み | 1 GPU〜 / Pinned Host 連携経路 | 高 | 32 GB 超モデルのオフロード遅延隠蔽（特定用途で大） |
 
-### G-1. `[P2]` 0-Host P2P Tensor / Expert Parallel の高度化
+### G-1. `[P2]` 0-Host P2P Tensor Parallel の高度化
 
 - **課題**: 通常のマルチ GPU Tensor Parallel（TP）は、40 層 × 2 回 = 80 回/step の RCCL 起動・ストリーム同期が発生し、小バッチ推論ではホスト起動ジッタと同期レイテンシが支配的になる。
 - [x] **0-Host P2P AllReduce（実装済み）**
   - `M=3..4, H=2048` の FP16 ペイロード（**12〜16 KB**）を、各 GPU の MCU WGP が相手 GPU の P2P マップ領域（BAR1 直接書込 / fine-grained P2P）経由でスピン待ち → In-WGP SIMD で Reduce → 次層 AQL 即起動する経路を実装済み（TP=2 選択式融合経路 `SHELF_MCU_TP_P2P=1`、`p2p_allreduce_mcu.hip` / `mcu_tp_p2p.hip`）。
 - [ ] **独立ブランチ裏での通信完全隠蔽**
   - `Qwen4-35B-A3B` は各層に Routed MoE と独立した `Shared Expert` や `hc` 経路を持つ。Worker がローカル完結ブランチを計算している裏で MCU WGP だけが相手 GPU の部分和を回収・加算し、TP の通信レイテンシを見かけ上ほぼ消滅させる。
-- [ ] **動的 Expert Parallel（EP）への展開**
-  - ルーター結果が確定した瞬間に MCU がリモート GPU 向けトークンだけを P2P プッシュし、Worker 側の計算 occupancy を一切削らずに EP 通信を捌く。
 
 ### G-2. `[P3]` PLE / Cold Expert の PCIe ゼロコピー先読み
 
@@ -542,7 +573,11 @@
 | :--- | :--- | :--- |
 | 済 | Verify 裏 Shadow N-gram / Suffix Automaton（SAM） | `mcu_mtp_verify.hip` / `micro_fsm_in_wgp_router.h`（`McuShadowNgramState`、MTP 合意型 `full_skip` / `replace` / `extend`、全 HSACO `spill=0`） |
 | 済 | 低マージン Top-2 ミニツリー Verify | `mcu_mtp_verify.hip` / `micro_fsm_in_wgp_router.h`（`McuTop2TreeState`、`M<=4` 統一葉分岐・GDN / QSA / PLE 厳密対応、全 HSACO `spill=0`） |
-| 済 | In-WGP 制約付きサンプリング基盤（Presence / DRY / 平坦 JSON DFA） | `include/shelf/runtime/gpu_mcu/sampling/`（`in_wgp_dry.h`, `in_wgp_presence_penalty.h`, `in_wgp_json_dfa.h`, `in_wgp_sampling_engine.h`） |
+| 済 | In-WGP 制約付きサンプリング基盤（Presence / DRY / 平坦 JSON DFA） | `include/shelf/components/gpu_mcu/sampling/`（`in_wgp_dry.h`, `in_wgp_presence_penalty.h`, `in_wgp_json_dfa.h`, `in_wgp_sampling_engine.h`） |
+| 済 | Deadline-Guided `s_sleep`（**A-2**）・終了テール並列化＋`co_copy_hidden` In-WGP 吸収（**A-4**） | `micro_fsm_run_once.h` / `mcu_mtp_verify.hip` / `micro_fsm_in_wgp_router.h`（`wall_clock64()` `wait_ema[64]`、Lane 0/1 無バリア並列化） |
+| 済 | Draft Session Hot-Vocab（**A-5**・既定 ON）・弾性ドラフト深度（**B-1**・Opt-In） | `mcu_mtp_verify.hip` / `micro_fsm_in_wgp_router.h` / `mtp_drafter.cpp`（`SHELF_MCU_DRAFT_HOT_VOCAB`, `SHELF_MCU_MTP_ELASTIC_K`） |
+| 済 | Paged KV GPU フリーリスト（**F-2**・既定 ON）・Batched GPU-MCU MTP（**F-6**・`c=1..16` 既定 ON） | `mcu_batch_decode.hip` / `mcu_batch_lm_head.hip` / `continuous_batcher.cpp` / `mcu_batch_mtp.hip` / `mcu_batch_mtp_draft.hip` |
+| 一部済 | 制御優先度化（**A-1**）・`PLE Gather` In-WGP（**A-3**）・動的 `hot` 圧縮（**A-6**）・Draft `RotatePrep` 融合（**A-7**）・確率サンプリング＋Gumbel-Max Coupling（**D-1**） | `aql.hip` / `micro_fsm_run_once.h` / `head_screen.hip` / `mtp_draft_megakernel.hip` / `in_wgp_sampling_engine.h` / `mcu_mtp_verify.hip` / `mcu_batch_mtp.hip` |
 | 一部済 | 0-Host P2P AllReduce（TP=2） | `p2p_allreduce_mcu.hip` / `mcu_tp_p2p.hip`（`SHELF_MCU_TP_P2P=1`、継続分は **G-1**） |
 | 一部済 | 複数リクエスト自律複数歩デコード基盤（`c=1..16`） | `mcu_batch_decode.hip` / `mcu_batch_decode*_megakernel.hip`（`SHELF_MCU_BATCH_DECODE=1` / `SHELF_MCU_SHARED_WGP=1` / `SHELF_MCU_BATCH_BURST`、継続分は **F-3**） |
 
@@ -555,8 +590,8 @@
    - [x] **実装済み**: `M<=4` 統一葉分岐・GDN / QSA / PLE 厳密対応（`McuTop2TreeState`）として `mcu_mtp_verify.hip` / `micro_fsm_in_wgp_router.h` に実装済み（全 HSACO `spill=0`）。
    - **仕組み**: `refine_argmax` の top-2 マージン $\Delta = bv_1 - bv_2$ が閾値未満のポジションで、MCU が `tok1` と `tok2` の両方を Verify に並べて投入する 2 分岐ミニツリーを動的に組み立て、対応する極小 Attention マスクと GDN 状態分岐を渡す。EXL3 Verify は重み読込帯域律速のため重み読込量を増やさずに難所トークンの受理率を底上げできる。
 3. **ホスト同期ゼロの In-WGP 制約付きサンプリング基盤（Presence / DRY / 平坦 JSON DFA）**
-   - [x] **In-WGP DRY / Presence ペナルティ**: MCU の 128 KB LDS に直近トークンのリングバッファを常駐させ、Verify 実行中に裏で N-gram 一致とペナルティ対象トークン集合を先行計算する（`include/shelf/runtime/gpu_mcu/sampling/in_wgp_dry.h`, `in_wgp_presence_penalty.h`, `in_wgp_sampling_engine.h`）。
-   - [x] **圧縮 DFA 文法ゲート（平坦 JSON）**: 状態数の小さい JSON 用 DFA 遷移表を VRAM/LDS に置き、`HeadScreen` / `refine_argmax` 直前で許可マスクを適用する（`include/shelf/runtime/gpu_mcu/sampling/in_wgp_json_dfa.h`）。配列・入れ子・JSON Schema / Regex 一般化は **E-1** を参照。
+   - [x] **In-WGP DRY / Presence ペナルティ**: MCU の 128 KB LDS に直近トークンのリングバッファを常駐させ、Verify 実行中に裏で N-gram 一致とペナルティ対象トークン集合を先行計算する（`include/shelf/components/gpu_mcu/sampling/in_wgp_dry.h`, `in_wgp_presence_penalty.h`, `in_wgp_sampling_engine.h`）。
+   - [x] **圧縮 DFA 文法ゲート（平坦 JSON）**: 状態数の小さい JSON 用 DFA 遷移表を VRAM/LDS に置き、`HeadScreen` / `refine_argmax` 直前で許可マスクを適用する（`include/shelf/components/gpu_mcu/sampling/in_wgp_json_dfa.h`）。配列・入れ子・JSON Schema / Regex 一般化は **E-1** を参照。
 
 ---
 

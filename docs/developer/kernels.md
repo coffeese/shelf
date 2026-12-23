@@ -211,8 +211,7 @@ activation scale は 128 K ごとの行 scale である。
   （group g は行 [g*16, g*16+16) を占有）。MoE の geometry は out_features が 16 の倍数
   なので column guard は持たず、`group_rows[g]` を超える行は計算するが store しない。
   fold の可否は dense と同じ規則（`weight_ref` を渡すかどうか）で、呼び出し側が
-  `row_ref_exact` から決める。contract と test は
-  [qwen35moe.md](qwen35moe.md) / `test_moe_grouped_linear`。
+  `row_ref_exact` から決める。contract は [multi-gpu.md](multi-gpu.md) を参照。
 
 ### linear / EXL3 family（mul24）
 
@@ -231,8 +230,7 @@ EXL3 カーネル群は通常経路を `src/shelf/kernels/optimized/linear/exl3_
 ### moe / routing・combine
 
 `src/shelf/kernels/fused/moe/router.hip` と `combine.hip` は standalone launcher で、
-まだ `KernelId` も selector も持たない（graph 配線は未実装。
-[qwen35moe.md](qwen35moe.md) を参照）。
+まだ `KernelId` も selector も持たない（graph 配線は未実装）。
 
 - `launch_moe_router`: 1 workgroup = 1 token。f32 softmax → top-k（確率降順、同値は小
   index）→ top-k 合計で renormalize。expert 別件数を token tile 単位の histogram へ
@@ -245,6 +243,7 @@ EXL3 カーネル群は通常経路を `src/shelf/kernels/optimized/linear/exl3_
   scan は 1 workgroup で、expert 別の合計は全 thread で LDS へ集約してから、prefix の計算を
   thread 0 が行う（thread 0 だけに依存ループを戻すと decode で 27 µs 級に遅い。計算順は
   expert index 昇順のままなので出力は変わらない）
+- 連続する `MOE_PLAN_SCAN` と `MOE_PLAN_SCATTER` は 256 行以下で `launch_moe_slot_scan_scatter_split` に融合できる。各 Wave32 が 64 トークンのタイルを担当し、タイルごとに独立した LDS カーソルを使う。
 - group は `kMxfp4GemmRowTile`(=16) slot までで、expert をまたがない。host 側の容量は
   `moe_group_count_upper_bound` / `moe_group_row_capacity` が単一の源。
 - `launch_moe_combine`: 出力と使用する入力が 16 バイト整列し、特徴数と BF16 行ストライドが 8 の倍数のときは `moe_combine_vec8_kernel`（256 thread × 8 BF16 = 2,048 feature/block、4 ロード先読みパイプライン）、同じ条件を 8 バイト整列・4 の倍数で満たす場合は `moe_combine_vec4_kernel`、非整列または CPU MoE 併用時は `moe_combine_kernel` を起動する。top_k 個の group row を **group row 昇順（= expert 昇順）** に並べ替えて f32 で蓄積し、最後に 1 回 bf16 へ丸めるため、出力は分割前後で bit 一致する。shared expert を渡すと `gate_weight[t * gate_row_stride] * shared[t]` を routed 合計の後に足す。`gate_sigmoid=true` 時はゲートロジットの sigmoid も同時に適用する。さらに `launch_moe_combine_hyper_apply` により、`[SIGMOID ->] MOE_COMBINE -> HYPER_APPLY [-> RMS_NORM]` を 1 launch で実行し中間 `ffn_output` の HBM 往復を省略できる。
@@ -282,14 +281,14 @@ gfx1201 では両側に `global_inv scope:SCOPE_SE` が emit される。これ�
 
 ## paged attention の不変条件
 
-Hy-MT3 と PLaMo 3 の 128 次元 head では、BF16 KV・BF16 出力・16 token/page の
+Hy-MT3 と PLaMo 3 の 128 次元 head では、BF16 / FP8 KV・BF16 出力・16 token/page の
 登録済み形状に対して WMMA prefill を選択する。単一要求と mixed batch 内の
 各 prefill 領域で、マスクなしは 128 行、block mask ありは 256 行を下限とする。
-tree の祖先情報が付いた領域は専用の可視性判定を使う。BF16 タイルは 128 行以下で
-32 行、それを超えると 64 行を処理する。端数タイルの Q 読み出しは同じ領域内に収め、
-マスクでページを飛ばした場合も処理したページごとに V の LDS バッファを交互に使う。
-FP8 KV の 128 次元タイルは低レベルの kernel 試験と `shelf-bench paged-attention`
-から呼び出せる。モデルの実行時に登録されている 128 次元の形状は BF16 KV に限られる。
+tree の祖先情報が付いた領域は専用の可視性判定を使う。128 次元タイルは BF16 / FP8 とも
+128 行以下で 32 行、それを超えると 64 行を処理する（FP8 の 8 バイト整列入力では
+`cvt_pk_f32_fp8` で K/V を BF16 へ厳密展開して BF16 WMMA + 分割 P タイルで計算する）。
+端数タイルの Q 読み出しは同じ領域内に収め、マスクでページを飛ばした場合も処理した
+ページごとに V の LDS バッファを交互に使う。
 
 単一要求の直列 verify で、2〜16 行が同じページ表を共有し、可視位置が行順に増える場合、
 24 query head・4 KV head・head dimension 256・16 token/page・F32 出力の長文経路は
@@ -325,6 +324,7 @@ RotG4 は同じ一時領域の末尾に回転済みの Q を置き、split 間�
   `tests/unit/test_paged_attention_split_reduce_exact.hip` の q_per_kv 6 / 8 が対にする。
 
 - `rotg4` は `src/shelf/kernels/fused/attention/rotg4.hip` の `rotg4_split_wmma`（FP16 WMMA・`kKBits` 4/5・`kQsa` bool・`q_per_kv` 16 列タイル反復）＋ `rotg4_reduce`（256-dim 逆 WHT 統合）を用いるため、任意の `q_per_kv` に対して同一 split/reduce 経路で動作し、DFlash2 の tree / QSA マスクにも対応する。
+- RotG4 の Split-KV prefill では、混在バッチの各要求についてプレフィックスを含む系列長を使う。系列長が未指定ならバッチの最大可視長を使う。バッチの最大可視長がゼロなら最適化経路を選ばない。2,048 トークン単位のブロックで可視範囲までを展開し、範囲外の K と V はゼロとして扱う。TP の Verify グラフでこの経路を使用できる行数では、要求ごとの可視長をグラフの再利用判定に含める。
 - QSA の block mask が付いた decode / prefill では、可視 block 数が indexer の
   select budget（`qsa_top_k`）以下なら全 block が選ばれる。このとき planner は
   `PagedAttentionPlan::mask_all_visible` を立て、dense kernel へ渡す mask を外す。

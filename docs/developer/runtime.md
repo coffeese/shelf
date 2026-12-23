@@ -3,39 +3,23 @@
 ## Execution path
 
 ```text
-Qwen35TextConfig + weights
+ModelConfig + weights
         ↓
-lower_qwen35_to_primitives
+build_*_direct_forward
         ↓
-PrimitiveGraph
+DirectForwardHooks + DirectForwardPlanSpec
         ↓
-build_program_set
+Executor (plan_executor / create_executor_from_plan)
         ↓
-ProgramSet
+execution_context (src/shelf/inference/execution/execution_context.hip)
         ↓
-Executor (create_model_executor)
-        ↓
-program_executor (src/shelf/inference/execution/program_executor.hip)
-        ↓
-model_dispatch_correctness (shelf::kernel, single launcher)
+direct_ops / *_dispatch (shelf::execution)
 ```
 
-- `lower_qwen35_to_primitives(config, weights)` は
-  `Qwen35LoweredPrimitives{graph, weights[], parameters[]}` を返す。
-- `build_program_set` はfree function。bucketごとに `Program` を作り
-  `ProgramSet` に格納する。
-- `Program` は dispatch-only（`push()`）。host resolutionとGPU launchの
-  分離は `program_executor.h`（private header）の
-  `HostExecutionContext` / `HostResolvedValue` で行う。
-- `HostExecutionContext::external_inputs` / `external_outputs` が指す配列は
-  **ctx 自身の** `external_input_storage` / `external_output_storage` が所有する。
-  構築関数のローカル配列へ pointer を持たせない。
-  ctx は構築関数の返却後も呼び出し側で生き続けるため、ローカル配列だと
-  stack が書き換わって不正な pointer が kernel に渡る。
-- device側は `DeviceProgramView`（`runtime/program/device_program.h`）を
-  kernel argumentとして渡す。
-- sync semantics: opごとにstaging H2D（async）→ launch →
-  `hipStreamSynchronize`（pool経由でnon-synchronous opはskip）。
+- 各モデルファミリーの `build_*_direct_forward` が `DirectForwardHooks` と `DirectForwardPlanSpec` を組み立て、`LoweredPrimitives` は重み・静的パラメータのテーブル（`weights[]`, `parameters[]`）のみを保持する。
+- host resolution と GPU launch の分離は `execution_context.h` の `HostExecutionContext` / `HostResolvedValue` で行う。
+- `HostExecutionContext::external_inputs` / `external_outputs` が指す配列は **ctx 自身の** `external_input_storage` / `external_output_storage` が所有する。構築関数のローカル配列へ pointer を持たせない。
+- 参照・ベンチマーク用の correctness 経路では `DeviceProgramView`（`runtime/execution/dispatch_view.h`）を `launch_model_dispatch_correctness` へ渡す。
 
 ### Executor の stream
 
@@ -55,8 +39,7 @@ enum class DecodeBackend { Hip = 0 };
 ```
 
 - `Executor::config.backend` の既定は `DecodeBackend::Hip`。
-- `--decode-backend` が受理する値は `hip` のみで、それ以外は model load 前に
-  exit 2 で拒否される。
+- 起動オプションとして backend を選択する場合は用意していない。
 
 ## Public API
 
@@ -80,7 +63,7 @@ shelf::qwen35::execute_batch(executor, batch, stream)
 | `GdnStatePool` | `LocalRuntime` | GDN linear attention state GPU buffer |
 | `SequenceSlotPool` | `LocalRuntime` | sequence slot GPU buffer |
 | `Executor` | `LocalRuntime` | ProgramSet / GPU scratch / submission state。RAII + 明示shutdown |
-| `LocalRuntime` | `ComputeSession` / `TpRankRuntime` / `PipelineStageRuntime` | 物理 GPU ごとの device / arena / stream 借用、3 つの pool、executor、resolved memory plan。copy / move 不可 |
+| `LocalRuntime` | `ComputeSession` / `TpRankRuntime` | 物理 GPU ごとの device / arena / stream 借用、3 つの pool、executor、resolved memory plan。copy / move 不可 |
 | `PrefixCache` | app | compute アプリが所有する radix prefix KV（active KV pool の page sharing）と GDN state / ring の shadow slot。`lookup` / `save_*` / `restore` / 明示 `shutdown` |
 | `DFlash2Executor` / `DFlash2SpecBatchContext` | app | DFlash2 drafter と共有 batch scratch。serve 終了時に明示 shutdown。`ContinuousBatcher` へは非所有ポインタで bind する |
 | `DFlash2ContextState` / `DFlash2SpecDecoder` | `RuntimeRequest`（`ContinuousBatcher`） | DFlash2 request の sequence state と decoder。admission で作成し `finish_request` で解放する |
@@ -89,40 +72,45 @@ shelf::qwen35::execute_batch(executor, batch, stream)
 `PrefixCache` は非所有ポインタ参照である（`set_prefix_cache` で渡し、
 所有権は session に残す）。
 destroy順序は session が決定的に管理する。新規 request を止め、`PrefixCache::shutdown`、
-batcher、TP worker / PP stage、`LocalRuntime::shutdown`、`GpuMemoryManager::shutdown` の順で
+batcher、TP worker、`LocalRuntime::shutdown`、`GpuMemoryManager::shutdown` の順で
 解放する。`PrefixCache::shutdown` は必ず arena より前に実行する。
 
 ## GpuMemoryManager
 
 `GpuMemoryManager` は physical device ごとに 1 つの `GpuArena` と 1 つの
-`hipStream_t` を所有し、PP / EP / TP の実行者へ貸し出す。実行者は arena も stream も
+`hipStream_t` を所有し、TP の実行者へ貸し出す。実行者は arena も stream も
 生成も破棄もしない。
 
 - `GpuMemoryManager::create(devices, capacity_bytes)` が全 device の arena と stream を
-  まとめて生成する。`capacity_bytes == 0` は device ごとの空き VRAM から 0.8 GiB を
+  まとめて生成する。`capacity_bytes == 0` は device ごとの空き VRAM から 1.125 GiB（1152 MiB）を
   引いた auto。
 - `arena_for(device)` / `stream_for(device)` は所有権を移さないハンドルを返す。
 - `shutdown()` は stream → arena の順で全リソースを解放し、最初の失敗を返す。
-- `LocalRuntime` / `TpRankRuntime` / `TpCoordinator` / `PipelineStageRuntime` /
-  `PipelineParallelCoordinator` は config で受け取った arena / stream / manager だけを使う。
+- `LocalRuntime` / `TpRankRuntime` / `TpCoordinator` は config で受け取った arena / stream / manager だけを使う。
   `GpuArena::create()` と `hipStreamCreate()` は `GpuMemoryManager` だけが呼ぶ。
 - manager は coordinator と executor より長生きしなければならない。
   compute は全 executor / coordinator を破棄した後に `shutdown()` を呼ぶ。
 
 ## GpuArena
 
-既定では単一の `hipMalloc` 領域を使う。`SHELF_ARENA_VMM=1` では連続した仮想アドレス範囲を予約し、割り当てに応じて物理メモリを追加する。
+単一の連続した `hipMalloc` 領域を使う。
 
 - `capacity()` は要求された容量、`used()` は次の割り当ての開始位置、`committed()` は確保済みの物理メモリ量を返す。
 - `rewind(mark, stream)` は同じアリーナで保存した `used()` の位置に戻す。呼び出し側はそれ以降に割り当てた領域を使うオブジェクトを破棄し、新しい処理の投入を終えておく。
-- 使用量を減らすときはデバイス上の先行処理を待ち、末尾領域を指定ストリーム（省略時は既定ストリーム）でゼロクリアする。完了後に使用量を更新する。VMM のマッピングと先頭のデータは保持される。
+- 使用量を減らすときはデバイス上の先行処理を待ち、末尾領域を指定ストリーム（省略時は既定ストリーム）でゼロクリアする。完了後に使用量を更新する。先頭のデータは保持される。
 
 ### arena budget
 
 `Qwen35RuntimeConfig::arena_bytes == 0` は auto である。compute は起動時に
 `GpuMemoryManager` を作り、manager が device ごとに `hipMemGetInfo` を 1 回呼んで
-空き VRAM から 0.8 GiB を引いた値を arena の容量にする。同じ容量が PP / TP の
-全 stage / rank に貸し出される（device ごとの空きが違えば容量も違う）。
+空き VRAM から 1.125 GiB（1152 MiB）を引いた値を arena の容量にする。同じ容量が TP の
+全 rank に貸し出される（device ごとの空きが違えば容量も違う）。
+
+追加の P2P 予約がある場合はその分も差し引く。余白を確保できない場合、追加予約がなければ空き容量の半分を使い、追加予約があればエラーを返す。
+
+GPU-MCU のバッチ MTP では、同じ HSACO に含まれるカーネルを一つの実行イメージから解決する。キューの処理が完了するまで実行イメージを保持する。
+検証用の作業領域は実行ごとに対象 executor の `execution_workspace` の位置と容量を確認して借りる。GDN の二つのバンクは実際の検証行数に合わせて確保し、容量を超えるときは常駐処理を停止してから拡張する。バッチが小さくなっても縮小しない。
+初期化や GDN の拡張で HIP のメモリ不足が発生した場合は、解放の成功を確認してから通常経路に戻る。その他の HIP エラーやシンボル解決の失敗は呼び出し側に返す。
 
 起動時 plan は stderr にだけ出す（`--serve-stdio` の stdout を汚さない）。
 
@@ -172,17 +160,15 @@ MEMORY_PLAN executor footprint: xx.xx GiB (reserve xx.xx GiB)
 MEMORY_PLAN tp rank N executor footprint: xx.xx GiB (reserve xx.xx GiB)
 ```
 
-内訳の支配項は program workspace（選択した row bucket の `program.workspace.total_bytes`
-+ scratch + attention partials）である。単一 GPU（`ComputeSession::initialize`）・
-TP（`TpRankRuntime::create`）・PP（`PipelineStageRuntime::create`）の各経路は、
-`plan_executor`（host 上の graph lowering + `build_program_set` +
-`build_tp_execution_schedule` + upper-bound `arena_bytes` 計算）を KV pool 確保前に
-実行して実測値 `plan.arena_bytes` を得るため、auto 時の実行時見積もりにヒューリスティック
-係数は入らない（KV pool 確保後に `create_executor_from_plan` で GPU / arena を割る）。
+内訳の支配項は `DirectForwardPlanSpec::workspace_bytes`（+ scratch + attention partials）である。
+単一 GPU（`ComputeSession::initialize`）・TP（`TpRankRuntime::create`）の各経路は、
+`plan_executor` を KV pool 確保前に実行して `plan.arena_bytes` を得るため、
+auto 時の実行時見積もりにヒューリスティック係数は入らない（KV pool 確保後に
+`create_executor_from_plan` で GPU / arena を割る）。
 
 `ExecutorPlan::arena_bytes` が executor の必要容量の唯一の正本である。`plan_executor` が
 同じ shape から算出し、`create_executor_from_plan` がその範囲で arena を消費する。
-Single / TP / PP の各経路はこの値だけを使い、family 別の概算式で必要量を計算しない。
+Single / TP の各経路はこの値だけを使い、family 別の概算式で必要量を計算しない。
 
 ### Local runtime lifecycle
 
@@ -198,8 +184,8 @@ Single / TP / PP の各経路はこの値だけを使い、family 別の概算�
 
 Single は GDN pool を drafter reserve の計算に先に必要とするため state pool を prepare 前に
 作成する。`finalize_local_runtime` は既存 pool を再利用し、二重所有しない。
-TP rank と PP stage も同じ 3 関数を使い、`TpCoordinator` / `PipelineParallelCoordinator` は
-rank / stage の実行順序と通信だけを管理する。
+TP rank も同じ 3 関数を使い、`TpCoordinator` は
+rank の実行順序と通信だけを管理する。
 
 ```cpp
 auto prepared = runtime::prepare_local_runtime(std::move(request));
@@ -265,9 +251,8 @@ KV budget、page 数、usable pages / tokens を返す。すでに `arena_used` 
 再度 reserve に足さない。
 
 トポロジ差は `MemoryTopology` の policy だけで表現する。single は明示 workspace と
-compile 済み必要量の大きい方を使い、TP/PP は明示値を優先する。PP だけが
-2 GiB の KV safety margin を持つ。single と PP は明示 page 数をそのまま使い、
-TP だけが budget を超える page 数を拒否する。
+compile 済み必要量の大きい方を使い、TP は明示値を優先する。single は明示 page 数を
+そのまま使い、TP だけが budget を超える page 数を拒否する。
 
 ```cpp
 auto decision = shelf::runtime::plan_memory_budget(inputs, topology);
@@ -296,11 +281,9 @@ auto decision = shelf::runtime::plan_memory_budget(inputs, topology);
 `TpRankMemoryPlan` はこの型の別名であり、`required` / `left` / `prefix cache` の
 計算式を経路ごとに持たない。
 
-分散実行では `topology_capacity` が各 rank / stage の usable 容量を突き合わせ、共有できる
+分散実行では `topology_capacity` が各 rank の usable 容量を突き合わせ、共有できる
 容量を最小値として返す。usable tokens が物理 pages（sink page を除く）と一致しない member は
-`invalid_state` で拒否する。PP の後続 stage は stage 0 の page 数を引き継ぎ、
-`check_inherited_pages` が自分の実 budget（safety margin を除く）に収まるか検証する。
-TP coordinator は `usable_kv_tokens()` で全 rank が共有できる容量を公開する。
+`invalid_state` で拒否する。TP coordinator は `usable_kv_tokens()` で全 rank が共有できる容量を公開する。
 
 auto で `required` が `available` を超えるときは、`runtime workspace` を
 KV と drafter を引いた残りへ縮小する。128 MiB を下回る場合は model load 前に
@@ -356,7 +339,6 @@ Cold 側の mmap 領域はここには含まれない。指定しない場合は
 は `--moe-host-experts` で VRAM から host へ移した冷たい routed expert の plane で、
 rank ごとの合計を出す。`prefix checkpoint` は prefix cache が保持する
 checkpoint の全 rank 分で、`MEMORY_PLAN host memory` の `total` はこれら全項目の合計である。
-pipeline parallel では `MEMORY_PLAN host memory pipeline=N` の見出しで stage ごとに出す。
 
 配置が VRAM 側の項目は `MEMORY_PLAN mode=auto` の表に含まれる。`target weights` は
 weight load 直後の arena 使用量なので、offload と一緒に作られる `expert_slot_map` や
@@ -455,8 +437,7 @@ Queued requestをadmissionする。`max_concurrent_requests > 1` でも全reques
 
 複数requestは同一`ContinuousBatcher`へ`submit`され、1回の`step()`で
 `ScheduledBatch`としてco-batchされる。requestごとにHIP streamやExecutorを作らない。
-`DeviceBatchContext::num_requests` が1 stepでco-batchされたrequest数である。debug時は
-`SHELF_BATCH_TRACE=1` でstderrへ `SHELF_BATCH_STEP requests=R tokens=T` を出す。
+`DeviceBatchContext::num_requests` が1 stepでco-batchされたrequest数である。
 
 注意: 通常decodeのlinear kernelはbatch行数に応じてconfigを選択する
 （`inference/execution/selectors/linear_selector.cpp`）。このためco-batchされたrequestのgreedy tokenは、

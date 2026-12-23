@@ -4,6 +4,7 @@ from typing_extensions import override
 import torch
 import numpy as np
 from ..model.config import Config
+from ..loader.mxfp4 import dequantize_mxfp4_matrix
 from . import Module
 from .embedding import dequantize_int8_w32_tensor
 from .quant import LinearFP16, LinearEXL3
@@ -205,12 +206,29 @@ class Linear(Module):
                     bias = None
                     scale = scale_inv = None
                 else:
-                    scale = self.config.stc.get_tensor(key + ".weight_scale", dev, transpose = self.transposed_load, optional = True, no_defer = True)
+                    scale = self.config.stc.get_tensor(key + ".weight_scale", dev, optional = True, no_defer = True)
                     scale_inv = self.config.stc.get_tensor(key + ".weight_scale_inv", dev, transpose = self.transposed_load, optional = True, no_defer = True)
                     assert scale is None or scale_inv is None
-                    no_defer = scale is not None or scale_inv is not None or self.weight_scale != 1.0
-                    weight = self.config.stc.get_tensor(key + ".weight", dev, float2half = True, transpose = self.transposed_load, pad_to = pad2, no_defer = no_defer)
-                    bias = self.config.stc.get_tensor(key + ".bias", dev, float2half = True, optional = True, pad_to = pad1, no_defer = no_defer)
+                    is_mxfp4 = (
+                        scale is not None
+                        and scale.dtype == torch.uint8
+                        and scale.dim() == 2
+                        and self.config.stc.is_mxfp4_weight(key)
+                    )
+                    if is_mxfp4:
+                        w_raw = self.config.stc.get_tensor(key + ".weight", dev, no_defer = True)
+                        weight = dequantize_mxfp4_matrix(w_raw, scale, out_dtype = torch.half)
+                        if self.transposed_load:
+                            weight = weight.T
+                        weight = weight.contiguous() if self.is_sliced else self.pad_out(weight.contiguous())
+                        bias = self.config.stc.get_tensor(key + ".bias", dev, float2half = True, optional = True, pad_to = pad1, no_defer = True)
+                        scale = None
+                    else:
+                        if scale is not None and self.transposed_load and scale.dim() == 2:
+                            scale = scale.T.contiguous()
+                        no_defer = scale is not None or scale_inv is not None or self.weight_scale != 1.0
+                        weight = self.config.stc.get_tensor(key + ".weight", dev, float2half = True, transpose = self.transposed_load, pad_to = pad2, no_defer = no_defer)
+                        bias = self.config.stc.get_tensor(key + ".bias", dev, float2half = True, optional = True, pad_to = pad1, no_defer = no_defer)
                 if scale is not None:
                     weight = self.apply_fp8_scales_(weight, scale)
                 elif scale_inv is not None:
@@ -629,7 +647,12 @@ class Linear(Module):
             params["capture"][self.qmap] = self.init_H_data(True)
 
         params["capture"][self.qmap]["num_total"] += x.numel()
-        ext.count_inf_nan(x, params["capture"][self.qmap]["inf_nan"])
+        if x.is_cuda:
+            ext.count_inf_nan(x, params["capture"][self.qmap]["inf_nan"])
+        else:
+            inf_nan = params["capture"][self.qmap]["inf_nan"]
+            inf_nan[0] += torch.isinf(x).sum().to(device=inf_nan.device, dtype=inf_nan.dtype)
+            inf_nan[1] += torch.isnan(x).sum().to(device=inf_nan.device, dtype=inf_nan.dtype)
 
         if params["capture"][self.qmap]["first_key"] == self.key:
             rows = np.prod(x.shape[:-1])
@@ -640,7 +663,25 @@ class Linear(Module):
             # accumulation, and no diagonal damping can repair non-finite entries afterwards.
             # Drop the affected rows; the inf_nan counter above still reports them
             finite = torch.isfinite(x).all(dim = 1)
-            if not finite.all():
+            token_mask = params.get("token_mask")
+            if token_mask is not None:
+                m = token_mask.reshape(-1)
+                if m.shape[0] != rows:
+                    raise ValueError(f"{self.key} のマスク長 {m.numel()} と入力行数 {rows} が一致しません")
+                m = m.to(device=x.device)
+                if not torch.isfinite(m).all().item() or (m < 0).any().item():
+                    raise ValueError("マスクには非負の有限値が必要です")
+                valid = finite & (m > 0)
+                x = x[valid]
+                if not x.shape[0]:
+                    return
+                if m.is_floating_point():
+                    w = m[valid].float()
+                    x.mul_(w.sqrt().unsqueeze(1))
+                    rows = float(w.sum().item())
+                else:
+                    rows = x.shape[0]
+            elif not finite.all():
                 x = x[finite]
                 rows = x.shape[0]
 
@@ -703,12 +744,16 @@ class Linear(Module):
         if lora_input is not None:
             self.apply_lora(lora_input, x, params)
 
-        if self.pre_scale != 1.0:
-            x *= self.pre_scale
-        if self.softcap != 0.0:
-            ext.softcap(x, x, self.softcap)
-        if self.post_scale != 1.0:
-            x *= self.post_scale
+        if not params.get("head_raw_logits", False):
+            if self.pre_scale != 1.0:
+                x *= self.pre_scale
+            if self.softcap != 0.0:
+                if x.is_cuda:
+                    ext.softcap(x, x, self.softcap)
+                else:
+                    x = self.softcap * torch.tanh(x / self.softcap)
+            if self.post_scale != 1.0:
+                x *= self.post_scale
         return x
 
 

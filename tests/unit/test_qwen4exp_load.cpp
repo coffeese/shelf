@@ -1,11 +1,11 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/inference/execution/weight_slot_validation.h>
 #include <shelf/io/safetensors_reader.h>
-#include <shelf/models/common/qwen_backbone/weight_slot.h>
+#include <shelf/models/common/weight_slot.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/exp/model.h>
-#include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/models/qwen4/ple/table.h>
 #include <shelf/models/qwen4/exp/weights.h>
 
 #include <hip/hip_runtime.h>
@@ -98,12 +98,11 @@ void verify_expert_sample(const std::string& model_dir, const shelf::qwen4::exp:
     const auto& ffn0 = w.ffn[0];
     const auto& gate = ffn0.gate_experts;
     const auto& gate_host = ffn0.gate_experts_host;
-    const auto& range = ffn0.experts;
-    check(gate.experts + gate_host.experts == range.local_experts,
-          "MOE expert split covers the local expert range");
+    check(gate.experts + gate_host.experts == ffn0.num_experts,
+          "MOE expert split covers the expert count");
     if (w.expert_slot_map.ndim() != 0u) {
-        check(w.expert_slot_map.dim(1) == range.local_experts,
-              "MOE expert slot map matches the local expert range");
+        check(w.expert_slot_map.dim(1) == ffn0.num_experts,
+              "MOE expert slot map matches the expert count");
         check(w.expert_slot_map.dim(0) == w.layers.size(),
               "MOE expert slot map covers every layer");
     }
@@ -125,9 +124,9 @@ void verify_expert_sample(const std::string& model_dir, const shelf::qwen4::exp:
     }
     const std::uint64_t sample_bytes =
         std::min<std::uint64_t>(4096u, gate.codes_batch_stride_bytes);
-    const std::uint32_t first_expert = range.expert_begin;
-    const std::uint32_t last_vram_expert = range.expert_begin + gate.experts - 1u;
-    const std::uint32_t last_expert = range.expert_begin + range.local_experts - 1;
+    const std::uint32_t first_expert = 0u;
+    const std::uint32_t last_vram_expert = gate.experts - 1u;
+    const std::uint32_t last_expert = ffn0.num_experts - 1;
     const std::string first_name =
         "model.language_model.layers.0.mlp.experts." + std::to_string(first_expert) +
         ".gate_proj.trellis";
@@ -162,9 +161,9 @@ void verify_expert_sample(const std::string& model_dir, const shelf::qwen4::exp:
     }
 }
 
-void verify_ple(const shelf::qwen_backbone::PleTable& table,
+void verify_ple(const shelf::qwen4::PleTable& table,
                 const shelf::qwen4::Qwen4TextConfig& config) {
-    const auto expected_count = table.format() == shelf::qwen_backbone::PleTable::TableFormat::Ngram
+    const auto expected_count = table.format() == shelf::qwen4::PleTable::TableFormat::Ngram
         ? 320001446u : 320001536u;
     check(table.rows() == expected_count, "PLE row count matches the checkpoint layout");
     check(table.row_width() == 160u, "PLE row width is 160");
@@ -261,7 +260,7 @@ int main(int argc, char** argv) {
                  config.num_hidden_layers, config.hidden_size, config.ffn.num_experts,
                  config.ffn.num_experts_per_tok, config.hc_count, config.ple.layer_ids.size());
 
-    std::shared_ptr<const shelf::qwen_backbone::PleTable> ple;
+    std::shared_ptr<const shelf::qwen4::PleTable> ple;
     if (!skip_ple) {
         auto ple_result = shelf::qwen4::exp::Qwen4ExpModel::adopt({}, config, model_dir);
         if (!ple_result.ok()) {
@@ -286,11 +285,6 @@ int main(int argc, char** argv) {
         ranks[0] = single_rank;
         devices[0] = single_device >= 0 ? single_device : single_rank;
     }
-    std::uint32_t ep_size = 0u;
-    if (const char* ep_env = std::getenv("SHELF_QWEN4EXP_EP")) {
-        ep_size = static_cast<std::uint32_t>(std::strtoul(ep_env, nullptr, 10));
-    }
-
     std::optional<shelf::gpu::GpuArena> arenas[2];
     hipStream_t streams[2] = {nullptr, nullptr};
     for (int index = 0; index < rank_count; ++index) {
@@ -311,18 +305,8 @@ int main(int argc, char** argv) {
     for (int index = 0; index < rank_count; ++index) {
         const std::uint32_t rank = static_cast<std::uint32_t>(ranks[index]);
         shelf::qwen4::exp::Qwen4ExpLoadOptions options;
-        if (ep_size > 1u) {
-            options.tp_size = 1;
-            options.tp_rank = 0;
-            options.ep_size = ep_size;
-            options.ep_rank = rank;
-            options.ep_enabled = true;
-            options.backbone_tp_size = ep_size;
-            options.backbone_tp_rank = rank;
-        } else {
-            options.tp_size = 2;
-            options.tp_rank = rank;
-        }
+        options.tp_size = 2;
+        options.tp_rank = rank;
         if (const char* host_experts = std::getenv("SHELF_MOE_HOST_EXPERTS")) {
             options.moe_host_experts =
                 static_cast<std::uint32_t>(std::strtoul(host_experts, nullptr, 10));
@@ -346,17 +330,14 @@ int main(int argc, char** argv) {
                      rank, static_cast<double>(weights.resident_bytes()) / 1073741824.0,
                      static_cast<double>(arenas[index]->used()) / 1073741824.0);
         verify_expert_sample(model_dir, weights, rank, streams[index]);
-        auto validation = ep_size > 1u
-            ? shelf::qwen4::exp::validate_qwen4exp_rank(weights, config, ep_size, rank,
-                                                      ep_size, rank, 1u)
-            : shelf::qwen4::exp::validate_qwen4exp_rank(weights, config, 2, rank);
+        auto validation = shelf::qwen4::exp::validate_qwen4exp_rank(weights, config, 2, rank);
         check(validation.ok(), "rank weight invariants");
-        const auto expert_slot = shelf::qwen_backbone::make_weight_slot(
+        const auto expert_slot = shelf::models::make_weight_slot(
             weights.ffn[0].gate_experts);
         check(shelf::execution::validate_host_weight_slot(expert_slot, 0u).ok(),
               "EXL3 expert plane forms a rank-3 weight slot");
         if (weights.ffn[0].gate_experts_host.experts != 0u) {
-            const auto host_expert_slot = shelf::qwen_backbone::make_weight_slot(
+            const auto host_expert_slot = shelf::models::make_weight_slot(
                 weights.ffn[0].gate_experts_host);
             const auto host_validation =
                 shelf::execution::validate_host_weight_slot(host_expert_slot, 0u);

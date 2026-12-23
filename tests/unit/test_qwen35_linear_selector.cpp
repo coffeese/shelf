@@ -1,4 +1,5 @@
 #include <shelf/inference/execution/selectors/linear_selector.h>
+#include <shelf/kernels/optimized/linear/bf16.h>
 
 #include <cstdio>
 #include <optional>
@@ -195,6 +196,22 @@ void test_bf16() {
           "bf16 default geometry -> Wmma");
 }
 
+void test_bf16_wmma_tail_grid() {
+    const uint32_t rows_list[] = {512u, 513u, 520u, 529u, 545u, 575u, 576u, 577u, 1023u};
+    const uint32_t expected_grid_y[] = {8u, 9u, 9u, 9u, 9u, 9u, 9u, 10u, 16u};
+    for (uint32_t i = 0; i < 9u; ++i) {
+        const uint32_t rows = rows_list[i];
+        char label[128];
+        std::snprintf(label, sizeof(label), "bf16 wide tail rows=%u grid_y=%u", rows,
+                      expected_grid_y[i]);
+        const auto cfg = sel_bf16(rows, 512, 16, 16, true, true, false);
+        check(cfg.has_value() && cfg->id == Bf16GemmConfigId::WmmaWide &&
+                  shelf::kernel::bf16_wmma_grid_y(
+                      rows, shelf::kernel::kBf16WmmaWideRowTiles) == expected_grid_y[i],
+              label);
+    }
+}
+
 void test_fp8() {
     check(!sel_fp8(100, 999, 8888, 8896).has_value(),
           "fp8 unknown geometry -> no config");
@@ -345,8 +362,6 @@ void test_qsa_indexer_shapes() {
 }
 
 void test_moe_tp2_shapes() {
-    // Qwen3.6-35B-A3B MoE at tp_size 2: the rank-local backbone widths. The routed expert
-    // plane splits along the expert axis, so its grouped widths are unchanged.
     using shelf::execution::linear_shape_supported;
     using shelf::execution::LinearComputeFamily;
     check(linear_shape_supported(LinearComputeFamily::Bf16, 2048u, 2048u),
@@ -454,6 +469,7 @@ void test_qwen4_35b_hyper_shapes() {
 
 int main() {
     test_bf16();
+    test_bf16_wmma_tail_grid();
     test_fp8();
     test_mxfp4();
     test_9b_shapes();

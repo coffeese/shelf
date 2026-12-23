@@ -1,7 +1,7 @@
 #pragma once
 #include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/core/status.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <shelf/kernels/optimized/kv_append.h>
 #include <shelf/kernels/kv_types.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
@@ -38,15 +38,24 @@ struct KvAppendResolvedArgs {
 };
 
 Result<KvAppendResolvedArgs>
-resolve_kv_append_args(
-    const ::shelf::runtime::Program& program,
-    size_t dispatch_index,
+resolve_kv_append_args_direct(
+    uint32_t layer,
+    const bf16_t* k_input,
+    uint32_t k_row_stride,
+    const bf16_t* v_input,
+    uint32_t v_row_stride,
+    uint32_t features,
+    uint32_t head_dim,
     const HostExecutionContext& ctx);
 
-Result<OptimizedLaunchResult>
-try_launch_kv_append(
-    const ::shelf::runtime::Program& program,
-    size_t dispatch_index,
+Status direct_kv_append(
+    uint32_t layer,
+    const bf16_t* k_input,
+    uint32_t k_row_stride,
+    const bf16_t* v_input,
+    uint32_t v_row_stride,
+    uint32_t features,
+    uint32_t head_dim,
     HostExecutionContext& ctx,
     hipStream_t stream);
 

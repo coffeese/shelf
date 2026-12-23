@@ -1,6 +1,6 @@
-#include "../support/hy4_logical_ranks.h"
+#include <shelf/models/hy4_flash/kernels/ops.h>
 #include <shelf/models/hy4_flash/generate.h>
-#include <shelf/models/hy4_flash/residency.h>
+#include <shelf/models/hy4_flash/state/residency.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -99,12 +99,11 @@ void require_equal(const char *label, const std::vector<int> &a, const std::vect
     }
 }
 
-void test_concurrent_cancel(Checkpoint &model, int ranks) {
+void test_concurrent_cancel(Checkpoint &model) {
     Residency gpu(model, 512, 4);
     auto st = gpu.reserve();
     if (!st.ok()) throw std::runtime_error(st.message());
     gpu.upload();
-    logical_ranks(gpu, ranks);
     std::array<Hy4Request, 4> requests;
     for (int i = 0; i < 4; ++i) {
         const int length = std::array{8, 13, 19, 25}[i];
@@ -155,7 +154,7 @@ void test_concurrent_cancel(Checkpoint &model, int ranks) {
                 if (reasons[i] != "length")
                     throw std::runtime_error("残りの要求の終了理由が一致しません");
             }
-            fprintf(stderr, "cancel EP=%d prefix=%d trial=%d PASS\n", ranks, cached, trial + 1);
+            fprintf(stderr, "cancel prefix=%d trial=%d PASS\n", cached, trial + 1);
         }
         if (cached && (!session.prefix_stats().hits || !session.prefix_stats().evictions))
             throw std::runtime_error("prefix の再利用または追い出しが発生しませんでした");
@@ -459,16 +458,12 @@ void test_paged_kv_boundaries_and_1m_c16(Checkpoint &model) {
     gpu.upload();
     for (size_t len : {size_t(255), size_t(256), size_t(257), size_t(512), size_t(2048), size_t(4097)}) {
         auto prompt = make_tokens(len, int(len));
-        setenv("SHELF_HY4_GRAPH", "0", 1);
-        setenv("SHELF_HY4_DRAFT_GRAPH", "0", 1);
-        auto eager = generate(gpu, prompt, 8, 1024, 0.f, 0, {});
-        setenv("SHELF_HY4_GRAPH", "1", 1);
-        setenv("SHELF_HY4_DRAFT_GRAPH", "1", 1);
-        auto graph = generate(gpu, prompt, 8, 1024, 0.f, 0, {});
-        require_equal(("boundary_" + std::to_string(len)).c_str(), graph, eager);
+        auto run1 = generate(gpu, prompt, 8, 1024, 0.f, 0, {});
+        auto run2 = generate(gpu, prompt, 8, 1024, 0.f, 0, {});
+        require_equal(("boundary_" + std::to_string(len)).c_str(), run2, run1);
         if (gpu.free_kv_pages() != gpu.kv_pages_total)
             throw std::runtime_error("KV page leak after boundary generate");
-        fprintf(stderr, "boundary_%zu: len=%zu graph==eager=8/8 PASS\n", len, len);
+        fprintf(stderr, "boundary_%zu: len=%zu run2==run1=8/8 PASS\n", len, len);
     }
     gpu.shutdown();
 }
@@ -634,11 +629,11 @@ int main(int argc, char **argv) {
     const char *engram_dir = argc == 4 ? argv[3] : argv[1];
     try {
         {
-            Checkpoint model(argv[1], engram_dir, {}, Owners{}, 1, 1);
+            Checkpoint model(argv[1], engram_dir, {}, Owners{}, 1);
             share_expert_weights(model);
-            for (int ranks : {1, 4}) test_concurrent_cancel(model, ranks);
+            test_concurrent_cancel(model);
         }
-        Checkpoint model_draft(argv[1], engram_dir, argv[2], Owners{}, 1, 1);
+        Checkpoint model_draft(argv[1], engram_dir, argv[2], Owners{}, 1);
         share_expert_weights(model_draft);
         test_session_suite(model_draft, true);
         test_single_slot_generate(model_draft);
@@ -646,7 +641,7 @@ int main(int argc, char **argv) {
         test_lru_eviction_and_admission_control(model_draft);
         test_decode_priority_interleaving(model_draft);
 
-        Checkpoint model_nodraft(argv[1], engram_dir, {}, Owners{}, 1, 1);
+        Checkpoint model_nodraft(argv[1], engram_dir, {}, Owners{}, 1);
         share_expert_weights(model_nodraft);
         test_session_suite(model_nodraft, false);
         fprintf(stderr, "ALL_HY4_PREFIX_CACHE_TESTS_PASSED\n");

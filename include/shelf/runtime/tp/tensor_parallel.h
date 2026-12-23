@@ -4,18 +4,18 @@
 
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
-#include <shelf/runtime/parallel/parallel_topology.h>
+#include <shelf/runtime/tp/parallel_topology.h>
 #include <shelf/runtime/tp/tp_rank_model.h>
 #include <shelf/weights/model_load_options.h>
-#include <shelf/runtime/dflash2_config.h>
-#include <shelf/runtime/parallel/tensor_parallel_context.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
+#include <shelf/runtime/tp/tensor_parallel_context.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/local_runtime.h>
 #include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
-#include <shelf/runtime/dflash2_reserve.h>
-#include <shelf/runtime/dflash2_spec_config.h>
+#include <shelf/runtime/dflash2/dflash2_reserve.h>
+#include <shelf/runtime/dflash2/dflash2_spec_config.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/runtime/tp/tp_barrier_group.h>
 #include <shelf/runtime/tp/tp_transports.h>
@@ -85,12 +85,6 @@ struct TpRankRuntimeConfig {
     MtpBatchReserveFn mtp_reserve;
     std::uint32_t tp_size = 1;
     std::uint32_t tp_rank = 0;
-    std::uint32_t ep_size = 1;
-    std::uint32_t ep_rank = 0;
-    std::uint32_t backbone_tp_size = 0;
-    std::uint32_t backbone_tp_rank = 0;
-    bool ep_enabled = false;
-    ExpertPartitionMode expert_partition = ExpertPartitionMode::Replicated;
     int device_id = 0;
     std::uint32_t max_batch_rows = 0;
     std::uint32_t max_scheduled_requests = 0;
@@ -98,7 +92,6 @@ struct TpRankRuntimeConfig {
     std::uint32_t max_seq_len = 16;
     bool allow_auto_shrink_context = false;
     std::uint32_t page_tokens = 16;
-    std::uint32_t pipeline_hidden_width = 0;
     KVCacheDType kv_cache_dtype = KVCacheDType::BF16;
     ::shelf::kernel::RotG4KVCacheFormat rotg4_kv_format{};
     gpu::GpuArena* arena = nullptr;
@@ -111,6 +104,10 @@ struct TpRankRuntimeConfig {
     const DFlash2Config* drafter_config = nullptr;
     std::size_t drafter_weights_bytes = 0;
     std::uint32_t drafter_drafts = 0;
+    std::uint32_t drafter_copy_drafts = 0;
+    bool drafter_tree = false;
+    std::uint32_t drafter_tree_extra = 0;
+    std::uint32_t drafter_tree_budget = 0;
     std::uint32_t drafter_sessions = 0;
     std::uint32_t drafter_prefill_rows = 0;
     bool require_exact_logits = false;
@@ -127,11 +124,12 @@ struct TpRankRuntimeConfig {
     std::uint32_t target_hidden_tap_count = 0;
     std::uint32_t tp_combine_f32 = 0;
     bool emit_normed_token_hidden = false;
+    bool enable_vision = false;
+    std::size_t vision_reserve_bytes = 0u;
     ::shelf::runtime::EffectiveRopeProfile rope_profile;
     ::shelf::weights::ModelLoadOptions load_options;
     bool load_mtp_layers = false;
     bool mtp_split = false;
-    ::shelf::runtime::PipelineStage pipeline_stage;
     MtpBatchReserveConfig mtp_batch;
 };
 
@@ -211,23 +209,16 @@ struct TpCoordinatorConfig {
     TpRankModelPrefetch prefetch_rank_model = nullptr;
     TpRankModelRelease release_rank_model = nullptr;
     std::vector<int> devices;
-    // The mesh inside one pipeline stage: expert_parallel groups of tensor_parallel ranks.
-    // tensor_parallel == 0 uses the whole device list as one TP group (EP=1).
-    std::uint32_t pipeline_rank = 0;
     std::uint32_t tensor_parallel = 0;
-    std::uint32_t expert_parallel = 1;
-    std::uint32_t backbone_tp_size = 0;
     std::uint32_t max_batch_rows = 0;
     std::uint32_t max_scheduled_requests = 0;
     std::uint32_t max_scheduled_output_rows = 0;
     std::uint32_t max_seq_len = 16;
     bool allow_auto_shrink_context = false;
     std::uint32_t page_tokens = 16;
-    std::uint32_t pipeline_hidden_width = 0;
     KVCacheDType kv_cache_dtype = KVCacheDType::BF16;
     ::shelf::kernel::RotG4KVCacheFormat rotg4_kv_format{};
     gpu::GpuMemoryManager* memory = nullptr;
-    HostKVMemoryBudget* pipeline_host_budget = nullptr;
     std::size_t working_set_reserve_bytes = 0;
     std::uint32_t kv_pool_pages = 0;
     std::uint32_t kv_vram_tokens = state::kv_vram_tokens_override();
@@ -236,6 +227,10 @@ struct TpCoordinatorConfig {
     const DFlash2Config* drafter_config = nullptr;
     std::size_t drafter_weights_bytes = 0;
     std::uint32_t drafter_drafts = 0;
+    std::uint32_t drafter_copy_drafts = 0;
+    bool drafter_tree = false;
+    std::uint32_t drafter_tree_extra = 0;
+    std::uint32_t drafter_tree_budget = 0;
     std::uint32_t drafter_sessions = 0;
     std::uint32_t drafter_prefill_rows = 0;
     bool require_exact_logits = false;
@@ -253,11 +248,12 @@ struct TpCoordinatorConfig {
     std::uint32_t tp_combine_f32 = 0;
     TpCombineBackend combine_backend = TpCombineBackend::Event;
     bool emit_normed_token_hidden = false;
+    bool enable_vision = false;
+    std::size_t vision_reserve_bytes = 0u;
     ::shelf::runtime::EffectiveRopeProfile rope_profile;
     ::shelf::weights::ModelLoadOptions load_options;
     bool load_mtp_layers = false;
     bool mtp_split = false;
-    ::shelf::runtime::PipelineStage pipeline_stage;
     MtpBatchReserveConfig mtp_batch;
 };
 
@@ -340,12 +336,6 @@ private:
 
     std::optional<ParallelTopology> topology_;
     std::vector<ReduceGroup> tp_groups_;
-    // One EP group per TP lane: a TP rank keeps its lane and only its EP coordinate
-    // varies. Every rank reaches an EP barrier exactly once per collective.
-    std::vector<ReduceGroup> ep_groups_;
-    bool explicit_ep_ = false;
-    bool axes_overlap_ = false;
-    std::uint32_t backbone_tp_size_ = 0;
     std::vector<std::unique_ptr<Worker>> workers_;
     std::vector<MirrorRankPools> mirror_ranks_;
     SequenceMirrorMap mirrors_;

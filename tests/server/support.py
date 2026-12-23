@@ -230,7 +230,6 @@ class ComputeHarness:
                  model_path: Path | str | None = None,
                  working_set_reserve_gib: int | None = None,
                  tp: int = 1,
-                 ep: int = 1,
                  devices: str | None = None,
                  auto_arena: bool = False,
                  prefix_cache_enabled: bool = True,
@@ -241,7 +240,7 @@ class ComputeHarness:
                  max_num_batched_tokens: int | None = None,
                  prefill_chunk: int | None = None,
                  rope_factor: str | None = None,
-                 mtp: bool = False,
+                 mtp: bool | None = False,
                  mtp_drafts: int = 4,
                  mtp_window: int | None = None,
                  mtp_sink: int | None = None,
@@ -278,7 +277,6 @@ class ComputeHarness:
         self.model_path = Path(model_path) if model_path is not None else None
         self.working_set_reserve_gib = working_set_reserve_gib
         self.tp = tp
-        self.ep = ep
         self.devices = devices
         self.proc: subprocess.Popen | None = None
         self.stderr_lines: list[str] = []
@@ -292,9 +290,7 @@ class ComputeHarness:
         self.arena_gib = arena_gib
         if self.tp > 1 and not self.devices:
             raise Failure("devices is required when tp > 1")
-        if self.ep > 1 and not self.devices:
-            raise Failure("devices is required when ep > 1")
-        device_arg = self.devices if self.tp > 1 or self.ep > 1 else str(_test_device(self.device))
+        device_arg = self.devices if self.tp > 1 else str(_test_device(self.device))
         argv = [
             str(binary),
             "--model-dir", str(self.model_path or model_dir()),
@@ -312,12 +308,7 @@ class ComputeHarness:
         if checkpoints is None:
             checkpoints = _env_int("SHELF_TEST_PREFIX_CACHE_CHECKPOINTS")
         if checkpoints is not None:
-            argv += ["--prefix-cache-checkpoints", str(checkpoints)]
-        strategy = self.prefix_cache_strategy
-        if strategy is None:
-            strategy = os.environ.get("SHELF_TEST_PREFIX_CACHE_STRATEGY")
-        if strategy:
-            argv += ["--prefix-cache-strategy", strategy]
+            argv += ["--prefix-cache-max-entries", str(checkpoints)]
         policy = self.prefix_cache_policy
         if policy is None:
             policy = os.environ.get("SHELF_TEST_PREFIX_CACHE_POLICY")
@@ -339,8 +330,6 @@ class ComputeHarness:
             argv += ["--rope-factor", self.rope_factor]
         if self.tp > 1:
             argv += ["--tensor-parallel", str(self.tp)]
-        if self.ep > 1:
-            argv += ["--expert-parallel", str(self.ep)]
         reserve = _test_working_set_reserve_gib(self.working_set_reserve_gib)
         if reserve is not None:
             argv += ["--working-set-reserve-gib", str(reserve)]
@@ -349,17 +338,14 @@ class ComputeHarness:
                      "--dflash2-drafts", str(self.dflash2_drafts),
                      "--dflash2-tree-budget", str(self.dflash2_tree_budget)]
         if self.ngram_min_match is not None:
-            argv += ["--ngram", "--ngram-min-match", str(self.ngram_min_match)]
+            argv += ["--ngram"]
         if self.adaptive_dflash:
             argv += ["--dflash2-adaptive", "--dflash2-max-sessions", str(self.max_concurrent_requests)]
-        if self.mtp:
+        if self.mtp is True:
             argv += ["--mtp", "--mtp-drafts", str(self.mtp_drafts)]
-            if self.mtp_window:
-                argv += ["--mtp-window", str(self.mtp_window),
-                         "--mtp-sink", str(self.mtp_sink)]
+        elif self.mtp is False:
+            argv.append("--no-mtp")
         env = dict(os.environ)
-        if self.batch_trace:
-            env["SHELF_BATCH_TRACE"] = "1"
         if self.graph_debug:
             env["SHELF_GRAPH_DEBUG"] = "1"
         self.proc = subprocess.Popen(
@@ -672,6 +658,8 @@ def cli_generated_ids(messages: list[dict], max_new_tokens: int,
         "--input-ids-file", "/dev/stdin",
         "--max-new-tokens", str(max_new_tokens),
         "--max-seq-len", "512",
+        "--kv-cache-dtype", "bf16",
+        "--no-mtp",
         "--arena-gib", str(test_arena_gib(24)),
         "--device", str(device),
         "--temperature", "0",

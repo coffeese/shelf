@@ -1,6 +1,7 @@
 #include "kv_tier_common.h"
 
 #include <shelf/core/memory/arena.h>
+#include <shelf/core/memory/auto_arena_budget.h>
 #include <shelf/engine/compute_session.h>
 #include <shelf/engine/serve.h>
 #include <shelf/inference/state/paged_kv_pool.h>
@@ -39,7 +40,7 @@ using shelf::runtime::KvTierAdapter;
 using shelf::runtime::KvTierAdapterConfig;
 using shelf::runtime::KvTierStats;
 using shelf::runtime::RequestState;
-using shelf::runtime::SamplingConfig;
+using shelf::scheduling::SamplingConfig;
 
 constexpr uint32_t kPageTokens = 16u;
 
@@ -122,8 +123,6 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
     req.model_dir = opts.model_dir;
     req.max_seq_len = max_seq_len;
     req.tensor_parallel = 1u;
-    req.expert_parallel = 1u;
-    req.pipeline_parallel = 1u;
     req.mtp = opts.mtp;
     req.mtp_drafts = opts.mtp_drafts;
     auto resolved_res = shelf::models::resolve_model_options(req);
@@ -162,9 +161,12 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
     cfg.mtp_serve = opts.mtp;
     if (opts.mtp) {
         cfg.mtp_drafts = resolved.mtp_drafts;
+        cfg.mtp_drafts_explicit = opts.mtp_drafts != 0u;
         resolved_mtp_drafts = cfg.mtp_drafts;
         const uint32_t verify_rows = cfg.mtp_drafts + 1u;
-        const uint32_t batch_rows = std::max<uint32_t>(cfg.max_concurrent_requests * verify_rows, 1u);
+        const uint32_t batch_rows = std::max<uint32_t>(
+            cfg.max_concurrent_requests * verify_rows,
+            cfg.mtp_verify_extra_drafts() + 1u);
         if (cfg.max_num_batched_tokens < batch_rows) cfg.max_num_batched_tokens = batch_rows;
         cfg.max_scheduled_output_rows = batch_rows;
     }
@@ -220,7 +222,7 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
     if (opts.mtp) {
         ServeConfig scfg;
         scfg.mtp_enabled = true;
-        scfg.mtp_drafts = cfg.mtp_drafts;
+        scfg.mtp_drafts = opts.mtp_drafts;
         auto ctrl_res = ServeController::create(*sess, scfg);
         if (!ctrl_res.ok()) {
             std::fprintf(stderr, "[multi-turn] ServeController::create failed: %s\n",
@@ -697,10 +699,12 @@ bool run_single_mode(const MultiTurnBenchOptions& opts,
         return false;
     }
     const auto pool_after = sess->pool_usage();
-    if (pool_after.kv_used_pages != 0u || pool_after.sequence_used_slots != 0u) {
+    if (pool_after.kv_used_pages != 0u || pool_after.sequence_used_slots != 0u ||
+        pool_after.gdn_used_slots != 0u) {
         std::fprintf(stderr,
-                     "[multi-turn] [%s] resource leak detected: kv_used_pages=%u seq_slots=%u\n",
-                     mode.c_str(), pool_after.kv_used_pages, pool_after.sequence_used_slots);
+                     "[multi-turn] [%s] resource leak detected: kv_used_pages=%u seq_slots=%u gdn_slots=%u\n",
+                     mode.c_str(), pool_after.kv_used_pages, pool_after.sequence_used_slots,
+                     pool_after.gdn_used_slots);
         (void)cleanup_mode();
         return false;
     }
@@ -867,12 +871,12 @@ int run_multi_turn(int argc, char** argv) {
                      hipGetErrorString(mem_err));
         return 1;
     }
-    const std::size_t margin = 820ull * 1024ull * 1024ull;
-    const std::size_t arena_bytes = free_bytes > margin ? free_bytes - margin : free_bytes / 2u;
-    if (arena_bytes == 0u) {
-        std::fprintf(stderr, "error: no VRAM available for arena\n");
+    auto cap_res = shelf::gpu::compute_auto_arena_capacity(free_bytes);
+    if (!cap_res.ok()) {
+        std::fprintf(stderr, "error: %s\n", cap_res.status().message().c_str());
         return 1;
     }
+    const std::size_t arena_bytes = cap_res.value();
 
     hipStream_t stream = nullptr;
     const hipError_t st_err = hipStreamCreate(&stream);

@@ -2,15 +2,16 @@
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/kernels/optimized/linear/mxfp4.h>
 #include <shelf/kernels/optimized/activation_quantize.h>
-#include <shelf/runtime/program/linear_quant_contract.h>
+#include <shelf/runtime/execution/linear_quant_contract.h>
+#include <shelf/quantization/codec/e2m1_detail.h>
 #include <shelf/quantization/codec/e4m3.h>
 #include <shelf/quantization/fp8/fp8_frag.h>
 #include <shelf/quantization/mxfp4/mxfp4.h>
 #include <shelf/quantization/mxfp4/mxfp4_native.h>
-#include <shelf/runtime/graph/value_type.h>
-#include <shelf/runtime/program/device_program.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/kernels/types/value_type.h>
+#include <shelf/runtime/execution/dispatch_view.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
+#include <shelf/runtime/execution/dispatch_view.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -30,6 +31,25 @@ static float bf16_to_f32(shelf::bf16_t value) {
     float out = 0.0f;
     std::memcpy(&out, &bits, sizeof(out));
     return out;
+}
+
+struct E8m0Probe {
+    uint32_t peak_bits;
+    int32_t exponent;
+    uint32_t inverse_bits;
+    uint32_t power_bits;
+    float zero_product;
+};
+
+__global__ void probe_e8m0_boundary_kernel(E8m0Probe* probes) {
+    using namespace shelf::quantization::codec::device;
+    E8m0Probe& probe = probes[threadIdx.x];
+    const int32_t e = e8m0_exponent_for_peak(__uint_as_float(probe.peak_bits));
+    const float inv = pow2_f32(-e);
+    probe.power_bits = __float_as_uint(pow2_f32(probe.exponent));
+    probe.exponent = e;
+    probe.inverse_bits = __float_as_uint(inv);
+    probe.zero_product = 0.0f * inv;
 }
 
 static int g_fail = 0;
@@ -640,6 +660,88 @@ int main() {
         const float* scales = reinterpret_cast<const float*>(ref_ws.data() + layout.scales_offset);
         std::printf("mxfp4 rowref: scale[0]=%.6g scale[1]=%.6g\n", scales[0], scales[1]);
         check(scales[1] == 0.0f, "only the row reference column of the scale plane is used");
+    }
+
+    {
+        const uint32_t peaks[] = {
+            0u, 0x80000000u, 0x00400000u, 0x007fffffu, 0x00800000u, 0x01000000u,
+            0x03e00000u, 0x043fffffu, 0x04600000u, 0x04600001u, 0x04800000u,
+            0x3f800000u, 0x3fe00000u, 0x3fe00001u, 0x7f7fffffu, 0x7f800000u,
+            0x7fc00000u, 0xff800000u, 0xbf800000u,
+        };
+        constexpr int32_t expected[] = {
+            -127, -127, -127, -127, -127, -127, -127, -127, -127, -126, -126,
+            -8, -8, -7, 120, -127, -127, -127, -127,
+        };
+        constexpr int32_t powers[] = {INT32_MIN, -128, -127, -126, 0, 126, 127, 128, INT32_MAX};
+        constexpr uint32_t n = sizeof(peaks) / sizeof(peaks[0]);
+        static_assert(n == sizeof(expected) / sizeof(expected[0]));
+        E8m0Probe probes[n]{};
+        for (uint32_t i = 0; i < n; ++i) {
+            probes[i].peak_bits = peaks[i];
+            probes[i].exponent = powers[i % (sizeof(powers) / sizeof(powers[0]))];
+        }
+        E8m0Probe* device_probes = nullptr;
+        if (hip_ok(hipMalloc(&device_probes, sizeof(probes)), "malloc boundary probes")) {
+            hip_ok(hipMemcpy(device_probes, probes, sizeof(probes), hipMemcpyHostToDevice), "h2d probes");
+            hipLaunchKernelGGL(probe_e8m0_boundary_kernel, dim3(1), dim3(n), 0, stream, device_probes);
+            hip_ok(hipGetLastError(), "launch boundary probes");
+            hip_ok(hipStreamSynchronize(stream), "sync boundary probes");
+            hip_ok(hipMemcpy(probes, device_probes, sizeof(probes), hipMemcpyDeviceToHost), "d2h probes");
+            hip_ok(hipFree(device_probes), "free boundary probes");
+            for (uint32_t i = 0; i < n; ++i) {
+                const auto& v = probes[i];
+                const int32_t input = powers[i % (sizeof(powers) / sizeof(powers[0]))];
+                const uint32_t power = input <= -127 ? 0x00400000u :
+                    static_cast<uint32_t>(std::min(input, 127) + 127) << 23;
+                check(v.exponent == expected[i] && v.zero_product == 0.0f &&
+                      v.inverse_bits == (static_cast<uint32_t>(127 - expected[i]) << 23) &&
+                      v.power_bits == power, "E8M0 boundary probe " + std::to_string(i));
+            }
+        }
+
+        constexpr uint32_t kTinyRows = 16u;
+        std::vector<shelf::bf16_t> tiny_in(static_cast<std::size_t>(kTokens) * kCols, shelf::bf16_t{0});
+        const uint16_t tiny_bf16[4] = {0x0080u, 0x0100u, 0x0380u, 0x0440u};
+        for (uint32_t r = 0; r < kTinyRows; ++r) {
+            for (uint32_t g = 0; g < kCols / 128u; ++g) {
+                tiny_in[static_cast<std::size_t>(r) * kCols + g * 128u] =
+                    shelf::bf16_t{tiny_bf16[(r + g) & 3u]};
+            }
+        }
+        hip_ok(hipMemcpy(d.in, tiny_in.data(), tiny_in.size() * sizeof(shelf::bf16_t),
+                         hipMemcpyHostToDevice), "h2d tiny input");
+        rt::DeviceBatchContext tiny_ctx{};
+        tiny_ctx.actual_rows = kTinyRows;
+        hip_ok(hipMemcpy(d.ctx, &tiny_ctx, sizeof(tiny_ctx), hipMemcpyHostToDevice), "h2d tiny ctx");
+        check(hip_ok(make_rowref_plane(kTinyRows), "optimized tiny-normal producer"),
+              "optimized rowref quantizer completes on tiny-normal inputs");
+        std::vector<uint8_t> opt_tiny(layout.total_bytes, 0u);
+        hip_ok(hipMemcpy(opt_tiny.data(), d.ws, opt_tiny.size(), hipMemcpyDeviceToHost), "d2h opt tiny");
+        check(run_dispatch(d, quantize, stream) == 0u,
+              "reference rowref quantizer completes on tiny-normal inputs");
+        std::vector<uint8_t> ref_tiny(layout.total_bytes, 0u);
+        hip_ok(hipMemcpy(ref_tiny.data(), d.ws, ref_tiny.size(), hipMemcpyDeviceToHost), "d2h ref tiny");
+        std::size_t nan_codes = 0u;
+        std::size_t tiny_code_diff = 0u;
+        const std::size_t tiny_code_bytes =
+            static_cast<std::size_t>(kTinyRows) * layout.code_row_stride_bytes;
+        for (std::size_t i = layout.codes_offset; i < layout.codes_offset + tiny_code_bytes; ++i) {
+            if ((opt_tiny[i] & 0x7fu) == 0x7fu || (ref_tiny[i] & 0x7fu) == 0x7fu) ++nan_codes;
+            if (opt_tiny[i] != ref_tiny[i]) ++tiny_code_diff;
+        }
+        bool tiny_scales_ok = true;
+        for (uint32_t r = 0; r < kTinyRows; ++r) {
+            const std::size_t off = layout.scales_offset + r * layout.scale_row_stride_bytes;
+            uint32_t scale_bits = 0u;
+            std::memcpy(&scale_bits, opt_tiny.data() + off, sizeof(scale_bits));
+            if (scale_bits != 0x00400000u ||
+                std::memcmp(opt_tiny.data() + off, ref_tiny.data() + off, sizeof(scale_bits)) != 0)
+                tiny_scales_ok = false;
+        }
+        check(nan_codes == 0u, "tiny-normal rowref quantization produces zero E4M3 NaN codes");
+        check(tiny_code_diff == 0u && tiny_scales_ok,
+              "optimized and reference rowref quantizers agree bit-for-bit on tiny-normal inputs");
     }
 
     release(d);

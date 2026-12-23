@@ -8,8 +8,7 @@ ChatService owns the transformation chain and nothing else:
           -> token IDs
           -> AsyncComputeClient
           -> generated token IDs
-          -> GenerationRegionParser (reasoning / answer)
-          -> Qwen response parser (answer only)
+          -> モデルごとの応答解析（思考、本文、ツール呼び出し）
           -> internal assistant response
 
 HTTP concerns live in ``shelf_server.py``; wire encoding lives in
@@ -31,6 +30,8 @@ from typing import Any, AsyncIterator, Optional
 
 from shelf_chat import codec, reasoning
 
+from . import muse_glimmer as muse_codec
+from .vision_encoder import cleanup_mm_payload
 from .compute_client import (
     ComputeCancelled,
     ComputeError,
@@ -44,7 +45,7 @@ from .openai_protocol import (
     ChatServiceError,
     OpenAIProtocolError,
     PostThinkingSampling,
-    openai_messages_to_hf,
+    openai_messages_to_hf_multimodal_with_types,
     resolve_thinking_budget,
 )
 
@@ -52,6 +53,10 @@ _FINISH_REASON_MAP = {
     "stop": "stop",
     "length": "length",
 }
+
+
+class _PrepareCancelled(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -68,6 +73,9 @@ class PreparedChat:
     reasoning_open_token: int = -1
     post_thinking: Optional[PostThinkingSampling] = None
     prefix_cache_save_hint: int = 0
+    mm_payload_path: Optional[str] = None
+    mrope_delta: int = 0
+    channel_prefix: str = ""
 
 
 @dataclass(frozen=True)
@@ -80,6 +88,7 @@ class AssistantResult:
     cached_tokens: Optional[int] = None
     reasoning_content: str = ""
     reasoning_tokens: int = 0
+    stop_sequence: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +117,7 @@ class StreamDone:
     cached_tokens: Optional[int] = None
     speculative_stats: Optional[dict] = None
     reasoning_tokens: int = 0
+    stop_sequence: Optional[str] = None
 
 
 def _cached_tokens(done: dict) -> Optional[int]:
@@ -162,14 +172,24 @@ class ChatService:
                  supported_reasoning_efforts: Optional[tuple[str, ...]] = None,
                  reasoning_open_token: int = -1,
                  default_presence_penalty: float = 0.0,
+                 default_min_p: float = 0.0,
+                 default_temperature: float = 0.0,
+                 default_reasoning_effort: str = codec.DEFAULT_REASONING_EFFORT,
                  default_reasoning_budget_tokens: int = 0,
                  default_answer_reserve_tokens: int = DEFAULT_ANSWER_RESERVE_TOKENS,
                  default_reasoning_close_mode: str = DEFAULT_REASONING_CLOSE_MODE,
-                 reasoning_soft_close_tokens: tuple[int, ...] | None = None):
+                 reasoning_soft_close_tokens: tuple[int, ...] | None = None,
+                 vision_encoder: Any = None,
+                 muse_glimmer: bool | None = None):
         self._processor = processor
+        self._muse_glimmer = (muse_codec.is_muse_glimmer_processor(processor)
+                              if muse_glimmer is None else bool(muse_glimmer))
+        tokenizer = getattr(processor, "tokenizer", processor)
+        self._tekken = tokenizer if getattr(tokenizer, "_shelf_mistral5", False) else None
         self._prompt_processor = processor if prompt_processor is None else prompt_processor
         if codec.supports_parallel_prepare(self._prompt_processor):
-            if not getattr(self._prompt_processor, "_shelf_hy4", False):
+            if (not getattr(self._prompt_processor, "_shelf_hy4", False)
+                    and not self._muse_glimmer):
                 codec.reasoning_capability(self._prompt_processor)
             self._prepare_lock = threading.BoundedSemaphore(_PREPARE_CONCURRENCY)
         else:
@@ -185,25 +205,34 @@ class ChatService:
         self._reasoning_close_token = reasoning_close_token
         self._supports_reasoning = bool(supports_reasoning)
         self._default_presence_penalty = float(default_presence_penalty)
+        self._default_min_p = float(default_min_p)
+        self._default_temperature = float(default_temperature)
+        self._default_reasoning_effort = str(default_reasoning_effort)
         self._default_reasoning_budget_tokens = int(default_reasoning_budget_tokens)
         self._default_answer_reserve_tokens = int(default_answer_reserve_tokens)
         self._default_reasoning_close_mode = str(default_reasoning_close_mode)
-        if reasoning_soft_close_tokens is None and reasoning_close_token >= 0:
+        if (reasoning_soft_close_tokens is None and reasoning_close_token >= 0
+                and not self._muse_glimmer):
             reasoning_soft_close_tokens = codec.reasoning_soft_close_ids(self._prompt_processor)
         self._reasoning_soft_close_tokens = tuple(reasoning_soft_close_tokens or ())
         self._supported_reasoning_efforts = (
             tuple(supported_reasoning_efforts)
             if supported_reasoning_efforts is not None
-            else codec.REASONING_EFFORTS
+            else (muse_codec.REASONING_EFFORTS if self._muse_glimmer else codec.REASONING_EFFORTS)
         )
         from .structured_output import GrammarFactory
         self._grammar_factory = GrammarFactory(self._prompt_processor, vocab_size)
+        self._vision_encoder = vision_encoder
         self._prefix_hint_lock = threading.Lock()
         self._prefix_hint_cache: OrderedDict[bytes, tuple[int, bytes]] = OrderedDict()
 
     @property
     def model_name(self) -> str:
         return self._model_name
+
+    @property
+    def muse_glimmer(self) -> bool:
+        return getattr(self, "_muse_glimmer", False)
 
     @property
     def inference_budget_tokens(self) -> int:
@@ -229,6 +258,18 @@ class ChatService:
     @property
     def default_presence_penalty(self) -> float:
         return self._default_presence_penalty
+
+    @property
+    def default_min_p(self) -> float:
+        return self._default_min_p
+
+    @property
+    def default_temperature(self) -> float:
+        return self._default_temperature
+
+    @property
+    def default_reasoning_effort(self) -> str:
+        return self._default_reasoning_effort
 
     @property
     def default_reasoning_budget_tokens(self) -> int:
@@ -265,11 +306,61 @@ class ChatService:
     def compute(self):
         return self._compute
 
+    @property
+    def vision_supported(self) -> bool:
+        if self._vision_encoder is None:
+            return False
+        caps = getattr(self._compute, "capabilities", None)
+        if caps is not None and hasattr(caps, "vision_supported"):
+            return bool(caps.vision_supported)
+        return True
+
     # ------------------------------------------------------------------ prepare
 
-    def prepare(self, request: ChatRequest) -> PreparedChat:
+    def prepare(
+        self,
+        request: ChatRequest,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        register_mm_path: Any = None,
+    ) -> PreparedChat:
+        if getattr(self, "_muse_glimmer", False):
+            with self._prepare_lock:
+                return self._prepare_muse_glimmer(
+                    request, cancel_event=cancel_event, register_mm_path=register_mm_path)
         with self._prepare_lock:
-            return self._prepare(request)
+            return self._prepare(
+                request,
+                cancel_event=cancel_event,
+                register_mm_path=register_mm_path,
+            )
+
+    async def prepare_async(self, request: ChatRequest) -> PreparedChat:
+        cancel_event = threading.Event()
+        created_paths: list[str] = []
+        lock = threading.Lock()
+
+        def register_path(path: str) -> None:
+            with lock:
+                if cancel_event.is_set():
+                    cleanup_mm_payload(path)
+                    raise _PrepareCancelled("request cancelled during prepare")
+                created_paths.append(path)
+
+        try:
+            return await asyncio.to_thread(
+                self.prepare,
+                request,
+                cancel_event=cancel_event,
+                register_mm_path=register_path,
+            )
+        except BaseException:
+            cancel_event.set()
+            with lock:
+                for p in created_paths:
+                    cleanup_mm_payload(p)
+                created_paths.clear()
+            raise
 
     def _compute_prefix_save_hint(
         self,
@@ -332,19 +423,39 @@ class ChatService:
                 self._prefix_hint_cache.popitem(last=False)
         return lcp
 
-    def _prepare(self, request: ChatRequest) -> PreparedChat:
-        messages = openai_messages_to_hf(request.messages)
+    def _prepare(
+        self,
+        request: ChatRequest,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        register_mm_path: Any = None,
+    ) -> PreparedChat:
+        messages, raw_images = openai_messages_to_hf_multimodal_with_types(request.messages)
 
+        tokenizer = getattr(self._prompt_processor, "tokenizer", self._prompt_processor)
+        mistral5 = getattr(tokenizer, "_shelf_mistral5", False)
         tools = request.tools if request.tool_choice != "none" else None
         strict_tools = bool(tools and any(t["function"].get("strict") for t in tools))
         choose_tool_name = request.tool_choice == "required" and len(tools or ()) > 1
-        grammar_tools = strict_tools or choose_tool_name
+        grammar_tools = strict_tools or (choose_tool_name and not mistral5)
         if request.ignore_eos and (request.response_schema is not None or grammar_tools):
             raise OpenAIProtocolError("ignore_eos is incompatible with structured output",
                                       param="ignore_eos", code="unsupported_parameter")
         if strict_tools and request.stop:
             raise OpenAIProtocolError("strict tools do not support stop", param="stop", code="unsupported_parameter")
-        tokenizer = getattr(self._prompt_processor, "tokenizer", self._prompt_processor)
+        if raw_images:
+            if not self.vision_supported:
+                raise OpenAIProtocolError(
+                    "image input is not supported for this server configuration",
+                    param="messages",
+                    code="unsupported_parameter",
+                )
+            if request.response_schema is not None or grammar_tools:
+                raise OpenAIProtocolError(
+                    "structured output grammar is not supported with image inputs",
+                    param="response_format" if request.response_schema is not None else "tools",
+                    code="unsupported_parameter",
+                )
         translation = type(tokenizer).__name__ == "Plamo3Tokenizer"
         if request.template_kwargs and not translation:
             raise OpenAIProtocolError(
@@ -411,22 +522,44 @@ class ChatService:
 
         tool_prefix = ""
         if request.tool_choice in ("required", "named") and not strict_tools:
-            tool_prefix = "<tool_call>\n<function="
+            tool_prefix = "[TOOL_CALLS]" if mistral5 else "<tool_call>\n<function="
             if not choose_tool_name:
                 name = request.forced_tool_name or tools[0]["function"]["name"]
-                tool_prefix += name + ">\n"
-            prefix = ("</think>\n\n" if request.enable_thinking else "") + tool_prefix
+                tool_prefix += name + ("[ARGS]" if mistral5 else ">\n")
+            close = "[/THINK]" if mistral5 else "</think>\n\n"
+            prefix = (close if request.enable_thinking else "") + tool_prefix
             prompt_ids += list(tokenizer.encode(prefix, add_special_tokens=False))
 
-        if len(prompt_ids) >= self._max_seq_len:
+        expanded_prompt_len = len(prompt_ids)
+        if raw_images:
+            try:
+                vision_plan = self._vision_encoder.inspect_images(raw_images)
+            except OpenAIProtocolError:
+                raise
+            except ValueError as exc:
+                raise OpenAIProtocolError(str(exc), param="messages") from exc
+            except Exception as exc:
+                raise ChatServiceError("vision inspection failed", code="compute_error") from exc
+            img_tok = self._vision_encoder.config.image_token_id
+            placeholder_count = sum(1 for tid in prompt_ids if int(tid) == img_tok)
+            if placeholder_count != len(vision_plan.tokens_per_image):
+                raise OpenAIProtocolError(
+                    f"prompt had {placeholder_count} image placeholders, expected {len(vision_plan.tokens_per_image)}",
+                    param="messages",
+                )
+            expanded_prompt_len = (
+                len(prompt_ids) - placeholder_count + sum(vision_plan.tokens_per_image)
+            )
+
+        if expanded_prompt_len >= self._max_seq_len:
             raise OpenAIProtocolError(
                 "context length exceeded",
                 param="messages",
             )
 
-        remaining = self._max_seq_len - len(prompt_ids)
+        remaining = self._max_seq_len - expanded_prompt_len
 
-        budget = self.inference_budget_for(len(prompt_ids))
+        budget = self.inference_budget_for(expanded_prompt_len)
         max_new_tokens = min(request.max_new_tokens, budget, remaining)
 
         effective_thinking = (
@@ -502,15 +635,46 @@ class ChatService:
                    if request.response_schema is not None else None)
         if grammar_tools:
             from .structured_output import tool_structural_tag
-            grammar = self._grammar_factory.create(
-                tool_structural_tag(tools, request.tool_choice, request.forced_tool_name,
-                                    prompt_prefix=tool_prefix), tools=True)
+            tag = (tokenizer.tool_grammar(tools, request.tool_choice, request.forced_tool_name)
+                   if mistral5 else tool_structural_tag(tools, request.tool_choice, request.forced_tool_name,
+                                                       prompt_prefix=tool_prefix))
+            grammar = self._grammar_factory.create(tag, tools=True)
         if grammar is not None:
             grammar.after_reasoning = effective_thinking
 
+        mm_payload_path: Optional[str] = None
+        mrope_delta = 0
+        if raw_images:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _PrepareCancelled("request cancelled before vision encode")
+            try:
+                encoded_vision = self._vision_encoder.encode_image_bytes(raw_images)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _PrepareCancelled("request cancelled before writing vision payload")
+                prompt_ids, mm_payload_path, mrope_delta = (
+                    self._vision_encoder.expand_prompt_and_write_payload(
+                        prompt_ids, encoded_vision
+                    )
+                )
+                if register_mm_path is not None and mm_payload_path is not None:
+                    register_mm_path(mm_payload_path)
+            except _PrepareCancelled:
+                cleanup_mm_payload(mm_payload_path)
+                raise
+            except OpenAIProtocolError:
+                cleanup_mm_payload(mm_payload_path)
+                raise
+            except ValueError as exc:
+                cleanup_mm_payload(mm_payload_path)
+                raise OpenAIProtocolError(str(exc), param="messages") from exc
+            except Exception as exc:
+                cleanup_mm_payload(mm_payload_path)
+                raise ChatServiceError("vision encoding failed", code="compute_error") from exc
+
         prefix_save_hint = 0
         caps = getattr(self._compute, "capabilities", None)
-        if (not getattr(tokenizer, "_shelf_hy4", False) and not translation
+        if (not mm_payload_path
+                and not getattr(tokenizer, "_shelf_hy4", False) and not translation
                 and getattr(caps, "prefix_cache", True)):
             prefix_save_hint = self._compute_prefix_save_hint(
                 messages, tools, request, template_kwargs, prompt_ids
@@ -529,38 +693,170 @@ class ChatService:
             grammar=grammar,
             post_thinking=effective_post_thinking,
             prefix_cache_save_hint=prefix_save_hint,
+            mm_payload_path=mm_payload_path,
+            mrope_delta=mrope_delta,
         )
+
+    def _prepare_muse_glimmer(self, request: ChatRequest, *,
+                              cancel_event: Optional[threading.Event] = None,
+                              register_mm_path: Any = None) -> PreparedChat:
+        messages, raw_images = openai_messages_to_hf_multimodal_with_types(request.messages)
+        if not request.enable_thinking or not request.preserve_thinking:
+            for message in messages:
+                if message.get("role") == "assistant":
+                    message.pop("reasoning_content", None)
+                    message.pop("reasoning", None)
+        tokenizer = getattr(self._prompt_processor, "tokenizer", self._prompt_processor)
+        tools = request.tools if request.tool_choice != "none" else None
+        functions = muse_codec.iter_function_tools(tools)
+        strict_tools = any(function.get("strict") for _, function in functions)
+        if request.ignore_eos and (request.response_schema is not None or request.tool_choice in ("required", "named")):
+            raise OpenAIProtocolError("ignore_eos is incompatible with structured or forced tools",
+                                      param="ignore_eos", code="unsupported_parameter")
+        if strict_tools and request.stop:
+            raise OpenAIProtocolError("strict tools do not support stop", param="stop", code="unsupported_parameter")
+        if raw_images:
+            if not self.vision_supported:
+                raise OpenAIProtocolError("image input is not supported for this server configuration",
+                                          param="messages", code="unsupported_parameter")
+            if request.response_schema is not None or strict_tools:
+                raise OpenAIProtocolError("structured output grammar is not supported with image inputs",
+                                          param="response_format" if request.response_schema is not None else "tools",
+                                          code="unsupported_parameter")
+        if request.template_kwargs:
+            raise OpenAIProtocolError("MuseGlimmer does not support translation template arguments",
+                                      param="chat_template_kwargs", code="unsupported_parameter")
+        if request.reasoning_budget_tokens is not None and request.reasoning_budget_tokens > 0:
+            raise OpenAIProtocolError("MuseGlimmer reasoning_budget_tokens is not supported; use reasoning_effort",
+                                      param="reasoning_budget_tokens", code="unsupported_parameter")
+        if request.post_thinking is not None:
+            raise OpenAIProtocolError("MuseGlimmer post_thinking is not supported",
+                                      param="post_thinking", code="unsupported_parameter")
+        if request.response_schema is not None and request.enable_thinking and self._supports_reasoning:
+            raise OpenAIProtocolError(
+                "MuseGlimmer structured output requires enable_thinking=false because multiple channels share one grammar",
+                param="response_format", code="unsupported_parameter")
+        template_kwargs = {}
+        if request.response_schema is not None:
+            response_format = request.response_format or {"type": "json_schema"}
+            template_kwargs["response_format"] = (
+                {"type": "json_object"} if response_format.get("type") == "json_object"
+                else {"type": "json_schema", "json_schema": {"schema": request.response_schema}}
+            )
+        try:
+            prompt_ids = muse_codec.prompt_ids(
+                self._prompt_processor, messages, tools=tools,
+                enable_thinking=request.enable_thinking,
+                reasoning_effort=request.reasoning_effort if request.enable_thinking else None,
+                preserve_thinking=request.preserve_thinking, template_kwargs=template_kwargs)
+        except OpenAIProtocolError:
+            raise
+        except Exception as exc:
+            raise OpenAIProtocolError(f"chat template failed: {exc}", param="messages") from exc
+        if any(int(token) == muse_codec.VIDEO_TOKEN_ID for token in prompt_ids):
+            raise OpenAIProtocolError("video input is not supported",
+                                      param="messages", code="unsupported_parameter")
+        tool_prefix = ""
+        channel_prefix = ""
+        if request.response_schema is not None:
+            channel_prefix = muse_codec.USER_CHANNEL_PREFIX
+        elif request.tool_choice in ("required", "named") and functions and (
+                request.forced_tool_name is not None or len(functions) == 1):
+            name = request.forced_tool_name or functions[0][0]
+            tool_prefix = muse_codec.forced_tool_prefix(name)
+        elif not tools and not request.enable_thinking:
+            channel_prefix = muse_codec.USER_CHANNEL_PREFIX
+        if tool_prefix or channel_prefix:
+            prompt_ids += muse_codec.encode_text(tokenizer, tool_prefix or channel_prefix)
+        effective_thinking = bool(request.enable_thinking and self._supports_reasoning and not tool_prefix)
+        expanded_prompt_len = len(prompt_ids)
+        if raw_images:
+            try:
+                vision_plan = self._vision_encoder.inspect_images(raw_images)
+            except OpenAIProtocolError:
+                raise
+            except ValueError as exc:
+                raise OpenAIProtocolError(str(exc), param="messages") from exc
+            placeholder_count = sum(1 for token in prompt_ids if int(token) == self._vision_encoder.config.image_token_id)
+            if placeholder_count != len(vision_plan.tokens_per_image):
+                raise OpenAIProtocolError("prompt image placeholder count mismatch", param="messages")
+            expanded_prompt_len = len(prompt_ids) - placeholder_count + sum(vision_plan.tokens_per_image)
+        if expanded_prompt_len >= self._max_seq_len:
+            raise OpenAIProtocolError("context length exceeded", param="messages")
+        remaining = self._max_seq_len - expanded_prompt_len
+        max_new_tokens = min(request.max_new_tokens, self.inference_budget_for(expanded_prompt_len), remaining)
+        grammar = self._grammar_factory.create(request.response_schema) if request.response_schema is not None else None
+        if grammar is not None:
+            grammar.after_reasoning = False
+        mm_payload_path = None
+        mrope_delta = 0
+        if raw_images:
+            try:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _PrepareCancelled("request cancelled before vision encode")
+                encoded_vision = self._vision_encoder.encode_image_bytes(raw_images)
+                prompt_ids, mm_payload_path, mrope_delta = self._vision_encoder.expand_prompt_and_write_payload(
+                    prompt_ids, encoded_vision)
+                if register_mm_path is not None and mm_payload_path is not None:
+                    register_mm_path(mm_payload_path)
+            except BaseException:
+                cleanup_mm_payload(mm_payload_path)
+                raise
+        return PreparedChat(
+            prompt_ids=prompt_ids, tools=tools, max_new_tokens=max_new_tokens,
+            enable_thinking=effective_thinking, tool_prefix=tool_prefix, channel_prefix=channel_prefix,
+            reasoning_open_token=-1, reasoning_close_token=-1, grammar=grammar,
+            mm_payload_path=mm_payload_path, mrope_delta=mrope_delta)
 
     # ----------------------------------------------------------------- non-stream
 
     async def complete(self, request: ChatRequest) -> AssistantResult:
-        prepared = await asyncio.to_thread(self.prepare, request)
-        if request.stop or prepared.tool_prefix or prepared.grammar is not None:
-            content, reasoning_parts, calls = [], [], []
-            done = None
-            async for event in self.stream(request, prepared):
-                if isinstance(event, ContentDelta):
-                    content.append(event.text)
-                elif isinstance(event, ReasoningDelta):
-                    reasoning_parts.append(event.text)
-                elif isinstance(event, ToolCallDelta):
-                    calls.append({"type": "function", "function": {
-                        "name": event.name, "arguments": event.arguments}})
-                elif isinstance(event, StreamDone):
-                    done = event
-            if done is None:
-                raise ChatServiceError("compute ended without a done event", code="compute_error")
-            return AssistantResult(
-                content="".join(content), tool_calls=calls,
-                finish_reason=done.finish_reason, prompt_tokens=done.prompt_tokens,
-                completion_tokens=done.completion_tokens, cached_tokens=done.cached_tokens,
-                reasoning_content="".join(reasoning_parts),
-                reasoning_tokens=done.reasoning_tokens)
+        if getattr(self, "_muse_glimmer", False):
+            return await self._complete_muse_glimmer(request)
+        prepared = await self.prepare_async(request)
+        try:
+            if (request.stop or prepared.grammar is not None
+                    or (prepared.tool_prefix and self._tekken is None)):
+                content, reasoning_parts, calls = [], [], []
+                done = None
+                async for event in self.stream(request, prepared):
+                    if isinstance(event, ContentDelta):
+                        content.append(event.text)
+                    elif isinstance(event, ReasoningDelta):
+                        reasoning_parts.append(event.text)
+                    elif isinstance(event, ToolCallDelta):
+                        calls.append({"type": "function", "function": {
+                            "name": event.name, "arguments": event.arguments}})
+                    elif isinstance(event, StreamDone):
+                        done = event
+                if done is None:
+                    raise ChatServiceError("compute ended without a done event", code="compute_error")
+                return AssistantResult(
+                    content="".join(content), tool_calls=calls,
+                    finish_reason=done.finish_reason, prompt_tokens=done.prompt_tokens,
+                    completion_tokens=done.completion_tokens, cached_tokens=done.cached_tokens,
+                    reasoning_content="".join(reasoning_parts),
+                    reasoning_tokens=done.reasoning_tokens,
+                    stop_sequence=done.stop_sequence)
 
-        done = await self._generate(prepared, request)
+            done = await self._generate(prepared, request)
+        finally:
+            cleanup_mm_payload(prepared.mm_payload_path)
 
         generated_ids = [int(x) for x in done.get("generated_ids", [])]
         log_tokens(generated_ids)
+
+        if self._tekken is not None:
+            parser = self._tekken_parser(prepared, request)
+            parser.feed_ids(generated_ids)
+            message, _ = self._finalize_tekken(parser, request, done)
+            return AssistantResult(
+                content=message["content"], tool_calls=message["tool_calls"],
+                finish_reason=map_finish_reason(
+                    str(done.get("finish_reason", "")), has_tool_calls=bool(message["tool_calls"])),
+                prompt_tokens=len(prepared.prompt_ids), completion_tokens=len(generated_ids),
+                cached_tokens=_cached_tokens(done), reasoning_content=message["reasoning_content"],
+                reasoning_tokens=parser.reasoning_tokens)
 
         split = codec.split_generation(
             self._processor, generated_ids,
@@ -604,6 +900,59 @@ class ChatService:
             reasoning_tokens=split.reasoning_tokens,
         )
 
+    def _new_muse_parser(self, prepared: PreparedChat, request: ChatRequest):
+        return muse_codec.MuseGlimmerParser(
+            self._processor, tools=prepared.tools, tool_choice=request.tool_choice,
+            forced_tool_name=request.forced_tool_name, enable_thinking=prepared.enable_thinking,
+            parse_tools=bool(prepared.tools or prepared.tool_prefix or request.tool_choice in ("required", "named")),
+            prefix=prepared.tool_prefix or prepared.channel_prefix, ignore_eos=request.ignore_eos)
+
+    async def _complete_muse_glimmer(self, request: ChatRequest) -> AssistantResult:
+        prepared = await self.prepare_async(request)
+        try:
+            if request.stop:
+                content = []
+                reasoning = []
+                calls = []
+                done = None
+                async for event in self.stream(request, prepared):
+                    if isinstance(event, ContentDelta):
+                        content.append(event.text)
+                    elif isinstance(event, ReasoningDelta):
+                        reasoning.append(event.text)
+                    elif isinstance(event, ToolCallDelta):
+                        calls.append({"type": "function", "function": {"name": event.name, "arguments": event.arguments}})
+                    elif isinstance(event, StreamDone):
+                        done = event
+                if done is None:
+                    raise ChatServiceError("compute ended without a done event", code="compute_error")
+                self._validate_forced_calls(request, calls, done.finish_reason)
+                return AssistantResult(
+                    content="".join(content), tool_calls=calls, finish_reason=done.finish_reason,
+                    prompt_tokens=done.prompt_tokens or len(prepared.prompt_ids),
+                    completion_tokens=done.completion_tokens or 0, cached_tokens=done.cached_tokens,
+                    reasoning_content="".join(reasoning), reasoning_tokens=done.reasoning_tokens,
+                    stop_sequence=done.stop_sequence)
+            done = await self._generate(prepared, request)
+            generated_ids = [int(value) for value in done.get("generated_ids", [])]
+            log_tokens(generated_ids)
+            parser = self._new_muse_parser(prepared, request)
+            try:
+                parser.feed_ids(generated_ids)
+                message, _ = parser.finalize(finish_reason=str(done.get("finish_reason", "")))
+            except muse_codec.ToolParseError as exc:
+                raise ChatServiceError(f"tool call parse failure: {exc}", code="tool_parse_failure") from exc
+            calls = message["tool_calls"]
+            self._validate_forced_calls(request, calls, str(done.get("finish_reason", "")))
+            return AssistantResult(
+                content=message["content"], tool_calls=calls,
+                finish_reason=map_finish_reason(str(done.get("finish_reason", "")), has_tool_calls=bool(calls)),
+                prompt_tokens=len(prepared.prompt_ids), completion_tokens=len(generated_ids),
+                cached_tokens=_cached_tokens(done), reasoning_content=message["reasoning_content"],
+                reasoning_tokens=parser.reasoning_tokens)
+        finally:
+            cleanup_mm_payload(prepared.mm_payload_path)
+
     async def _generate(self, prepared: PreparedChat, request: ChatRequest) -> dict:
         extra: dict[str, Any] = {}
         if request.presence_penalty != 0.0:
@@ -615,6 +964,9 @@ class ChatService:
             extra["reasoning_soft_close_tokens"] = prepared.reasoning_soft_close_tokens
         if prepared.prefix_cache_save_hint > 0:
             extra["prefix_cache_save_hint"] = prepared.prefix_cache_save_hint
+        if prepared.mm_payload_path:
+            extra["mm_payload_path"] = prepared.mm_payload_path
+            extra["mrope_delta"] = prepared.mrope_delta
         try:
             return await self._compute.generate(
                 prepared.prompt_ids,
@@ -644,19 +996,26 @@ class ChatService:
     async def stream(self, request: ChatRequest,
                      prepared: Optional[PreparedChat] = None) -> AsyncIterator[Any]:
         if prepared is None:
-            prepared = await asyncio.to_thread(self.prepare, request)
+            prepared = await self.prepare_async(request)
         inner = self._stream_impl(prepared, request)
         try:
             async for event in inner:
                 yield event
         finally:
-            await inner.aclose()
+            try:
+                await inner.aclose()
+            finally:
+                cleanup_mm_payload(prepared.mm_payload_path)
 
     async def _stream_impl(self, prepared: PreparedChat,
                            request: ChatRequest) -> AsyncIterator[Any]:
         tracker = {"tokens": 0, "reasoning_tokens": 0}
-        strict = bool(prepared.tools and any(t["function"].get("strict") for t in prepared.tools))
-        inner = (self._stream_strict_tools(prepared, request, tracker) if strict
+        strict = bool(prepared.tools and any(
+            function.get("strict") for _, function in muse_codec.iter_function_tools(prepared.tools)
+        )) if getattr(self, "_muse_glimmer", False) else bool(prepared.tools and any(t["function"].get("strict") for t in prepared.tools))
+        inner = (self._stream_muse_glimmer(prepared, request, tracker) if getattr(self, "_muse_glimmer", False)
+                 else self._stream_tools(prepared, request, tracker) if self._tekken is not None
+                 else self._stream_strict_tools(prepared, request, tracker) if strict
                  else self._stream_forced_tools(prepared, request, tracker) if prepared.tool_prefix
                  else self._stream_tools(prepared, request, tracker) if prepared.tools
                  else self._stream_text(prepared, request, tracker))
@@ -665,16 +1024,21 @@ class ChatService:
             async for event in inner:
                 if isinstance(event, ContentDelta) and request.stop:
                     pending += event.text
-                    matches = [pending.find(stop) for stop in request.stop]
-                    matches = [position for position in matches if position >= 0]
-                    if matches:
-                        prefix = pending[:min(matches)]
+                    found = [
+                        (pos, idx, stop)
+                        for idx, stop in enumerate(request.stop)
+                        if (pos := pending.find(stop)) >= 0
+                    ]
+                    if found:
+                        best_pos, _, matched_stop = min(found, key=lambda item: (item[0], item[1]))
+                        prefix = pending[:best_pos]
                         await inner.aclose()
                         if prefix:
                             yield ContentDelta(prefix)
                         yield StreamDone("stop", prompt_tokens=len(prepared.prompt_ids),
                                          completion_tokens=tracker["tokens"],
-                                         reasoning_tokens=tracker["reasoning_tokens"])
+                                         reasoning_tokens=tracker["reasoning_tokens"],
+                                         stop_sequence=matched_stop)
                         return
                     hold = max((size for stop in request.stop
                                 for size in range(1, min(len(stop) - 1, len(pending)) + 1)
@@ -702,6 +1066,9 @@ class ChatService:
             kwargs["reasoning_soft_close_tokens"] = prepared.reasoning_soft_close_tokens
         if prepared.prefix_cache_save_hint > 0:
             kwargs["prefix_cache_save_hint"] = prepared.prefix_cache_save_hint
+        if prepared.mm_payload_path:
+            kwargs["mm_payload_path"] = prepared.mm_payload_path
+            kwargs["mrope_delta"] = prepared.mrope_delta
         opener = (
             self._compute.generate_stream_batched
             if not request.stop and prepared.grammar is None
@@ -722,6 +1089,122 @@ class ChatService:
             ignore_eos=request.ignore_eos,
             **kwargs,
         )
+
+    def _muse_feed_events(self, events, state: dict):
+        for event in events:
+            kind = event.get("type")
+            if kind == "region_chunk" and event.get("field") in ("content", "reasoning_content"):
+                text = event.get("text", "")
+                if not text:
+                    continue
+                if event["field"] == "content":
+                    state["content_parts"].append(text)
+                    yield ContentDelta(text)
+                else:
+                    state["reasoning_parts"].append(text)
+                    yield ReasoningDelta(text)
+            elif kind == "region_close" and event.get("field") == "tool_calls":
+                delta = _tool_call_delta(event.get("value"), state["calls"])
+                if delta is not None:
+                    state["calls"] += 1
+                    yield delta
+
+    def _finalize_muse_message(self, message: dict, state: dict):
+        for field, key, delta_type in (
+                ("content", "content_parts", ContentDelta),
+                ("reasoning_content", "reasoning_parts", ReasoningDelta)):
+            expected = message.get(field) or ""
+            emitted = "".join(state[key])
+            if not expected.startswith(emitted):
+                raise ChatServiceError("compute token stream diverged from parsed MuseGlimmer content",
+                                       code="compute_error")
+            tail = expected[len(emitted):]
+            if tail:
+                state[key].append(tail)
+                yield delta_type(tail)
+        for call in (message.get("tool_calls") or [])[state["calls"]:]:
+            delta = _tool_call_delta(call, state["calls"])
+            if delta is not None:
+                state["calls"] += 1
+                yield delta
+
+    async def _stream_muse_glimmer(self, prepared: PreparedChat,
+                                   request: ChatRequest, tracker: dict) -> AsyncIterator[Any]:
+        parser = self._new_muse_parser(prepared, request)
+        state = {"content_parts": [], "reasoning_parts": [], "calls": 0}
+        forced = request.tool_choice in ("required", "named")
+        pending = []
+
+        def collect(events):
+            items = list(self._muse_feed_events(events, state))
+            if forced:
+                pending.extend(items)
+            return items
+
+        generated = []
+        stream = self._stream_open(prepared, request)
+        try:
+            async for event in stream:
+                if "token_ids" in event or "token_id" in event:
+                    batch = event["token_ids"] if "token_ids" in event else (int(event["token_id"]),)
+                    generated.extend(int(token) for token in batch)
+                    tracker["tokens"] = len(generated)
+                    events = parser.feed_ids(batch)
+                    tracker["reasoning_tokens"] = parser.reasoning_tokens
+                    items = collect(events)
+                    if not forced:
+                        for item in items:
+                            yield item
+                elif "done" in event:
+                    done = event["done"]
+                    final_ids = [int(value) for value in done.get("generated_ids", generated)]
+                    if final_ids[:len(generated)] != generated:
+                        raise ChatServiceError("compute token stream diverged from done.generated_ids",
+                                               code="compute_error")
+                    log_tokens(final_ids)
+                    tracker["tokens"] = len(final_ids)
+                    try:
+                        events = parser.feed_ids(final_ids[len(generated):])
+                        items = collect(events)
+                        if not forced:
+                            for item in items:
+                                yield item
+                        message, final_events = parser.finalize(finish_reason=str(done.get("finish_reason", "")))
+                        items = collect(final_events)
+                        if not forced:
+                            for item in items:
+                                yield item
+                        items = list(self._finalize_muse_message(message, state))
+                        if forced:
+                            pending.extend(items)
+                        else:
+                            for item in items:
+                                yield item
+                    except muse_codec.ToolParseError as exc:
+                        raise ChatServiceError(f"tool call parse failure: {exc}", code="tool_parse_failure") from exc
+                    calls = message["tool_calls"]
+                    self._validate_forced_calls(request, calls, str(done.get("finish_reason", "")))
+                    if not forced or calls:
+                        for item in pending:
+                            yield item
+                    tracker["reasoning_tokens"] = parser.reasoning_tokens
+                    yield StreamDone(
+                        map_finish_reason(str(done.get("finish_reason", "")), has_tool_calls=bool(calls)),
+                        prompt_tokens=len(prepared.prompt_ids), completion_tokens=len(final_ids),
+                        cached_tokens=_cached_tokens(done), speculative_stats=done.get("speculative_stats"),
+                        reasoning_tokens=parser.reasoning_tokens)
+                    return
+        except muse_codec.ToolParseError as exc:
+            raise ChatServiceError(f"tool call parse failure: {exc}", code="tool_parse_failure") from exc
+        except ComputeInvalidArgument as exc:
+            raise OpenAIProtocolError(str(exc)) from exc
+        except ComputeUnavailableError as exc:
+            raise ChatServiceError(str(exc), code="service_unavailable", status=503) from exc
+        except ComputeError as exc:
+            raise ChatServiceError(str(exc), code="compute_error") from exc
+        finally:
+            await stream.aclose()
+        raise ChatServiceError("compute ended without a done event", code="compute_error")
 
     async def _stream_text(self, prepared: PreparedChat,
                            request: ChatRequest, tracker: dict) -> AsyncIterator[Any]:
@@ -887,11 +1370,29 @@ class ChatService:
             cached_tokens=_cached_tokens(done), speculative_stats=done.get("speculative_stats"),
             reasoning_tokens=split.reasoning_tokens)
 
+    def _tekken_parser(self, prepared: PreparedChat, request: ChatRequest):
+        return self._tekken.get_response_parser(
+            prefix=prepared.tool_prefix,
+            thinking=prepared.enable_thinking and not prepared.tool_prefix,
+            parse_tools=bool(prepared.tools or prepared.tool_prefix),
+            ignore_eos=request.ignore_eos)
+
+    def _finalize_tekken(self, parser, request: ChatRequest, done: dict, events=()):
+        message, final_events = parser.finalize()
+        self._validate_forced_calls(request, message["tool_calls"], done.get("finish_reason"))
+        all_events = list(events) + final_events
+        if request.tool_choice in ("required", "named") and not message["tool_calls"]:
+            message["content"] = ""
+            all_events = [event for event in all_events if event.get("field") != "content"]
+        return message, all_events
+
     async def _stream_tools(self, prepared: PreparedChat,
                             request: ChatRequest, tracker: dict) -> AsyncIterator[Any]:
-        regions = codec.new_region_parser(
-            self._processor, thinking=prepared.enable_thinking)
-        parser = codec.new_response_parser(self._processor)
+        if self._tekken is not None:
+            parser = self._tekken_parser(prepared, request)
+        else:
+            regions = codec.new_region_parser(self._processor, thinking=prepared.enable_thinking)
+            parser = codec.new_response_parser(self._processor)
         state: dict[str, Any] = {"content_parts": [], "calls": 0, "answer_parts": []}
         generated: list[int] = []
         done: dict | None = None
@@ -903,6 +1404,13 @@ class ChatService:
                     batch = event["token_ids"] if "token_ids" in event else (int(event["token_id"]),)
                     generated.extend(batch)
                     tracker["tokens"] = len(generated)
+                    if self._tekken is not None:
+                        events = parser.feed_ids(batch)
+                        tracker["reasoning_tokens"] = parser.reasoning_tokens
+                        if not prepared.tool_prefix:
+                            for item in self._feed_parser(parser, "", state, events):
+                                yield item
+                        continue
                     for delta in regions.feed(batch):
                         tracker["reasoning_tokens"] = regions.reasoning_tokens
                         for item in self._consume_region(delta, parser, state):
@@ -912,6 +1420,18 @@ class ChatService:
                     final_ids = [int(x) for x in done.get("generated_ids", generated)]
                     log_tokens(final_ids)
                     tracker["tokens"] = len(final_ids)
+                    if self._tekken is not None:
+                        if final_ids[:len(generated)] != generated:
+                            raise ChatServiceError("compute token stream diverged from done.generated_ids",
+                                                   code="compute_error")
+                        events = parser.feed_ids(final_ids[len(generated):])
+                        message, final_events = self._finalize_tekken(parser, request, done, events)
+                        reasoning_tokens = tracker["reasoning_tokens"] = parser.reasoning_tokens
+                        for item in self._feed_parser(parser, "", state, final_events):
+                            yield item
+                        for item in self._finalize_tool_calls(message, state):
+                            yield item
+                        break
                     reasoning_tokens, tail = self._region_tail(regions, generated, final_ids)
                     tracker["reasoning_tokens"] = reasoning_tokens
                     for delta in tail:
@@ -995,7 +1515,9 @@ class ChatService:
             events = parser.feed(text) if text else []
         for event in events:
             kind = event.get("type")
-            if kind == "region_chunk" and event.get("field") == "content" \
+            if kind == "region_chunk" and event.get("field") == "reasoning_content":
+                yield ReasoningDelta(event["text"])
+            elif kind == "region_chunk" and event.get("field") == "content" \
                     and not event.get("dirty"):
                 chunk = event.get("text", "")
                 if not chunk:
@@ -1011,7 +1533,8 @@ class ChatService:
 
     def _validate_forced_name(self, request, name):
         if request is not None and request.tool_choice in ("required", "named"):
-            allowed = {tool["function"]["name"] for tool in request.tools}
+            allowed = ({tool_name for tool_name, _ in muse_codec.iter_function_tools(request.tools)}
+                       if getattr(self, "_muse_glimmer", False) else {tool["function"]["name"] for tool in request.tools})
             if name not in allowed or (request.forced_tool_name is not None and name != request.forced_tool_name):
                 raise ChatServiceError(f"unknown function in required tool call: {name}", code="tool_parse_failure")
 

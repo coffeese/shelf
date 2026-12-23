@@ -147,7 +147,6 @@ void test_serve_spec_and_multigpu() {
         "model_dir": "/models/qwen4",
         "devices": [0, 1],
         "tensor_parallel": 2,
-        "expert_parallel": 1,
         "kv_cache_dtype": "rotg4:k4v4",
         "max_seq_len": 16384,
         "max_num_batched_tokens": 4096,
@@ -163,6 +162,7 @@ void test_serve_spec_and_multigpu() {
                 "prompt_tokens": 2048,
                 "max_new_tokens": 256,
                 "min_tok_s_per_user": 10.0,
+                "min_p": 0.05,
                 "ignore_eos": true
             },
             {
@@ -192,7 +192,7 @@ void test_serve_spec_and_multigpu() {
     std::string err;
     check(load_suite_spec_json(spec, opts, err), "load multi-gpu serve spec");
     check(finalize_suite_options(opts, err), "finalize multi-gpu serve spec");
-    check(opts.tp == 2 && opts.ep == 1 && opts.devices.size() == 2u, "tp2 devices");
+    check(opts.tp == 2 && opts.devices.size() == 2u, "tp2 devices");
     check(opts.cases.size() == 3u, "three serve cases parsed");
     if (opts.cases.size() != 3u) return;
 
@@ -202,6 +202,7 @@ void test_serve_spec_and_multigpu() {
           opts.cases[0].serve.concurrencies[2] == 8 &&
           std::fabs(opts.cases[0].serve.min_tok_s_per_user - 10.0) < 1e-9 &&
           opts.cases[0].serve.ignore_eos &&
+          std::fabs(opts.cases[0].serve.min_p - 0.05f) < 1e-9 &&
           !opts.cases[0].serve.prefix_cache,
           "serve ar sweep parsed");
     check(opts.cases[1].kind == SuiteCaseKind::Serve &&
@@ -218,25 +219,25 @@ void test_serve_spec_and_multigpu() {
           opts.cases[2].serve.prompt_file == "/prompts/p.txt",
           "serve dflash2 case parsed");
 
-    SuiteOptions ep4;
+    SuiteOptions tp4;
     bool help = false;
     check(parse_cli_vec({
         "suite",
         "--model-dir", "/models/flashnext",
         "--device", "0,1,2,3",
-        "--expert-parallel", "4",
-        "--backbone-tp", "2",
+        "--tensor-parallel", "4",
         "--kv-cache-dtype", "rotg4:k4v4",
         "--mtp", "--mtp-drafts", "2", "--no-ngram",
-        "--ple-dir", "/models/flashnext-ple",
         "--case", "serve:mode=ar,concurrencies=1+4,prompt_tokens=512,gen=64",
-        "--case", "serve:mode=mtp,concurrencies=1+4,prompt_tokens=512,gen=64,min_tok_s_per_user=10.0"
-    }, ep4, help, err) && !help, "parse ep4 bb-tp2 cli");
-    check(parse_suite_cli_cases(ep4, err), "parse ep4 cli cases");
-    check(finalize_suite_options(ep4, err), "finalize ep4 bb-tp2");
-    check(ep4.ep == 4 && ep4.backbone_tp == 2 && ep4.devices.size() == 4u, "ep4 bb-tp2 values");
-    check(ep4.cases.size() == 2u && ep4.cases[1].serve.concurrencies.size() == 2u &&
-          ep4.cases[1].serve.concurrencies[1] == 4, "shorthand concurrencies list parsed");
+        "--case", "serve:mode=mtp,concurrencies=1+4,prompt_tokens=512,gen=64,min_tok_s_per_user=10.0,min_p=0.05"
+    }, tp4, help, err) && !help, "parse tp4 cli");
+    check(parse_suite_cli_cases(tp4, err), "parse tp4 cli cases");
+    check(finalize_suite_options(tp4, err), "finalize tp4");
+    check(tp4.tp == 4 && tp4.devices.size() == 4u, "tp4 values");
+    check(tp4.cases.size() == 2u && tp4.cases[1].serve.concurrencies.size() == 2u &&
+          tp4.cases[1].serve.concurrencies[1] == 4 &&
+          std::fabs(tp4.cases[1].serve.min_p - 0.05f) < 1e-9,
+          "shorthand concurrencies and min_p parsed");
 
     SuiteOptions hy4;
     check(parse_cli_vec({
@@ -247,7 +248,6 @@ void test_serve_spec_and_multigpu() {
         "--placement", "/models/hy4_tp4.json",
         "--device", "0,1,2,3",
         "--tensor-parallel", "4",
-        "--expert-parallel", "1",
         "--dfly-drafts", "4",
         "--dfly-adaptive",
         "--case", "serve:mode=ar,concurrencies=1+4,prompt_tokens=512,gen=64",
@@ -259,6 +259,43 @@ void test_serve_spec_and_multigpu() {
           hy4.cases[1].serve.mode == ServeMode::DFly2 &&
           hy4.cases[1].serve.dfly_drafts == 4 &&
           hy4.cases[1].serve.dfly_adaptive, "hy4 dfly2 case finalized");
+
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"suite", "--dflash2-adaptive", "--no-dflash2-adaptive"},
+             {"suite", "--no-dflash2-adaptive", "--dflash2-adaptive"},
+             {"suite", "--no-dflash2-adaptive=false"}}) {
+        SuiteOptions bad;
+        check(!parse_cli_vec(args, bad, help, err), "適応制御の指定が矛盾したら拒否する");
+        err.clear();
+    }
+    SuiteOptions df2_def;
+    check(parse_cli_vec({
+        "suite",
+        "--model-dir", "/models/qwen4",
+        "--dflash2-model-dir", "/models/qwen4-dflash2",
+        "--case", "serve:mode=dflash2,concurrencies=1+8,prompt_tokens=256,gen=64",
+        "--case", "serve:mode=dflash2,concurrencies=1+8,prompt_tokens=256,gen=64,dflash2_adaptive=false"
+    }, df2_def, help, err) && !help, "parse dflash2 default adaptive cli");
+    check(parse_suite_cli_cases(df2_def, err), "parse dflash2 cli cases");
+    check(finalize_suite_options(df2_def, err), "finalize dflash2 default adaptive");
+    check(df2_def.dflash2_adaptive && df2_def.cases.size() == 2u &&
+          df2_def.cases[0].serve.dflash2_adaptive &&
+          !df2_def.cases[1].serve.dflash2_adaptive,
+          "dflash2 adaptive defaults ON and allows per-case false override");
+
+    SuiteOptions df2_off;
+    check(parse_cli_vec({
+        "suite",
+        "--model-dir", "/models/qwen4",
+        "--dflash2-model-dir", "/models/qwen4-dflash2",
+        "--no-dflash2-adaptive",
+        "--case", "serve:mode=dflash2,concurrencies=1+8,prompt_tokens=256,gen=64"
+    }, df2_off, help, err) && !help, "parse --no-dflash2-adaptive cli");
+    check(parse_suite_cli_cases(df2_off, err), "parse --no-dflash2-adaptive cases");
+    check(finalize_suite_options(df2_off, err), "finalize --no-dflash2-adaptive");
+    check(!df2_off.dflash2_adaptive && df2_off.cases.size() == 1u &&
+          !df2_off.cases[0].serve.dflash2_adaptive,
+          "--no-dflash2-adaptive disables adaptive by default");
 }
 
 void test_cli_override_and_shorthand_cases() {
@@ -328,7 +365,6 @@ void test_validation_errors() {
                      "reject unsigned integer before narrowing");
     expect_json_fail(R"({"arena_gib":17179869184,"cases":[{"kind":"pp"}]})", "reject byte overflow");
     expect_json_fail(R"({"arena_gib":1e-20,"cases":[{"kind":"pp"}]})", "reject fractional byte");
-    expect_json_fail(R"({"backbone_tp":2,"cases":[{"kind":"tg"}]})", "reject single-GPU backbone TP2");
     expect_json_fail(R"({"model_dir":"path\u0000ignored","cases":[{"kind":"pp"}]})", "reject embedded NUL");
     for (const char* raw : {"pp:runs=1,", "pp:,runs=1", "pp:runs=1,,warmup=0",
                             R"({"kind":"pp","warmup":2,"warmup":0})"}) {
@@ -358,8 +394,8 @@ void test_validation_errors() {
                      "reject quality without dump or compare");
     expect_json_fail(R"({"cases": [{"kind": "quality", "tokens_file": "/t.psktok", "context": 128, "score_start": 128, "dump": "/d.psq"}]})",
                      "reject quality score_start <= context");
-    expect_json_fail(R"({"cases": [{"kind": "quality", "tokens_file": "/t.psktok", "batch_size": 65, "dump": "/d.psq"}]})",
-                     "reject quality batch_size > 64");
+    expect_json_fail(R"({"cases": [{"kind": "quality", "tokens_file": "/t.psktok", "batch_size": 129, "dump": "/d.psq"}]})",
+                     "reject quality batch_size > 128");
     expect_json_fail(R"({"tp": 2, "devices": [0], "cases": [{"kind": "pp"}]})",
                      "reject tp2 with single device");
     expect_json_fail(R"({"tp": 2, "devices": [0, 0], "cases": [{"kind": "pp"}]})",
@@ -399,6 +435,34 @@ void test_validation_errors() {
     }
 }
 
+void test_high_ar_concurrencies() {
+    SuiteOptions opts;
+    std::string err;
+    check(load_suite_spec_json(
+              R"({"model_dir":"/m","cases":[{"kind":"serve","mode":"ar","concurrencies":[128,256,512,2048,4096,8192]}]})",
+              opts, err),
+          "accept high AR concurrencies");
+    check(opts.cases.size() == 1u && opts.cases[0].serve.concurrencies.size() == 6u &&
+              opts.cases[0].serve.concurrencies[0] == 128 &&
+              opts.cases[0].serve.concurrencies[1] == 256 &&
+              opts.cases[0].serve.concurrencies[2] == 512 &&
+              opts.cases[0].serve.concurrencies[3] == 2048 &&
+              opts.cases[0].serve.concurrencies[4] == 4096 &&
+              opts.cases[0].serve.concurrencies[5] == 8192,
+          "high AR concurrencies values");
+
+    SuiteOptions quality;
+    check(load_suite_spec_json(
+              R"({"model_dir":"/m","cases":[{"kind":"quality","tokens_file":"/t.psktok","batch_size":128,"dump":"/d.psq"}]})",
+              quality, err) && quality.cases[0].quality.batch_size == 128,
+          "accept 128 teacher-forced sequences");
+    SuiteOptions bad;
+    check(!load_suite_spec_json(
+              R"({"model_dir":"/m","cases":[{"kind":"serve","mode":"ar","concurrencies":[8193]}]})",
+              bad, err) && !err.empty(),
+          "reject concurrency above high AR limit");
+}
+
 void test_sha256_and_early_stop() {
     check(sha256_hex("", 0) ==
               "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -425,8 +489,6 @@ void test_report_serialization() {
     report.model_dir = "/models/qwen4";
     report.devices = {0, 1};
     report.tp = 2;
-    report.ep = 1;
-    report.backbone_tp = 0;
     report.model_loads = 1;
     report.model_load_ms = 4200.5;
     report.total_wall_ms = 12345.6;
@@ -538,6 +600,7 @@ int main() {
     test_serve_spec_and_multigpu();
     test_cli_override_and_shorthand_cases();
     test_validation_errors();
+    test_high_ar_concurrencies();
     test_sha256_and_early_stop();
     test_report_serialization();
     if (g_failures != 0) {

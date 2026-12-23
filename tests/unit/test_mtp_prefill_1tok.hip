@@ -1,14 +1,20 @@
 #include "support/model_executor.h"
 #include "support/qwen35_tp_fixture.h"
 #include <shelf/core/gpu/cleanup.h>
-#include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
+#include <shelf/models/qwen35/model/mtp_draft_geometry.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
-#include <shelf/models/qwen35/model/lower_to_primitives.h>
+#include <shelf/models/qwen35/model/direct_forward.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
 #include <shelf/runtime/prefix_cache.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/kernels/types/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -33,7 +39,7 @@ using ::shelf::runtime::ExecutorConfig;
 using ::shelf::runtime::PrefixCache;
 using ::shelf::runtime::PrefixCacheConfig;
 using ::shelf::runtime::PrefixHit;
-using ::shelf::runtime::SamplingConfig;
+using ::shelf::scheduling::SamplingConfig;
 using ::shelf::runtime::mtp::MtpDraftSnapshot;
 using ::shelf::runtime::mtp::MtpDrafter;
 using ::shelf::runtime::mtp::MtpDrafterConfig;
@@ -112,20 +118,14 @@ struct DraftHook final : runtime::TpBatchHook {
 
     Status attach_aux_executor(Executor& ex, uint32_t rank) override {
         check(rank == attached++, "補助 executor の rank");
-        check(!ex.tp_schedules.empty(), "各行数に分割実行計画がある");
-        for (const auto& schedule : ex.tp_schedules) {
-            bool tp = false, ep_argmax = false;
-            for (const auto& seg : schedule.segments) {
-                tp |= !seg.ep_scope && seg.barrier_after == runtime::TpBarrierKind::SumHidden;
-                ep_argmax |= seg.ep_scope && seg.argmax_dispatch != UINT32_MAX;
-            }
-            check(tp && ep_argmax, "TP の加算と EP の語彙 argmax が計画にある");
-        }
+        check(ex.is_tp_active(), "各行数に分割実行計画がある");
+        check(ex.direct_only && ex.config.direct_forward.plan_spec.tp_has_vocab_argmax,
+              "TP の加算と TP の語彙 argmax が計画にある");
         return Status::make_ok();
     }
 
     Result<runtime::BatchExecutionOutput> on_execute_aux(
-        const runtime::ScheduledBatch& batch, std::span<const runtime::TpAuxRank> ranks,
+        const scheduling::ScheduledBatch& batch, std::span<const runtime::TpAuxRank> ranks,
         const runtime::ExecuteBatchOptions*) override {
         check(ranks.size() == 2, "両 rank が draft を実行する");
         check(hipStreamQuery(peer_stream) == hipSuccess, "peer のマスク転送が完了した");
@@ -158,35 +158,34 @@ struct DraftHook final : runtime::TpBatchHook {
 
     Status on_sequence_created(const PagedSequenceState&) override { return Status::make_ok(); }
     Status on_sequence_released(const PagedSequenceState&) override { return Status::make_ok(); }
-    Result<runtime::BatchExecutionOutput> on_execute(const runtime::ScheduledBatch&) override {
+    Result<runtime::BatchExecutionOutput> on_execute(const scheduling::ScheduledBatch&) override {
         return Status::invalid_state("unexpected target forward", __FILE__, __LINE__);
     }
-    Result<runtime::BatchExecutionOutput> on_execute(const runtime::ScheduledBatch& batch,
+    Result<runtime::BatchExecutionOutput> on_execute(const scheduling::ScheduledBatch& batch,
         const runtime::ExecuteBatchOptions*) override { return on_execute(batch); }
 };
+
+static Status dummy_split_draft_tp_run(
+    void*, execution::HostExecutionContext&, hipStream_t, runtime::TpBarrierHook*, int) {
+    return Status::make_ok();
+}
 
 void check_split_draft(MtpDrafterInput input, MtpDrafterConfig cfg,
                        GdnStatePool& pool, gpu::GpuArena& arena, hipStream_t stream) {
     input.wide_hidden = true;
     cfg.max_batch_rows = 4;
     cfg.max_seq_len = 64;
-    auto& graph = input.lowered.graph;
-    graph.external_inputs.push_back(graph.alloc_value(4, runtime::ValueDType::U8));
     cfg.window_tokens = 4;
     cfg.sink_tokens = 0;
-    for (auto& node : input.lowered.graph.nodes) {
-        if (node.debug_name == "final_norm") node.tp_combine = 1;
-        if (node.debug_name == "logits") {
-            node.ep_combine = 1;
-            node.tp_combine_local_cols = input.geometry.vocab_size / 2;
-        }
-    }
+    check(input.direct_forward.active(), "direct forward active for split draft");
+    input.direct_forward.plan_spec.external_input_count = 3u;
+    input.direct_forward.plan_spec.tp_has_vocab_argmax = true;
+    input.direct_forward.run_tp = &dummy_split_draft_tp_run;
     runtime::TensorParallelContext contexts[2];
     Executor targets[2];
     for (unsigned r = 0; r < 2; ++r) {
-        contexts[r].tp_size = contexts[r].ep_size = 2;
-        contexts[r].tp_rank = contexts[r].ep_rank = r;
-        contexts[r].ep_enabled = true;
+        contexts[r].tp_size = 2;
+        contexts[r].tp_rank = r;
         contexts[r].local_gdn_key_heads = 1;
         targets[r].config.tp = &contexts[r];
     }
@@ -346,6 +345,76 @@ int main() {
     }
     gpu::GpuArena arena = arena_result.release();
 
+    for (const uint32_t width : {4u, 16u, 32u}) {
+        const uint32_t pinned = (16u + width - 1u) / width;
+        MtpDrafter d;
+        d.target_device = 0;
+        d.max_seq_len = 256u;
+        d.ring_pages = pinned + 2u;
+        auto pool = PagedKVPool::create(arena, 16u, width, 1u, 2u, 256u, KVCacheDType::ROTG4);
+        auto slots = SequenceSlotPool::create(arena, 2u, d.max_seq_len / width);
+        auto gdn = GdnStatePool::create(arena, 2u, state::GdnStatePoolLayout{});
+        check(pool.ok() && slots.ok() && gdn.ok(), "RotG4 snapshot pools");
+        if (!pool.ok() || !slots.ok() || !gdn.ok()) continue;
+        d.kv_pool = std::make_unique<PagedKVPool>(pool.release());
+        d.slot_pool = std::make_unique<SequenceSlotPool>(slots.release());
+        d.gdn_pool = std::make_unique<GdnStatePool>(gdn.release());
+        d.initialized = true;
+        auto& kv = *d.kv_pool;
+        const auto reset = runtime::mtp::mtp_drafter_reset_sequence(d, stream);
+        check(reset.ok(), "RotG4 ring reset: " + reset.message());
+        if (reset.ok()) {
+            const auto& ids = d.sequence->block_table;
+            check(ids[d.ring_pages] == ids[pinned], "ring wraps after protected pages");
+            const auto original_slot = kv.page_sink_slot(ids.front());
+            const auto bytes = kv.sink_plane_bytes();
+            std::vector<uint8_t> keys(bytes), values(bytes);
+            for (std::size_t i = 0; i < bytes; ++i) {
+                keys[i] = static_cast<uint8_t>(i * 17u + i / 256u);
+                values[i] = static_cast<uint8_t>(keys[i] ^ 0x5au);
+            }
+            check(kv.load_sink(ids, keys, values, stream).ok(), "seed draft sink");
+            d.sequence->position = 128u;
+            auto saved = runtime::mtp::mtp_save_draft_snapshot(d, 128u, stream);
+            check(saved.ok(), "save RotG4 snapshot: " + saved.status().message());
+            if (saved.ok()) {
+                const auto size = d.ring_pages * kv.bytes_per_page() + 2u * bytes;
+                check(saved.value().payload_bytes() == size, "snapshot includes FP16 K/V once");
+                runtime::mtp::MtpSnapshotCache cache;
+                saved.value().key = 1u;
+                cache.store(saved.value(), 1u, size - 1u);
+                check(!cache.lookup(1u), "snapshot enforces sink byte budget");
+                cache.store(saved.release(), 1u, size);
+                const auto* snapshot = cache.lookup(1u);
+                check(snapshot != nullptr, "exact snapshot budget");
+                check(state::release_paged_sequence_state(*d.sequence, stream).ok(), "release draft ring");
+                d.sequence.reset();
+                auto held = kv.allocate();
+                check(held.ok() && kv.ensure_sink_page(held.value(), stream).ok(), "occupy released slot");
+                for (const auto* plane : {&kv.k_sink_pool(), &kv.v_sink_pool()})
+                    check(hipMemsetAsync(plane->data<void>(), 0, plane->dim(0) * sizeof(uint16_t), stream) == hipSuccess,
+                          "clear draft sinks");
+                const auto fresh = runtime::mtp::mtp_drafter_reset_sequence(d, stream);
+                check(fresh.ok() && kv.page_sink_slot(d.sequence->block_table.front()) != original_slot,
+                      "new draft ring uses a different sink slot");
+                if (fresh.ok() && snapshot) {
+                    auto truncated = *snapshot;
+                    truncated.ring_k[0].pop_back();
+                    check(!runtime::mtp::mtp_restore_draft_snapshot(d, truncated, stream).ok(),
+                          "reject incomplete draft sink");
+                    std::vector<uint8_t> k(bytes), v(bytes);
+                    check(runtime::mtp::mtp_restore_draft_snapshot(d, *snapshot, stream).ok() &&
+                          d.sequence->position == 128u &&
+                          kv.save_sink(d.sequence->block_table, k, v, stream).ok() &&
+                          hipStreamSynchronize(stream) == hipSuccess && k == keys && v == values,
+                          "restore draft sink bits after remapping");
+                }
+                if (held.ok()) check(kv.release(held.value()).ok(), "release temporary sink");
+            }
+        }
+        check(runtime::mtp::mtp_drafter_shutdown(d, stream).ok(), "RotG4 ring shutdown");
+    }
+
     Qwen35LoadOptions load_options;
     auto model_result = Qwen35Model::load_from_safetensors(
         dir.string(), arena, stream, load_options);
@@ -431,9 +500,10 @@ int main() {
     mtp_weights.mtp.layer.attn_k_norm_weight = alloc({Hd}, 15u, true);
     check(weight_ok, "mtp weight alloc");
 
-    auto lowered = qwen35::lower_qwen35_mtp_to_primitives(
-        tc, mtp_weights, {}, &model.weights().lm_head);
-    check(lowered.ok(), "lower mtp");
+    auto direct_mtp = qwen35::build_qwen35_mtp_direct_forward(
+        tc, mtp_weights, {}, &model.weights().lm_head, max_batch_rows, 4u);
+    check(direct_mtp.ok(), "direct mtp build");
+    auto built_mtp = direct_mtp.release();
 
     MtpDrafterConfig drafter_cfg;
     drafter_cfg.serial_verify = true;
@@ -446,9 +516,11 @@ int main() {
     drafter_cfg.kv_dtype = KVCacheDType::BF16;
 
     MtpDrafterInput drafter_input;
-    drafter_input.geometry = qwen_hybrid::make_mtp_draft_geometry(tc);
+    drafter_input.geometry = shelf::qwen35::make_mtp_draft_geometry(tc);
     drafter_input.embed_tokens = &model.weights().embed_tokens;
-    drafter_input.lowered = lowered.release();
+    drafter_input.lowered.weights = std::move(built_mtp.weights);
+    drafter_input.lowered.parameters = std::move(built_mtp.parameters);
+    drafter_input.direct_forward = std::move(built_mtp.hooks);
     drafter_input.token_row_intermediate = I;
     drafter_input.hidden_width = H;
     drafter_input.wide_hidden = false;
@@ -639,14 +711,14 @@ int main() {
         batch_cfg.serial_verify = false;
         auto batch_res = runtime::mtp::create_mtp_spec_batch_context(
             executor, drafter_input, gdn_pool, arena, stream, batch_cfg, 2u);
-        check(batch_res.ok(), "create adaptive batch context");
+        check(batch_res.ok(), "create budget batch context");
         if (batch_res.ok()) {
             runtime::mtp::MtpSpecBatchContext batch_ctx = batch_res.release();
             auto s0_res = state::create_paged_sequence_state(
                 seq_pool, gdn_pool, kv_pool, max_seq_len, stream);
             auto s1_res = state::create_paged_sequence_state(
                 seq_pool, gdn_pool, kv_pool, max_seq_len, stream);
-            check(s0_res.ok() && s1_res.ok(), "adaptive batch seqs create");
+            check(s0_res.ok() && s1_res.ok(), "budget batch seqs create");
             if (s0_res.ok() && s1_res.ok()) {
                 PagedSequenceState s0 = s0_res.release();
                 PagedSequenceState s1 = s1_res.release();
@@ -658,7 +730,7 @@ int main() {
                 auto pre1 = runtime::mtp::mtp_spec_prefill(
                     *batch_ctx.drafters[1], executor, s1, p1.data(),
                     static_cast<uint32_t>(p1.size()), sampling);
-                check(pre0.ok() && pre1.ok(), "adaptive batch prefills ok");
+                check(pre0.ok() && pre1.ok(), "budget batch prefills ok");
                 if (pre0.ok() && pre1.ok()) {
                     int32_t pend0 = pre0.value().pending_token;
                     int32_t pend1 = pre1.value().pending_token;
@@ -679,32 +751,32 @@ int main() {
                         slots[1].remaining_tokens = 16u;
                         slots[1].ignore_eos = true;
                         auto stepped = runtime::mtp::mtp_spec_step_batch(batch_ctx, slots);
-                        check(stepped.ok(), "adaptive K=0 batched decode ok: " +
+                        check(stepped.ok(), "budget K=0 batched decode ok: " +
                                                 stepped.status().message());
                         if (!stepped.ok()) break;
                         check(stepped.value().draft_forwards == 0u,
-                              "adaptive K=0 runs zero draft forwards");
+                              "budget K=0 runs zero draft forwards");
                         check(stepped.value().verify_chunks == 1u,
-                              "adaptive K=0 batches decode into one forward");
+                              "budget K=0 batches decode into one forward");
                         check(stepped.value().slots[0].emitted_count == 1u &&
                                   stepped.value().slots[1].emitted_count == 1u,
-                              "adaptive K=0 emits 1 token per slot");
+                              "budget K=0 emits 1 token per slot");
                         pend0 = stepped.value().slots[0].pending_token;
                         pend1 = stepped.value().slots[1].pending_token;
                     }
                     check(batch_ctx.drafters[0]->kv_valid_from > 0u &&
                               batch_ctx.drafters[0]->needs_block_align,
-                          "adaptive K=0 records kv_valid_from and block align flag");
+                          "budget K=0 records kv_valid_from and block align flag");
                     auto& d = *batch_ctx.drafters[0];
                     auto snapshot = runtime::mtp::mtp_save_draft_snapshot(d, s0.position, stream);
-                    check(snapshot.ok(), "save adaptive KV gap");
+                    check(snapshot.ok(), "save budget KV gap");
                     if (snapshot.ok()) {
                         const auto expected_from = d.kv_valid_from;
                         check(runtime::mtp::mtp_drafter_reset_sequence(d, stream).ok(),
-                              "reset adaptive drafter");
+                              "reset budget drafter");
                         check(runtime::mtp::mtp_restore_draft_snapshot(d, snapshot.value(), stream).ok() &&
                                   d.kv_valid_from == expected_from && d.needs_block_align && !d.sink_valid,
-                              "restore adaptive KV gap");
+                              "restore budget KV gap");
                     }
                     runtime::mtp::MtpSpecBatchSlot slot{};
                     slot.drafter = &d;
@@ -717,19 +789,19 @@ int main() {
                     for (unsigned round = 0; round < 4u; ++round) {
                         const bool aligned = d.last_position % 4u == 0u;
                         auto resumed = runtime::mtp::mtp_spec_step_batch(batch_ctx, {&slot, 1u});
-                        check(resumed.ok(), "adaptive resume: " + resumed.status().message());
+                        check(resumed.ok(), "budget resume: " + resumed.status().message());
                         if (!resumed.ok()) break;
                         check((resumed.value().draft_forwards != 0u) == aligned,
-                              "adaptive resume follows four-token boundary");
+                              "budget resume follows four-token boundary");
                         if (aligned) break;
                         slot.pending_token = resumed.value().slots[0].pending_token;
                     }
                 }
-                check(state::release_paged_sequence_state(s0, stream).ok(), "adaptive s0 release");
-                check(state::release_paged_sequence_state(s1, stream).ok(), "adaptive s1 release");
+                check(state::release_paged_sequence_state(s0, stream).ok(), "budget s0 release");
+                check(state::release_paged_sequence_state(s1, stream).ok(), "budget s1 release");
             }
             check(runtime::mtp::shutdown_mtp_spec_batch_context(batch_ctx).ok(),
-                  "adaptive batch shutdown");
+                  "budget batch shutdown");
         }
     }
 

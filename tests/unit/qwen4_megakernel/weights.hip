@@ -11,7 +11,7 @@ void apply_qwen4_config(shelf::runtime::ExecutorConfig& ec,
     ec.kv.head_dim = static_cast<std::uint32_t>(cfg.attention_head_dim);
     ec.kv.kv_heads = static_cast<std::uint32_t>(cfg.num_key_value_heads);
     ec.kv.num_attention_layers =
-        shelf::qwen35::qwen35_stage_attention_layers(cfg, {});
+        static_cast<std::uint32_t>(shelf::qwen4::count_layer_topology(cfg).attention_layers);
     ec.gdn_key_heads = static_cast<std::uint32_t>(cfg.linear_num_key_heads);
     if (shelf::qwen4::qwen4_35b_megakernel_capable(cfg, weights)) {
         ec.custom_decode.dispatch_tag = 2u;
@@ -24,6 +24,7 @@ void apply_qwen4_config(shelf::runtime::ExecutorConfig& ec,
         ec.custom_decode.graph_compatible = &shelf::qwen4::qwen4_35b_megakernel_graph_compatible;
         ec.custom_decode.destroy_cache = &shelf::qwen4::destroy_qwen4_35b_megakernel_cache_opaque;
         ec.custom_decode.verify_batch_row_budget = &shelf::qwen4::qwen4_35b_verify_batch_row_budget;
+        ec.custom_decode.tp4_verify_batch = true;
         ec.custom_decode.max_decode_graph_requests = shelf::kernel::kQwen4_35bVerifyMaxM;
         ec.custom_decode.require_zero_target_taps = false;
     }
@@ -408,7 +409,7 @@ void build_synthetic_weights(shelf::gpu::GpuArena& arena,
         f.gate_experts = shared_gate_exp;
         f.up_experts = shared_up_exp;
         f.down_experts = shared_down_exp;
-        f.experts = {256u, 256u, 0u};
+        f.num_experts = 256u;
         f.gate_experts_host = make_empty_host(512u, H);
         f.up_experts_host = make_empty_host(512u, H);
         f.down_experts_host = make_empty_host(H, 512u);

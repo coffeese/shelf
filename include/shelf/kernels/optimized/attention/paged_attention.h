@@ -30,12 +30,14 @@ inline constexpr uint64_t rotg4_prefill_splitkv_scratch_bytes(
 // workgroup per (row, q_head). The predicates are per dtype because the split and reduce
 // kernels are separate instantiations: planning splits for a dtype that has no instantiation
 // makes the launch fail with hipErrorInvalidValue instead of falling back.
-inline constexpr bool paged_attention_bf16_split_supports(uint32_t q_per_kv) {
-    return q_per_kv == 4u || q_per_kv == 6u || q_per_kv == 8u;
+inline constexpr bool paged_attention_bf16_split_supports(uint32_t q_per_kv, uint32_t head_dim = 0u) {
+    return q_per_kv == 4u || q_per_kv == 6u || q_per_kv == 8u ||
+           (q_per_kv == 16u && head_dim == 128u);
 }
 
-inline constexpr bool paged_attention_fp8_split_supports(uint32_t q_per_kv) {
-    return q_per_kv == 4u || q_per_kv == 6u || q_per_kv == 8u;
+inline constexpr bool paged_attention_fp8_split_supports(uint32_t q_per_kv, uint32_t head_dim = 0u) {
+    return q_per_kv == 4u || q_per_kv == 6u || q_per_kv == 8u ||
+           (q_per_kv == 16u && head_dim == 128u);
 }
 
 inline constexpr const char* kPagedAttentionBf16Symbol =
@@ -113,6 +115,7 @@ struct PagedAttentionCommonArgs {
     uint32_t mask_stride = 0;
     uint32_t mask_blocks = 0;
     uint32_t mask_block_shift = 0;
+    uint32_t sliding_window = 0;
 };
 
 struct PagedAttentionBf16Args {
@@ -152,6 +155,7 @@ static_assert(offsetof(PagedAttentionCommonArgs, block_mask) == 144);
 static_assert(offsetof(PagedAttentionCommonArgs, mask_stride) == 152);
 static_assert(offsetof(PagedAttentionCommonArgs, mask_blocks) == 156);
 static_assert(offsetof(PagedAttentionCommonArgs, mask_block_shift) == 160);
+static_assert(offsetof(PagedAttentionCommonArgs, sliding_window) == 164);
 static_assert(sizeof(PagedAttentionBf16Args) == 184);
 static_assert(alignof(PagedAttentionBf16Args) == 8);
 static_assert(offsetof(PagedAttentionBf16Args, k_pool) == 168);
@@ -254,7 +258,43 @@ launch_attention_paged_prefill_rotg4_splitkv(
     const uint8_t* k_host_pool = nullptr,
     const uint8_t* v_host_pool = nullptr,
     uint32_t vram_num_pages = 0u,
+    uint32_t host_num_pages = 0u,
+    uint32_t min_visible_tokens = 0u);
+
+hipError_t
+launch_attention_paged_prefill_rotg4_sparse_d128(
+    const PagedAttentionCommonArgs& common,
+    const uint8_t* k_pool,
+    const uint8_t* v_pool,
+    const uint16_t* k_sink_pool,
+    const uint16_t* v_sink_pool,
+    const uint32_t* page_sink_ids,
+    uint32_t sink_slots,
+    uint32_t sink_slot_tokens,
+    RotG4KVCacheFormat format,
+    const uint32_t* selected_pages,
+    const uint32_t* d_selected_count,
+    const uint32_t* tile_compact_bits,
+    uint32_t tile_compact_words,
+    uint32_t max_selected_pages,
+    void* scratch,
+    uint64_t scratch_bytes,
+    hipStream_t stream,
+    const uint8_t* k_host_pool = nullptr,
+    const uint8_t* v_host_pool = nullptr,
+    uint32_t vram_num_pages = 0u,
     uint32_t host_num_pages = 0u);
+
+hipError_t
+launch_attention_paged_prefill_bf16_sparse_d128(
+    const PagedAttentionCommonArgs& common,
+    const bf16_t* k_pool,
+    const bf16_t* v_pool,
+    const uint32_t* selected_pages,
+    const uint32_t* d_selected_count,
+    const uint32_t* tile_compact_bits,
+    uint32_t tile_compact_words,
+    hipStream_t stream);
 
 hipError_t
 launch_attention_paged_prefill_fp8_e4m3(
@@ -332,6 +372,7 @@ hipError_t launch_rotg4_kv_dequant(
     uint32_t num_pages,
     uint32_t page_tokens,
     uint32_t kv_heads,
-    hipStream_t stream);
+    hipStream_t stream,
+    uint32_t head_dim = 256u);
 
 }  // namespace shelf::kernel

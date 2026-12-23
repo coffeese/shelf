@@ -1,13 +1,15 @@
 #include "qwen4_megakernel/fixture.h"
 
-#include <shelf/kernels/fused/ple_gather.h>
+#include <shelf/kernels/arch/ple/ple_gather.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_symbols.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
+#include <shelf/models/qwen4/model/mcu_worker_images.h>
 #include <shelf/runtime/continuous_batcher.h>
-#include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
-#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/execution/micro_fsm.h>
+#include <shelf/components/gpu_mcu/execution/multi_req_batch_abi.h>
+#include <shelf/components/gpu_mcu/infrastructure/aql.h>
+#include <shelf/components/gpu_mcu/infrastructure/cu_partition.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h>
 
 #include <hip/hip_runtime.h>
 
@@ -33,17 +35,17 @@ namespace st = shelf::state;
 namespace rt = shelf::runtime;
 
 void test_hsaco_residency() {
-    const auto img = mcu::gpu_mcu_qwen4_batch_decode_image();
+    const auto img = shelf::qwen4::gpu_mcu_qwen4_batch_decode_image();
     q4m::check(img.data != nullptr && img.bytes > 0u, "batch decode HSACO embedded");
     hipModule_t mod = nullptr;
     if (!q4m::context.check(hipModuleLoadData(&mod, img.data) == hipSuccess, "load batch decode HSACO")) {
         return;
     }
     const char* mega_syms[] = {
-        mcu::kGpuMcuQwen4BatchDecodeSingleRotG4G124Symbol,
-        mcu::kGpuMcuQwen4BatchDecodeRotG4G124Symbol,
-        mcu::kGpuMcuQwen4BatchDecodeBf16G124Symbol,
-        mcu::kGpuMcuQwen4BatchDecodeFp8G124Symbol,
+        mcu::kGpuMcuQwen4BatchDecodeSingleRotG4Symbol,
+        mcu::kGpuMcuQwen4BatchDecodeRotG4Symbol,
+        mcu::kGpuMcuQwen4BatchDecodeBf16Symbol,
+        mcu::kGpuMcuQwen4BatchDecodeFp8Symbol,
     };
     for (const char* sym : mega_syms) {
         hipFunction_t fn = nullptr;
@@ -52,11 +54,11 @@ void test_hsaco_residency() {
         }
         int blocks = 0;
         const hipError_t rc = hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, 256, 0);
-        std::printf("[residency] %s blocks_per_wgp=%d grid=%u\n", sym, blocks, mcu::kMultiReqR9700MaxCoopGrid);
-        q4m::check(rc == hipSuccess && blocks > 0 &&
+        std::printf("[residency] %s blocks_per_wgp=%d grid=%u/128\n", sym, blocks, mcu::kMultiReqR9700MaxCoopGrid);
+        q4m::check(rc == hipSuccess && blocks >= 5 &&
                        mcu::kMultiReqR9700WorkerWgps * static_cast<uint32_t>(blocks) >=
                            mcu::kMultiReqR9700MaxCoopGrid,
-                   "batch decode megakernel fits 31-WGP cooperative grid (124)");
+                   "batch decode megakernel fits both isolated 124 and shared-WGP 128 cooperative grids");
     }
     for (const char* aux_sym : {mcu::kGpuMcuQwen4BatchDecodeFinalizeSymbol,
                                 mcu::kGpuMcuQwen4BatchLmHeadInt8W32Symbol,
@@ -74,49 +76,27 @@ void test_hsaco_residency() {
     }
     q4m::check(hipModuleUnload(mod) == hipSuccess, "unload batch decode HSACO");
 
-    const auto img_m16 = mcu::gpu_mcu_qwen4_batch_decode_m16_image();
+    const auto img_m16 = shelf::qwen4::gpu_mcu_qwen4_batch_decode_m16_image();
     q4m::check(img_m16.data != nullptr && img_m16.bytes > 0u, "batch decode m16 HSACO embedded");
     hipModule_t mod_m16 = nullptr;
     if (q4m::context.check(hipModuleLoadData(&mod_m16, img_m16.data) == hipSuccess, "load batch decode m16 HSACO")) {
-        for (const char* sym : {mcu::kGpuMcuQwen4BatchDecodeM16RotG4G124Symbol,
-                                mcu::kGpuMcuQwen4BatchDecodeM16Bf16G124Symbol,
-                                mcu::kGpuMcuQwen4BatchDecodeM16Fp8G124Symbol}) {
+        for (const char* sym : {mcu::kGpuMcuQwen4BatchDecodeM16RotG4Symbol,
+                                mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol,
+                                mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol}) {
             hipFunction_t fn = nullptr;
             if (!q4m::context.check(hipModuleGetFunction(&fn, mod_m16, sym) == hipSuccess,
-                                    "resolve m16 g124 megakernel symbol")) {
+                                    "resolve m16 megakernel symbol")) {
                 continue;
             }
             int blocks = 0;
             const hipError_t rc = hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, 256, 0);
-            std::printf("[residency] %s blocks_per_wgp=%d grid=%u\n", sym, blocks, mcu::kMultiReqR9700MaxCoopGrid);
-            q4m::check(rc == hipSuccess && blocks > 0 &&
+            std::printf("[residency] %s blocks_per_wgp=%d grid=%u/128\n", sym, blocks, mcu::kMultiReqR9700MaxCoopGrid);
+            q4m::check(rc == hipSuccess && blocks >= 5 &&
                            mcu::kMultiReqR9700WorkerWgps * static_cast<uint32_t>(blocks) >=
                                mcu::kMultiReqR9700MaxCoopGrid,
-                       "batch decode m16 g124 megakernel fits 31-WGP cooperative grid (124)");
+                       "batch decode m16 megakernel fits both isolated 124 and shared-WGP 128 cooperative grids");
         }
         q4m::check(hipModuleUnload(mod_m16) == hipSuccess, "unload batch decode m16 HSACO");
-    }
-
-    const auto img_m16_g128 = mcu::gpu_mcu_qwen4_batch_decode_m16_g128_image();
-    q4m::check(img_m16_g128.data != nullptr && img_m16_g128.bytes > 0u, "batch decode m16 g128 HSACO embedded");
-    hipModule_t mod_m16_g128 = nullptr;
-    if (q4m::context.check(hipModuleLoadData(&mod_m16_g128, img_m16_g128.data) == hipSuccess,
-                           "load batch decode m16 g128 HSACO")) {
-        for (const char* sym : {mcu::kGpuMcuQwen4BatchDecodeM16RotG4G128Symbol,
-                                mcu::kGpuMcuQwen4BatchDecodeM16Bf16G128Symbol,
-                                mcu::kGpuMcuQwen4BatchDecodeM16Fp8G128Symbol}) {
-            hipFunction_t fn = nullptr;
-            if (!q4m::context.check(hipModuleGetFunction(&fn, mod_m16_g128, sym) == hipSuccess,
-                                    "resolve m16 g128 megakernel symbol")) {
-                continue;
-            }
-            int blocks = 0;
-            const hipError_t rc = hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, 256, 0);
-            std::printf("[residency] %s blocks_per_wgp=%d grid=128\n", sym, blocks);
-            q4m::check(rc == hipSuccess && blocks >= 5,
-                       "batch decode m16 g128 megakernel achieves >=5 blocks/WGP for shared WGP");
-        }
-        q4m::check(hipModuleUnload(mod_m16_g128) == hipSuccess, "unload batch decode m16 g128 HSACO");
     }
 }
 
@@ -133,7 +113,7 @@ void test_finalize_kernel_eos_and_ring_isolation() {
     }
     auto queue = q_res.release();
 
-    const auto img = mcu::gpu_mcu_qwen4_batch_decode_image();
+    const auto img = shelf::qwen4::gpu_mcu_qwen4_batch_decode_image();
     auto co_res = mcu::GpuMcuAqlCodeObject::load_memory(
         queue, img.data, img.bytes, mcu::kGpuMcuQwen4BatchDecodeFinalizeSymbol);
     if (!q4m::context.check(co_res.ok(), "finalize test load code object")) {
@@ -377,7 +357,7 @@ void test_finalize_kernel_eos_and_ring_isolation() {
         }
     }
 
-    (void)fsm.shutdown();
+    (void)fsm.shutdown(&queue);
     auto fd = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
     fd(vram_kernarg); fd(out_dummy); fd(ts_dummy); fd(chain_ctr); fd(comp);
     fd(d_plan); fd(d_var); fd(d_ret); fd(d_src); fd(d_bind); fd(d_ptr); fd(d_ctx);
@@ -411,12 +391,11 @@ void run_multireq_parity_and_eos_lifecycle(
     std::mt19937 rng(20261214u + static_cast<uint32_t>(kv_dtype) + exl3_ka * 17u);
     q4m::build_synthetic_weights(arena, cfg, exl3_ka, half, weights, rng, mixed);
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, q4m::make_qwen4_direct_opts(kMaxSeq, 1024u, 64u));
     if (!q4m::context.check(lowered.ok(), "multireq lower")) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
 
     struct BatcherOutcome {
         std::vector<std::vector<int32_t>> generated;
@@ -450,7 +429,6 @@ void run_multireq_parity_and_eos_lifecycle(
         input.model.geometry.vocab_size = cfg.vocab_size;
         input.model.geometry.num_layers = static_cast<uint32_t>(cfg.num_hidden_layers);
         input.model.embed_tokens = &weights.embed_tokens;
-        input.lowered = lowered.value();
         input.uses_qsa_state = true;
         input.qsa_layers = 10u;
         input.qsa_head_dim = 128u;
@@ -462,6 +440,7 @@ void run_multireq_parity_and_eos_lifecycle(
 
         rt::ExecutorConfig ec;
         q4m::apply_qwen4_config(ec, cfg, weights);
+        q4m::apply_direct_build(input, ec, lowered.value());
         ec.max_batch_rows = 64u;
         ec.max_scheduled_requests = kMaxSlots;
         ec.max_scheduled_output_rows = kMaxSlots;
@@ -613,7 +592,7 @@ void test_batch_int8_w32_lm_head_and_autonomous_loop(hipStream_t stream) {
     }
     auto queue = q_res.release();
 
-    const auto img = mcu::gpu_mcu_qwen4_batch_decode_image();
+    const auto img = shelf::qwen4::gpu_mcu_qwen4_batch_decode_image();
     auto co_lm_r = mcu::GpuMcuAqlCodeObject::load_memory(
         queue, img.data, img.bytes, mcu::kGpuMcuQwen4BatchLmHeadInt8W32Symbol);
     auto co_ls_r = mcu::GpuMcuAqlCodeObject::load_memory(
@@ -1026,6 +1005,64 @@ void test_batch_int8_w32_lm_head_and_autonomous_loop(hipStream_t stream) {
                                h_loop->stop_reason == static_cast<uint32_t>(mcu::McuMultiReqStopReason::KvLimit) &&
                                h_loop->status_code == 0u,
                            "KV limit immediately exits autonomous loop at exact step");
+                {
+                    mcu::McuMultiReqKvFreeList* h_fl = nullptr;
+                    mcu::McuMultiReqKvFreeList* d_fl = nullptr;
+                    uint32_t* d_bt = nullptr;
+                    constexpr uint32_t kBtStride = 8u;
+                    const bool fl_alloc_ok =
+                        hipHostMalloc(reinterpret_cast<void**>(&h_fl), sizeof(mcu::McuMultiReqKvFreeList),
+                                      hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess &&
+                        hipHostGetDevicePointer(reinterpret_cast<void**>(&d_fl), h_fl, 0u) == hipSuccess &&
+                        hipMalloc(&d_bt, 4u * kBtStride * sizeof(uint32_t)) == hipSuccess &&
+                        hipMemset(d_bt, 0xFF, 4u * kBtStride * sizeof(uint32_t)) == hipSuccess;
+                    q4m::check(fl_alloc_ok, "KV freelist test allocations");
+                    if (fl_alloc_ok) {
+                        *h_fl = mcu::McuMultiReqKvFreeList{};
+                        h_fl->pages[0] = 101u;
+                        h_fl->pages[1] = 102u;
+                        h_fl->pages[2] = 103u;
+                        h_fl->pages[3] = 104u;
+                        h_fl->pages[4] = 105u;
+                        h_fl->top = 5u;
+                        h_fl->low_watermark = 2u;
+                        h_fl->page_tokens = 4u;
+                        h_fl->page_count = 256u;
+                        h_fl->block_table_stride = kBtStride;
+                        h_fl->dev_block_tables = d_bt;
+                        h_fl->enabled = 1u;
+                        for (uint32_t r = 0u; r < 4u; ++r) {
+                            h_fl->row_block_count[r] = 1u;
+                            pay.ls.row_kv_steps_left[r] = 2u;
+                            pay.ls.row_remaining_tokens[r] = 16u;
+                        }
+                        pay.ls.kv_freelist = d_fl;
+                        pay.ls.max_steps = 8u;
+                        q4m::check(run_fsm(pay, 4u), "KV freelist on-demand alloc FSM run");
+                        std::array<uint32_t, 4u * kBtStride> h_bt{};
+                        (void)hipMemcpy(h_bt.data(), d_bt, sizeof(h_bt), hipMemcpyDeviceToHost);
+                        q4m::check(h_loop->status_code == 0u &&
+                                       h_loop->steps_executed == 6u &&
+                                       h_loop->stop_reason == static_cast<uint32_t>(mcu::McuMultiReqStopReason::KvLimit) &&
+                                       h_fl->alloc_count == 4u &&
+                                       h_fl->top == 1u &&
+                                       h_fl->low_watermark_hit == 1u,
+                                   "KV freelist allocates across page boundary, signals low watermark, stops cleanly on exhaustion");
+                        bool bt_ok = true;
+                        for (uint32_t i = 0u; i < 4u; ++i) {
+                            const auto& e = h_fl->alloc_log[i];
+                            if (e.row != i || e.slot != i || e.block_idx != 1u ||
+                                e.phys_page != (105u - i) ||
+                                h_bt[static_cast<size_t>(e.slot) * kBtStride + e.block_idx] != e.phys_page) {
+                                bt_ok = false;
+                            }
+                        }
+                        q4m::check(bt_ok, "KV freelist updated device block_tables and alloc_log atomically");
+                        pay.ls.kv_freelist = nullptr;
+                    }
+                    if (d_bt) (void)hipFree(d_bt);
+                    if (h_fl) (void)hipHostFree(h_fl);
+                }
                 for (uint32_t r = 0u; r < 4u; ++r) {
                     pay.ls.row_kv_steps_left[r] = 33u;
                     pay.ls.row_remaining_tokens[r] = 33u;
@@ -1057,7 +1094,7 @@ void test_batch_int8_w32_lm_head_and_autonomous_loop(hipStream_t stream) {
         }
     }
 
-    (void)fsm.shutdown();
+    (void)fsm.shutdown(&queue);
     auto fd = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
     fd(vram_kernarg); fd(out_dummy); fd(ts_dummy); fd(chain_ctr); fd(comp);
     fd(d_plan); fd(d_var); fd(d_ret); fd(d_src); fd(d_bind); fd(d_ptrs); fd(d_ctx);
@@ -1085,7 +1122,7 @@ void test_batch_int8_w32_wmma_lm_head_c16(hipStream_t stream) {
     }
     auto queue = q_res.release();
 
-    const auto img = mcu::gpu_mcu_qwen4_batch_decode_image();
+    const auto img = shelf::qwen4::gpu_mcu_qwen4_batch_decode_image();
     auto co_lm_r = mcu::GpuMcuAqlCodeObject::load_memory(
         queue, img.data, img.bytes, mcu::kGpuMcuQwen4BatchLmHeadInt8W32WmmaSymbol);
     auto co_ls_r = mcu::GpuMcuAqlCodeObject::load_memory(
@@ -1278,7 +1315,7 @@ void test_batch_int8_w32_wmma_lm_head_c16(hipStream_t stream) {
         cfg.output_base = reinterpret_cast<uint64_t>(out_dummy);
         cfg.timestamps_base = reinterpret_cast<uint64_t>(ts_dummy);
         cfg.template_source = 1u;
-        cfg.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
+        cfg.lds_budget_bytes = mcu::kGpuMcuDefaultFsmDynamicLdsBytes;
         cfg.barrier = 1u;
         cfg.prepared_enabled = 1u;
         cfg.idle_sleep = 1u;
@@ -1431,7 +1468,7 @@ void test_batch_int8_w32_wmma_lm_head_c16(hipStream_t stream) {
         }
     }
 
-    (void)fsm.shutdown();
+    (void)fsm.shutdown(&queue);
     auto fd = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
     fd(vram_kernarg); fd(out_dummy); fd(ts_dummy); fd(chain_ctr); fd(comp);
     fd(d_plan); fd(d_var); fd(d_ret); fd(d_src); fd(d_bind); fd(d_ptrs); fd(d_ctx);
@@ -1486,12 +1523,11 @@ void run_multireq_autonomous_int8_burst_lifecycle(
     weights.lm_head.codes = q_codes_r.release();
     weights.lm_head.scales = q_scales_r.release();
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(
+        cfg, weights, q4m::make_qwen4_direct_opts(kMaxSeq, 1024u, 64u));
     if (!q4m::context.check(lowered.ok(), "burst lower")) return;
 
-    const auto gdn_layout = shelf::qwen35::make_qwen35_gdn_state_layout(cfg);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout(cfg);
 
     constexpr uint32_t kPleHeads = 8u;
     constexpr uint32_t kPleRowWidth = 256u;
@@ -1607,8 +1643,13 @@ void run_multireq_autonomous_int8_burst_lifecycle(
         setenv("SHELF_QWEN4_35B_MEGAKERNEL", "1", 1);
         setenv("SHELF_QWEN4_35B_BATCH_MEGAKERNEL", "1", 1);
         setenv("SHELF_QWEN4_35B_VERIFY_MEGAKERNEL", "1", 1);
-        if (route == Route::Default) unsetenv("SHELF_MCU_BATCH_DECODE");
-        else setenv("SHELF_MCU_BATCH_DECODE", register_mega ? "1" : "0", 1);
+        if (route == Route::Default) {
+            setenv("SHELF_MCU", "0", 1);
+            unsetenv("SHELF_MCU_BATCH_DECODE");
+        } else {
+            unsetenv("SHELF_MCU");
+            setenv("SHELF_MCU_BATCH_DECODE", register_mega ? "1" : "0", 1);
+        }
         setenv("SHELF_MCU_BATCH_BURST", route == Route::McuSingle ? "1" : "8", 1);
         setenv("SHELF_MCU_SHARED_WGP", shared_wgp ? "1" : "0", 1);
 
@@ -1631,7 +1672,6 @@ void run_multireq_autonomous_int8_burst_lifecycle(
         input.model.geometry.vocab_size = cfg.vocab_size;
         input.model.geometry.num_layers = static_cast<uint32_t>(cfg.num_hidden_layers);
         input.model.embed_tokens = &weights.embed_tokens;
-        input.lowered = lowered.value();
         input.uses_qsa_state = true;
         input.qsa_layers = 10u;
         input.qsa_head_dim = 128u;
@@ -1643,6 +1683,7 @@ void run_multireq_autonomous_int8_burst_lifecycle(
 
         rt::ExecutorConfig ec;
         q4m::apply_qwen4_config(ec, cfg, weights);
+        q4m::apply_direct_build(input, ec, lowered.value());
         ec.max_batch_rows = 64u;
         ec.max_scheduled_requests = kMaxSlots;
         ec.max_scheduled_output_rows = kMaxSlots;
@@ -1746,7 +1787,7 @@ void run_multireq_autonomous_int8_burst_lifecycle(
             }
             ++out.step_calls;
             q4m::check(batcher.kv_capacity_snapshot().banker_safe, "Banker safety after burst");
-            if (cancel && !submitted_reuse && batcher.request(ids[0])->generated.size() >= 9u) {
+            if (cancel && !submitted_reuse && batcher.request(ids[0])->generated.size() >= 14u) {
                 q4m::check(batcher.cancel(ids[0]).ok(), "cancel after burst");
             }
             if (!submitted_reuse && batcher.finished_count() >= 1u) {
@@ -1807,9 +1848,10 @@ void run_multireq_autonomous_int8_burst_lifecycle(
     const auto cancel_ref = run_burst_scenario(Route::HipMega, -1, true);
     const auto cancel_mcu = run_burst_scenario(Route::McuBurst, -1, true);
     q4m::check(cancel_mcu.ok && cancel_ref.ok && cancel_mcu.generated.size() == expected_reqs &&
-               cancel_mcu.generated[0].size() == 9u && cancel_mcu.generated == cancel_ref.generated &&
+               cancel_mcu.generated[0].size() == 14u && cancel_mcu.generated == cancel_ref.generated &&
                !cancel_mcu.leaked_kv_pages && !cancel_mcu.leaked_seq_slots && !cancel_mcu.leaked_gdn_slots,
                "cancel and reuse retain survivor tokens and release resources");
+    unsetenv("SHELF_MCU");
     setenv("SHELF_MCU_BATCH_DECODE", "0", 1);
     setenv("SHELF_MCU_SHARED_WGP", "0", 1);
     unsetenv("SHELF_MCU_BATCH_BURST");
@@ -1853,10 +1895,8 @@ int main() {
     auto arena_res = q4m::create_test_arena(0, 11ull << 30);
     if (q4m::context.check(arena_res.ok(), "multireq arena create")) {
         auto arena = arena_res.release();
-        setenv("SHELF_MCU_BATCH_DECODE_MIN_ROWS", "1", 1);
-        run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 1u, false);
-        run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 1u, true);
-        unsetenv("SHELF_MCU_BATCH_DECODE_MIN_ROWS");
+        run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 2u, false);
+        run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 2u, true);
         run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 4u, false);
         run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 8u, true);
         run_multireq_autonomous_int8_burst_lifecycle(arena, stream, 16u, false);

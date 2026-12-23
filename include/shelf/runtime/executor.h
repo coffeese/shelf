@@ -1,27 +1,20 @@
 #pragma once
 #include <shelf/inference/scheduling/stop_tokens.h>
-#include <shelf/runtime/graph/lowered_primitives.h>
-#include <shelf/runtime/parallel/stage_range.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <shelf/runtime/model_geometry.h>
 #include <shelf/runtime/rope_profile.h>
-#include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/presence_penalty.h>
 #include <shelf/weights/matrix_weight.h>
-#include <shelf/runtime/parallel/tensor_parallel_context.h>
+#include <shelf/runtime/tp/tensor_parallel_context.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/inference/execution/elementwise_dispatch.h>
-#include <shelf/inference/execution/embedding_dispatch.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/inference/execution/gdn_conv_dispatch.h>
 #include <shelf/inference/execution/gdn_recurrence_dispatch.h>
 #include <shelf/inference/execution/kv_append_dispatch.h>
-#include <shelf/inference/execution/kv_calib_dump.h>
-#include <shelf/inference/execution/l2_normalize_dispatch.h>
 #include <shelf/inference/execution/optimized_dispatch.h>
 #include <shelf/inference/execution/paged_attention_dispatch.h>
 #include <shelf/inference/execution/physical_launch.h>
-#include <shelf/inference/execution/program_executor.h>
-#include <shelf/inference/execution/rope_dispatch.h>
 #include <shelf/inference/execution/sampling_dispatch.h>
 #include <shelf/inference/execution/spec_decode_context.h>
 #include <shelf/inference/scheduling/scheduled_batch.h>
@@ -36,11 +29,11 @@
 #include <shelf/kernels/kv_types.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/inference/state/ple_conv_state_pool.h>
+#include <shelf/inference/state/swa_ring_kv_pool.h>
 #include <shelf/inference/state/state_pool.h>
 #include <shelf/runtime/batch/device_batch_context.h>
-#include <shelf/runtime/program/program.h>
-#include <shelf/runtime/program/program_pass.h>
-#include <shelf/runtime/staging_layout.h>
+#include <shelf/runtime/cvec.h>
+#include <shelf/runtime/token_prefetcher.h>
 #include <shelf/runtime/tp/tp_execution.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/runtime/execution/row_bucket.h>
@@ -98,68 +91,32 @@ using ::shelf::execution::KernelMode;
 using ::shelf::execution::SemPath;
 using ::shelf::execution::SpecDecodeContext;
 using ::shelf::execution::ValueTraceSink;
-using ::shelf::execution::execute_program;
-using ::shelf::execution::execute_program_range;
-using ::shelf::execution::execute_program_tp_ranges;
 using ::shelf::execution::kDecodeAttnPartialBytes;
 using ::shelf::execution::kHostExternalValueCapacity;
 using ::shelf::execution::kPagedAttentionPrefillMinRows;
 using ::shelf::execution::kPagedAttentionSplitMinVisible;
 using ::shelf::execution::kPhysicalPagedAttentionMaxKernels;
 using ::shelf::execution::kPhysicalPagedAttentionMaxPrefillRegions;
-using ::shelf::execution::kv_calib_dump_maybe;
-using ::shelf::execution::launch_kv_append_physical;
-using ::shelf::execution::launch_paged_attention_physical;
-using ::shelf::execution::launch_rope_physical;
 using ::shelf::execution::make_paged_attention_plan_key;
-using ::shelf::execution::paged_attention_plan_signature;
 using ::shelf::execution::perf_stats_dump;
 using ::shelf::execution::perf_stats_enabled;
 using ::shelf::execution::perf_stats_instance;
 using ::shelf::execution::perf_stats_reset;
 using ::shelf::execution::plan_paged_attention;
+using ::shelf::execution::current_kernel_mode;
 using ::shelf::execution::read_kernel_mode;
+using ::shelf::execution::ScopedKernelModeOverride;
 using ::shelf::execution::record_degraded_dispatch;
 using ::shelf::execution::record_fallback_dispatch;
 using ::shelf::execution::record_logical_dispatch;
 using ::shelf::execution::record_optimized_dispatch;
 using ::shelf::execution::record_optimized_op;
 using ::shelf::execution::record_physical_launch;
-using ::shelf::execution::resolve_activation_quantize_physical;
-using ::shelf::execution::resolve_bf16_physical;
-using ::shelf::execution::resolve_elementwise_physical;
-using ::shelf::execution::resolve_embedding_physical;
-using ::shelf::execution::resolve_gdn_conv1d_physical;
-using ::shelf::execution::resolve_gdn_recurrence_args;
-using ::shelf::execution::resolve_gdn_recurrence_physical;
-using ::shelf::execution::resolve_host_value;
-using ::shelf::execution::resolve_kv_append_args;
-using ::shelf::execution::resolve_kv_append_physical;
-using ::shelf::execution::resolve_l2_normalize_physical;
-using ::shelf::execution::resolve_paged_attention_args;
-using ::shelf::execution::resolve_paged_attention_physical;
-using ::shelf::execution::resolve_paged_attention_physical_static_plan;
-using ::shelf::execution::resolve_paged_attention_physical_static_prefill;
-using ::shelf::execution::resolve_rmsnorm_physical;
-using ::shelf::execution::resolve_rope_physical;
-using ::shelf::execution::rmsnorm_kd;
 using ::shelf::execution::semantic_timing_begin;
 using ::shelf::execution::semantic_timing_enabled;
 using ::shelf::execution::semantic_timing_end;
 using ::shelf::execution::semantic_timing_finish;
 using ::shelf::execution::semantic_timing_start;
-using ::shelf::execution::try_launch_activation_quantize;
-using ::shelf::execution::try_launch_elementwise;
-using ::shelf::execution::try_launch_embedding;
-using ::shelf::execution::try_launch_gdn_conv1d;
-using ::shelf::execution::try_launch_gdn_recurrence;
-using ::shelf::execution::try_launch_kv_append;
-using ::shelf::execution::try_launch_l2_normalize;
-using ::shelf::execution::try_launch_optimized;
-using ::shelf::execution::try_launch_paged_attention;
-using ::shelf::execution::try_launch_rmsnorm;
-using ::shelf::execution::try_launch_rope;
-using ::shelf::execution::try_launch_sampling;
 using ::shelf::execution::upload_host_parameter_table;
 using ::shelf::execution::upload_host_weight_table;
 using ::shelf::scheduling::ScheduledRequest;
@@ -211,6 +168,63 @@ using GeometryValidator = std::function<Status(
     const GdnStatePoolLayout&,
     const PagedKVPool&)>;
 
+struct DirectForwardPlanSpec {
+    std::size_t workspace_bytes = 0u;
+    std::uint32_t external_input_count = 1u;
+    std::uint32_t external_output_count = 4u;
+    std::size_t logits_width = 0u;
+    bool needs_exl3_workspace = false;
+    bool needs_qsa_workspace = false;
+    bool has_hc_prefill_w8a8 = false;
+    std::uint32_t head_screen_weight_slot = UINT32_MAX;
+    std::uint32_t qsa_window_size = 0u;
+    std::uint32_t qsa_block_size = 0u;
+    std::size_t tp_max_combine_bytes = 0u;
+    bool tp_has_vocab_argmax = false;
+};
+
+using DirectForwardFn = Status (*)(
+    void* model_state,
+    ::shelf::execution::HostExecutionContext& ctx,
+    hipStream_t stream);
+
+using DirectTpForwardFn = Status (*)(
+    void* model_state,
+    ::shelf::execution::HostExecutionContext& ctx,
+    hipStream_t stream,
+    ::shelf::runtime::TpBarrierHook* tp_barrier,
+    int tp_rank);
+
+using DirectAttentionPlanSigFn = bool (*)(
+    void* model_state,
+    const ::shelf::execution::HostExecutionContext& ctx,
+    bool use_prefill,
+    uint32_t& out_key);
+
+using DirectQsaReplayFn = Status (*)(
+    void* model_state,
+    ::shelf::execution::HostExecutionContext& ctx,
+    hipStream_t stream);
+
+using DirectDisableVocabParallelLmHeadFn = void (*)(
+    void* model_state,
+    uint32_t local_vocab) noexcept;
+
+struct DirectForwardHooks {
+    DirectForwardFn run = nullptr;
+    DirectTpForwardFn run_tp = nullptr;
+    DirectAttentionPlanSigFn attention_plan_sig = nullptr;
+    DirectQsaReplayFn qsa_replay = nullptr;
+    DirectDisableVocabParallelLmHeadFn disable_vocab_parallel_lm_head = nullptr;
+    DirectForwardPlanSpec plan_spec{};
+    std::shared_ptr<void> state;
+    bool active() const noexcept {
+        return run != nullptr || run_tp != nullptr;
+    }
+};
+
+struct DFlash2AdaptiveCostProfile;
+
 struct ExecutorConfig {
     bool pipeline_draft_depths = false;
     uint32_t staging_slots() const noexcept { return pipeline_draft_depths ? 4u : 2u; }
@@ -232,11 +246,6 @@ struct ExecutorConfig {
     EffectiveRopeProfile rope_profile;
     // Empty retains the legacy single-table profile and theta.
     std::vector<EffectiveRopeProfile> rope_profiles;
-    ::shelf::runtime::PipelineStage stage;
-    // Width of the hidden a pipeline stage receives and emits. 0 uses the model's own
-    // hidden size. A family whose stage boundary carries a wider stream (Qwen4Exp's
-    // hyper-connection stack) states it here so the transfer buffers are sized for it.
-    std::uint32_t pipeline_hidden_width = 0;
     bool emit_normed_token_hidden = false;
     bool external_hidden_input = false;
     // 0 means the family's hidden size. Qwen4Exp's MTP block consumes the pre-mixer wide
@@ -249,13 +258,6 @@ struct ExecutorConfig {
     // Largest rotated-domain linear this rank runs, used to size the EXL3 staging planes.
     // An empty shape keeps the model-independent upper bound.
     shelf::weights::Exl3LinearShape exl3_linear_shape;
-    uint32_t loop_depth = 1;
-    LoopGateMode loop_gate = LoopGateMode::Think;
-    float loop_cd_alpha = 0.0f;
-    uint32_t loop_core_start = 0;
-    uint32_t loop_core_end = 0;
-    int32_t loop_think_start_id = 248068;
-    int32_t loop_think_end_id = 248069;
     struct CustomDecodeHooks {
         uint64_t dispatch_tag = 0;
         ::shelf::execution::CustomProgramDispatchFn whole_program_dispatch = nullptr;
@@ -263,37 +265,42 @@ struct ExecutorConfig {
         ::shelf::execution::CustomProgramEligibleFn whole_program_eligible = nullptr;
         ::shelf::execution::CustomProgramFingerprintFn program_fingerprint = nullptr;
         ::shelf::execution::CustomProgramGraphCompatibleFn graph_compatible = nullptr;
-        ::shelf::execution::CustomLayerDispatchFn layer_dispatch = nullptr;
         ::shelf::execution::CustomDecodeCacheDestroyFn destroy_cache = nullptr;
         ::shelf::execution::CustomProgramEligibleFn resident_eligible = nullptr;
         ::shelf::execution::CustomDecodeCacheDestroyFn release_resident = nullptr;
         ::shelf::execution::CustomVerifyBatchRowBudgetFn verify_batch_row_budget = nullptr;
+        const DFlash2AdaptiveCostProfile* dflash2_adaptive_profile = nullptr;
         bool restrict_graph_to_single_decode = false;
         bool require_zero_target_taps = false;
         bool prefer_full_prefill_without_prefix_cache = false;
+        bool tp4_verify_batch = false;
         uint32_t verify_draft_cap = 0;
         uint32_t max_decode_graph_requests = 16u;
+        bool use_batched_exl3 = false;
         uint32_t single_decode_graph_max_visible = 0;
         const char* single_decode_graph_env_override = nullptr;
     };
     CustomDecodeHooks custom_decode{};
+    DirectForwardHooks direct_forward{};
     ::shelf::execution::CustomDecodeCacheDestroyFn destroy_mcu_mtp = nullptr;
     ::shelf::execution::CustomDecodeCacheDestroyFn release_mcu_mtp = nullptr;
     bool (*is_mcu_mtp_resident)(void*) noexcept = nullptr;
     uint32_t (*set_mcu_mtp_max_loop_rounds)(void*, uint32_t) noexcept = nullptr;
+    ::shelf::execution::McuMtpSamplingOverride (*set_mcu_mtp_sampling_override)(
+        void*, ::shelf::execution::McuMtpSamplingOverride) noexcept = nullptr;
     Status (*prepare_mcu_sampling)(void*, std::vector<int32_t>, uint32_t,
                                    gpu_mcu::sampling::InWgpSamplingState&,
                                    uint32_t&, uint32_t&) = nullptr;
-    std::vector<std::shared_ptr<const ::shelf::runtime::IProgramPass>> custom_passes;
     bool default_verify_graph_cache = false;
     bool allow_chunked_recurrent_tree_verify = false;
     bool disable_head_screen = false;
     bool mtp_draft = false;
+    bool allocate_rope_positions = false;
+    uint32_t kv_page_tokens = 16u;
+    ::shelf::kernel::KVCacheDType kv_cache_dtype = ::shelf::kernel::KVCacheDType::BF16;
+    ::shelf::kernel::RotG4KVCacheFormat rotg4_kv_format{};
     shelf::scheduling::StopTokens stop_tokens;
 };
-
-using ::shelf::runtime::DispatchStagingPool;
-using ::shelf::runtime::ProgramStagingMeta;
 
 // What the runtime reads from a loaded model while it runs: the backbone geometry, and the
 // embedding table the drafter looks tokens up in. Both are the same whatever a layer's FFN
@@ -329,6 +336,11 @@ struct ExecutorModelInput {
     bool uses_ple_conv_state = false;
     std::uint32_t ple_conv_layers = 0;
     std::uint32_t ple_conv_channels = 0;
+    bool uses_swa_ring_state = false;
+    std::uint32_t swa_layers = 0;
+    std::uint32_t swa_window = 0;
+    std::uint32_t swa_kv_heads = 0;
+    std::uint32_t swa_head_dim = 0;
 };
 
 struct ModelDefinition {
@@ -468,6 +480,7 @@ struct GraphCacheSlot {
     const void* tree_anc_positions = nullptr;
     const void* tree_committed_end_rows = nullptr;
     const void* tree_row_parent = nullptr;
+    const void* tree_has_mask_dev = nullptr;
     const void* rope_positions = nullptr;
     const void* head_screen_codes_ptr = nullptr;
     uint32_t head_screen_hot = 0;
@@ -475,20 +488,6 @@ struct GraphCacheSlot {
     uint8_t staging_slot = 0;
     bool valid = false;
 };
-
-// True when one program runs a linear carried in the rotated-domain trellis form. The
-// executor's staging planes for that form are large, so they exist only for a program that
-// uses them: everything else takes that arena space as KV pool.
-bool program_needs_exl3_workspace(const ::shelf::runtime::Program& program) noexcept;
-
-// True when any program of the set does. This is what sizes the execution workspace.
-bool program_set_needs_exl3_workspace(const ::shelf::runtime::ProgramSet& programs) noexcept;
-
-// True when one program runs the QSA selector, which keeps its score and top-k state in
-// the execution workspace.
-bool program_needs_qsa_workspace(const ::shelf::runtime::Program& program) noexcept;
-
-bool program_set_needs_qsa_workspace(const ::shelf::runtime::ProgramSet& programs) noexcept;
 
 struct Executor {
     Executor();
@@ -506,6 +505,7 @@ struct Executor {
     SequenceSlotPool* sequence_pool = nullptr;
     GdnStatePool* gdn_state_pool = nullptr;
     PagedKVPool* kv_pool = nullptr;
+    gpu::GpuArena* backing_arena = nullptr;
     void bind_kv_pool(PagedKVPool& pool) {
         kv_pool = &pool;
         auto ms = host_model_state;
@@ -523,12 +523,16 @@ struct Executor {
     }
     bool uses_qsa_state = false;
     bool uses_ple_conv_state = false;
+    bool uses_swa_ring_state = false;
     std::unique_ptr<::shelf::state::QsaKeyStatePool> qsa_state_pool;
     std::unique_ptr<::shelf::state::PleConvStatePool> ple_conv_state_pool;
+    std::unique_ptr<::shelf::state::SwaRingKvPool> swa_ring_kv_pool;
     ::shelf::state::StatePoolSet state_pools;
     ExternalInputPreparer external_input_preparer;
     ExternalPrefixRestoreHandler external_prefix_restore;
     ExternalInputStatelessFn external_input_stateless;
+    TokenPrefetcherFactory token_prefetcher_factory;
+    TokenPrefetchEnabledFn token_prefetch_enabled = nullptr;
     ExternalInputDevicePreparer external_input_device_preparer;
     ExternalInputDeviceLauncher external_input_device_launcher;
     ExternalInputDeviceSlicePreparer external_input_device_slice_preparer;
@@ -547,6 +551,7 @@ struct Executor {
 
     ::shelf::runtime::DeviceBatchContextStorage batch_context_storage;
     ::shelf::runtime::DeviceBatchContext* batch_context = nullptr;
+    ::shelf::cvec::CvecDeviceTable cvec_device;
     ::shelf::execution::ValueTraceSink* value_trace = nullptr;
     void* host_request_staging = nullptr;
     size_t host_staging_bytes = 0;
@@ -558,14 +563,18 @@ struct Executor {
     uint64_t next_submission_id = 0;
     uint64_t active_submission_id = 0;
 
-    ::shelf::runtime::ProgramSet program_set;
-    bool program_set_ready = false;
-    std::vector<::shelf::runtime::TpExecutionSchedule> tp_schedules;
+    bool direct_only = false;
+    bool direct_needs_exl3_workspace = false;
+    bool direct_needs_qsa_workspace = false;
+    uint32_t direct_external_input_count = 0u;
+    uint32_t direct_external_output_count = 0u;
+    std::size_t direct_workspace_bytes = 0u;
     std::vector<::shelf::execution::TpSegmentGraphCache> tp_segment_graphs;
     ::shelf::runtime::TpBarrierHook* tp_barrier = nullptr;
     int tp_rank = 0;
-    ::shelf::runtime::TpBarrierHook* ep_barrier = nullptr;
-    int ep_rank = 0;
+    bool is_tp_active() const noexcept {
+        return config.tp != nullptr && config.tp->tp_size > 1u;
+    }
     gpu::Tensor execution_status;
     gpu::Tensor execution_workspace;
     std::vector<::shelf::runtime::WeightSlot> host_weight_slots;
@@ -576,10 +585,8 @@ struct Executor {
     void* dispatch_staging = nullptr;
     uint64_t dispatch_staging_bytes = 0;
     void* host_dispatch_staging = nullptr;
-    DispatchStagingPool staging_pool;
-    std::vector<ProgramStagingMeta> program_staging_meta;
-    std::array<GraphCacheSlot, ::shelf::runtime::ProgramSet::kRowBucketCount> graph_cache{};
-    std::array<GraphCacheSlot, 8> dflash_verify_graph_cache{};
+    std::array<GraphCacheSlot, ::shelf::runtime::kRowBucketCount> graph_cache{};
+    std::array<GraphCacheSlot, 32> dflash_verify_graph_cache{};
     std::array<GraphCacheSlot, 32> batch_graph_cache{};
     uint32_t batch_graph_cursor = 0;
     uint32_t* graph_token_bitmask_staging = nullptr;
@@ -615,8 +622,6 @@ struct Executor {
     void* mcu_mtp_runtime = nullptr;
 
     gpu::Tensor input_ids;
-    gpu::Tensor loop_think_state;
-    gpu::Tensor loop_think_mask;
     gpu::Tensor input_hidden;
     void* external_input_staging = nullptr;
     size_t external_input_staging_bytes = 0;
@@ -643,8 +648,6 @@ struct Executor {
     const void* head_screen_source = nullptr;
     ::shelf::kernel::HeadScreenMode head_screen_mode = ::shelf::kernel::HeadScreenMode::Off;
     uint32_t head_screen_hot = 0;
-    gpu::Tensor pipeline_input_hidden;
-    gpu::Tensor pipeline_output_hidden;
     std::array<gpu::Tensor, kMaxTargetHiddenTaps> dflash_target_hidden;
     gpu::Tensor stochastic_topk_ids;
     gpu::Tensor stochastic_topk_logits;
@@ -677,11 +680,8 @@ struct ExecutorPlan {
     std::size_t external_output_count = 0;
     std::size_t external_hidden_width = 0;
     std::size_t normed_token_hidden_width = 0;
-    std::size_t pipeline_hidden_width = 0;
     uint32_t rope_half = 0;
     uint32_t rope_table_count = 0;
-    bool first_stage = true;
-    bool last_stage = true;
 
     bool uses_qsa_state = false;
     std::uint32_t qsa_layers = 0;
@@ -692,10 +692,16 @@ struct ExecutorPlan {
     bool uses_ple_conv_state = false;
     std::uint32_t ple_conv_layers = 0;
     std::uint32_t ple_conv_channels = 0;
+    bool uses_swa_ring_state = false;
+    std::uint32_t swa_layers = 0;
+    std::uint32_t swa_window = 0;
+    std::uint32_t swa_kv_heads = 0;
+    std::uint32_t swa_head_dim = 0;
     uint32_t max_sequences = 0;
 
-    ::shelf::runtime::ProgramSet program_set;
-    std::vector<::shelf::runtime::TpExecutionSchedule> tp_schedules;
+    bool direct_only = false;
+    bool direct_needs_exl3_workspace = false;
+    bool direct_needs_qsa_workspace = false;
     std::vector<::shelf::runtime::WeightSlot> host_weight_slots;
     std::vector<::shelf::runtime::StaticParameterSlot> host_parameter_slots;
 
@@ -819,7 +825,15 @@ struct ExecuteBatchOptions {
     const uint32_t* tree_anc_positions = nullptr;
     uint32_t tree_committed_end = 0u;
     const uint32_t* tree_committed_end_rows = nullptr;
+    const uint32_t* tree_has_mask_dev = nullptr;
+    const int32_t* device_token_ids = nullptr;
     const uint32_t* rope_positions = nullptr;
+    const uint32_t* mm_embed_rows = nullptr;
+    const bf16_t* mm_embeds = nullptr;
+    uint32_t mm_embed_count = 0u;
+    uint32_t mm_embed_hidden = 0u;
+    const uint32_t* mrope_pos_3d = nullptr;
+    uint32_t mrope_section[3] = {11u, 11u, 10u};
     const int32_t* tree_row_parent = nullptr;
     const bf16_t* prepared_external_input = nullptr;
     uint32_t prepared_external_input_rows = 0u;
@@ -827,6 +841,7 @@ struct ExecuteBatchOptions {
     bool use_verify_graph = false;
     bool adaptive_dflash2_verify = false;
     bool mask_all_ones = false;
+    bool skip_target_taps = false;
     uint8_t staging_slot = 0u;
     bool require_exact_logits = false;
     PrefixBoundaryCapturePlan prefix_capture{};
@@ -878,18 +893,6 @@ Result<BatchExecutionOutput> execute_batch(
     const ScheduledBatch& batch,
     hipStream_t stream,
     const ExecuteBatchOptions& options);
-
-Status set_loop_think_state(
-    Executor& executor,
-    SequenceSlotId slot,
-    uint32_t value,
-    hipStream_t stream);
-
-Status commit_loop_think_row(
-    Executor& executor,
-    SequenceSlotId slot,
-    uint32_t winning_row,
-    hipStream_t stream);
 
 }
 }

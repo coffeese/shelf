@@ -1,6 +1,6 @@
 #include <shelf/models/hy4_flash/generate.h>
-#include <shelf/models/hy4_flash/target.h>
-#include <shelf/models/hy4_flash/decoder.h>
+#include <shelf/models/hy4_flash/exec/target.h>
+#include <shelf/models/hy4_flash/exec/decoder.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 
 #include <algorithm>
@@ -193,7 +193,7 @@ void check_hy4_prefill_capacity(Residency &gpu, int rows) {
         else if (reference != values)
             throw std::runtime_error("全 expert の配置先によって prefill 出力が変化しました");
     }
-    printf("ep=%d rows=%d choices=%d concentrated=pass\n", gpu.ranks, rows, rows * 16);
+    printf("ranks=%d rows=%d choices=%d concentrated=pass\n", gpu.ranks, rows, rows * 16);
 }
 
 void benchmark_hy4_prefill(Residency &gpu, int rows) {
@@ -214,13 +214,6 @@ void benchmark_hy4_prefill(Residency &gpu, int rows) {
         std::sort(times.begin(), times.end());
         printf("%s rows=%d ms=%.5f ", routed ? "moe" : "fixed_ffn", rows, times[2]);
         print_hash(op, output);
-        if (routed) {
-            gpu.collect_route_counts(0);
-            for (int r = 1; r < gpu.ranks; ++r)
-                printf("peer=%d send_bytes=%llu return_bytes=%llu\n", r,
-                       static_cast<unsigned long long>(gpu.transfer_bytes[0][r] / 7),
-                       static_cast<unsigned long long>(gpu.transfer_bytes[r][0] / 7));
-        }
     }
 }
 
@@ -507,10 +500,8 @@ void benchmark_hy4_steps(Residency &gpu) {
                                   46544, 52315, 533, 10044, 565, 1823, 269, 7370};
     std::vector<int> expected;
     for (int trial = 0; trial < 5; ++trial) {
-        for (int side = 0; side < 2; ++side) {
-            bool graph = (trial + side) % 2;
-            setenv("SHELF_HY4_GRAPH", graph ? "1" : "0", 1);
-            setenv("SHELF_HY4_DRAFT_GRAPH", graph ? "1" : "0", 1);
+        {
+            constexpr bool graph = true;
             std::vector<int> generated;
             std::vector<double> times;
             auto measure_steps = [&](auto step) {
@@ -572,10 +563,8 @@ void benchmark_hy4_ctx(Residency &gpu, int ctx) {
     if (batch == 1) {
         std::vector<int> expected;
         for (int trial = 0; trial < 3; ++trial) {
-            for (int side = 0; side < 2; ++side) {
-                bool graph = (trial + side) % 2;
-                setenv("SHELF_HY4_GRAPH", graph ? "1" : "0", 1);
-                setenv("SHELF_HY4_DRAFT_GRAPH", graph ? "1" : "0", 1);
+            {
+                constexpr bool graph = true;
                 Target target(gpu, 0, 0, 0, 1);
                 int anchor = 0;
                 for (int first = 0; first < ctx; first += 1024) {
@@ -615,9 +604,8 @@ void benchmark_hy4_ctx(Residency &gpu, int ctx) {
         return;
     }
     std::vector<std::vector<int>> expected;
-    for (bool graph : {false, true}) {
-        setenv("SHELF_HY4_GRAPH", graph ? "1" : "0", 1);
-        setenv("SHELF_HY4_DRAFT_GRAPH", graph ? "1" : "0", 1);
+    {
+        constexpr bool graph = true;
         std::vector<std::vector<int>> prompts(batch, prompt);
         std::vector<int> counts(batch, 32);
         auto target_before = gpu.target_replays, draft_before = gpu.draft_replays;

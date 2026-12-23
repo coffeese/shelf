@@ -7,6 +7,7 @@ Lean がない環境でも静的検査を実施する。--require-lake では全
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -56,13 +57,45 @@ def _extract_int(path: Path, pattern: str) -> int:
     return int(matches[0], 0)
 
 
+def parse_generated_mcu_constants() -> dict[str, int]:
+    generated = REPO_ROOT / "include/shelf/components/gpu_mcu/generated/verified_control_plane.h"
+    text = _cpp_source(generated)
+    values = re.findall(
+        r"inline constexpr (?:std::)?u?int(?:32|64)_t\s+(kVerified\w+)\s*=\s*"
+        r"(0x[0-9a-fA-F]+|\d+)(?:ull|u)?;", text)
+    if not values:
+        raise AssertionError("No constants found in verified_control_plane.h")
+    if len(dict(values)) != len(values):
+        raise AssertionError("Duplicate generated constant")
+    return {name: int(value, 0) for name, value in values}
+
+
 def parse_cpp_mcu_constants() -> dict[str, int]:
     """C++ のヘッダと実装から Lean に対応する定数を抽出する。"""
-    mcu_chain_h = REPO_ROOT / "include/shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h"
-    micro_fsm_h = REPO_ROOT / "include/shelf/runtime/gpu_mcu/execution/micro_fsm.h"
-    fsm_contract_h = REPO_ROOT / "include/shelf/runtime/gpu_mcu/execution/fsm_contract.h"
-    cu_partition_h = REPO_ROOT / "include/shelf/runtime/gpu_mcu/infrastructure/cu_partition.h"
-    p2p_contract_h = REPO_ROOT / "include/shelf/runtime/tp/p2p_protocol_contract.h"
+    generated = parse_generated_mcu_constants()
+
+    def generated_value(name: str) -> int:
+        return generated["kVerified" + name[1:]]
+
+    mcu_chain_h = REPO_ROOT / "include/shelf/components/gpu_mcu/infrastructure/mcu_chain.h"
+    micro_fsm_h = REPO_ROOT / "include/shelf/components/gpu_mcu/execution/micro_fsm.h"
+    fsm_contract_h = REPO_ROOT / "include/shelf/components/gpu_mcu/execution/fsm_contract.h"
+    cu_partition_h = REPO_ROOT / "include/shelf/components/gpu_mcu/infrastructure/cu_partition.h"
+    p2p_contract_h = REPO_ROOT / "include/shelf/components/tp/p2p_protocol_contract.h"
+
+    for header, names in (
+        (mcu_chain_h, ["McuChainRecOffset", "McuChainRecBytes", "McuChainRecAlign"]),
+        (micro_fsm_h, ["McuMaxNodes", "McuMaxVariants", "McuMaxCompletionSlots"]),
+        (fsm_contract_h, ["McuNoNext"]),
+        (cu_partition_h, ["GpuMcuCusPerWgp"]),
+        (p2p_contract_h, ["P2pGenerationWrapHalf"]),
+    ):
+        for name in names:
+            lhs = {"McuChainRecBytes": r"sizeof\(McuChainRec\)",
+                   "McuChainRecAlign": r"alignof\(McuChainRec\)"}.get(name, "k" + name)
+            pattern = rf"\b{lhs}\s*={{1,2}}\s*(?:gpu_mcu::)?verified::kVerified{name}\b"
+            if len(re.findall(pattern, _cpp_source(header))) != 1:
+                raise AssertionError(f"Missing or duplicate generated binding: {header}: {name}")
 
     transport = REPO_ROOT / "src/shelf/runtime/tp/hip_peer_tp_transport.hip"
     sampling = REPO_ROOT / "include/shelf/inference/scheduling/sampling_params.h"
@@ -73,33 +106,15 @@ def parse_cpp_mcu_constants() -> dict[str, int]:
     return {
         "kMaxPresencePenaltyMilli": int(float(dict(limits)["Max"]) * 1000),
         "kP2pMaxRanks": _extract_int(transport, r"constexpr\s+uint32_t\s+kMaxGraphRanks\s*=\s*(\d+)u?;"),
-        "kMcuChainRecOffset": _extract_int(
-            mcu_chain_h, r"constexpr\s+uint32_t\s+kMcuChainRecOffset\s*=\s*(0x[0-9a-fA-F]+|\d+)u?;"
-        ),
-        "kMcuChainRecBytes": _extract_int(
-            mcu_chain_h, r"static_assert\(sizeof\(McuChainRec\)\s*==\s*(\d+)\);"
-        ),
-        "kMcuChainRecAlign": _extract_int(
-            mcu_chain_h, r"static_assert\(alignof\(McuChainRec\)\s*==\s*(\d+)\);"
-        ),
-        "kMcuMaxNodes": _extract_int(
-            micro_fsm_h, r"constexpr\s+uint32_t\s+kMcuMaxNodes\s*=\s*(\d+)u?;"
-        ),
-        "kMcuMaxVariants": _extract_int(
-            micro_fsm_h, r"constexpr\s+uint32_t\s+kMcuMaxVariants\s*=\s*(\d+)u?;"
-        ),
-        "kMcuMaxCompletionSlots": _extract_int(
-            micro_fsm_h, r"constexpr\s+uint32_t\s+kMcuMaxCompletionSlots\s*=\s*(\d+)u?;"
-        ),
-        "kMcuNoNext": _extract_int(
-            fsm_contract_h, r"kMcuNoNext\s*=\s*(0x[0-9a-fA-F]+|\d+)u?,"
-        ),
-        "kGpuMcuCusPerWgp": _extract_int(
-            cu_partition_h, r"constexpr\s+uint32_t\s+kGpuMcuCusPerWgp\s*=\s*(\d+)u?;"
-        ),
-        "kP2pGenerationWrapHalf": _extract_int(
-            p2p_contract_h, r"constexpr\s+std::uint32_t\s+kP2pGenerationWrapHalf\s*=\s*(0x[0-9a-fA-F]+|\d+)u?;"
-        ),
+        "kMcuChainRecOffset": generated_value("kMcuChainRecOffset"),
+        "kMcuChainRecBytes": generated_value("kMcuChainRecBytes"),
+        "kMcuChainRecAlign": generated_value("kMcuChainRecAlign"),
+        "kMcuMaxNodes": generated_value("kMcuMaxNodes"),
+        "kMcuMaxVariants": generated_value("kMcuMaxVariants"),
+        "kMcuMaxCompletionSlots": generated_value("kMcuMaxCompletionSlots"),
+        "kMcuNoNext": generated_value("kMcuNoNext"),
+        "kGpuMcuCusPerWgp": generated_value("kGpuMcuCusPerWgp"),
+        "kP2pGenerationWrapHalf": generated_value("kP2pGenerationWrapHalf"),
     }
 
 
@@ -118,6 +133,33 @@ def parse_lean_constants() -> dict[str, int]:
 class TestGpuMcuLeanStatic(unittest.TestCase):
     """Static checks that run on any CPU host even without `lean`/`lake`."""
 
+    def test_codegen_source_digests(self) -> None:
+        expected = {p.relative_to(REPO_ROOT).as_posix() for p in FORMAL_DIR.rglob("*.lean")
+                    if p.is_file() and ".lake" not in p.parts}
+        for rel in (
+            "include/shelf/components/gpu_mcu/generated/verified_control_plane.h",
+            "include/shelf/components/gpu_mcu/generated/verified_sync_ops.h",
+        ):
+            header = REPO_ROOT / rel
+            entries = re.findall(r"^//   (formal/gpu_mcu/\S+\.lean)  ([0-9a-f]{64})$",
+                                 header.read_text(), re.M)
+            self.assertIn("formal/gpu_mcu/ShelfMcu/VerifiedControlPlane.lean", dict(entries))
+            self.assertIn("formal/gpu_mcu/ShelfMcu/SyncIr.lean", dict(entries))
+            self.assertIn("formal/gpu_mcu/ShelfMcu/MemScopeContract.lean", dict(entries))
+            self.assertIn("formal/gpu_mcu/ShelfMcu/AqlProtocolSafety.lean", dict(entries))
+            self.assertIn("formal/gpu_mcu/ShelfMcu/SlotReuseSafety.lean", dict(entries))
+            self.assertIn("formal/gpu_mcu/ShelfMcu/P2pProtocolSafety.lean", dict(entries))
+            self.assertIn("formal/gpu_mcu/ShelfMcu/ShutdownBridge.lean", dict(entries))
+            self.assertIn("formal/gpu_mcu/ShelfMcu/Codegen.lean", dict(entries))
+            self.assertCountEqual([name for name, _ in entries], expected)
+            for name, digest in entries:
+                self.assertEqual(hashlib.sha256((REPO_ROOT / name).read_bytes()).hexdigest(), digest, name)
+        contracts = json.loads((REPO_ROOT / "formal/gpu_mcu/generated/verified_isa_contracts.json").read_text())
+        self.assertEqual(contracts["schema_version"], 1)
+        self.assertEqual(set(contracts["source_sha256"]), expected)
+        for name, digest in contracts["source_sha256"].items():
+            self.assertEqual(hashlib.sha256((REPO_ROOT / name).read_bytes()).hexdigest(), digest, name)
+
     def test_header_extraction_requires_unique_definition(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             header = Path(tmp) / "sample.h"
@@ -132,7 +174,7 @@ class TestGpuMcuLeanStatic(unittest.TestCase):
                     _extract_int(header, pattern)
 
     def test_cpp_and_lean_constants_match(self) -> None:
-        header = REPO_ROOT / "include/shelf/runtime/gpu_mcu/execution/micro_fsm.h"
+        header = REPO_ROOT / "include/shelf/components/gpu_mcu/execution/micro_fsm.h"
         self.assertEqual(re.findall(r"^\s*constexpr\s+uint32_t\s+kMcuMaxKernargSlots\s*=\s*(\w+);\s*$",
                                     _cpp_source(header), re.M), ["kMcuMaxNodes"])
         cpp_consts = parse_cpp_mcu_constants()
@@ -318,7 +360,11 @@ class TestGpuMcuLeanCert(unittest.TestCase):
         self.assertEqual(cert_consts["kMaxPresencePenaltyMilli"], 2000)
 
     def test_positive_qwen4_fixtures_pass(self) -> None:
-        for fname in ("qwen4_35b_mtp_k2_valid.json", "qwen4_35b_mtp_k3_valid.json"):
+        for fname in (
+            "qwen4_35b_mtp_k2_valid.json",
+            "qwen4_35b_mtp_k3_valid.json",
+            "qwen4_35b_mtp_k4_valid.json",
+        ):
             res = self._run_cert(["verify", str(FIXTURES_DIR / fname)])
             self.assertEqual(res.returncode, 0, f"{fname} should pass:\n{res.stdout}\n{res.stderr}")
             self.assertIn("VERIFIED", res.stdout)
@@ -798,6 +844,130 @@ class TestGpuMcuLeanCert(unittest.TestCase):
         r_parse = self._run_cert(["check-sampling", "-"], stdin_data=json.dumps({**base, "dfa_transitions": ["bad"]}))
         self.assertEqual(r_parse.returncode, 2, r_parse)
         self.assertIn("PARSE_ERROR", r_parse.stderr)
+
+    def test_stage_c_fsm_lifecycle_fixtures_and_boundaries(self) -> None:
+        # Positive fixtures: multi-cycle reuse + clean shutdown & poisoned absorption
+        r_reuse = self._run_cert(["check-fsm-lifecycle", str(FIXTURES_DIR / "fsm_lifecycle_reuse_valid.json")])
+        self.assertEqual(r_reuse.returncode, 0, f"reuse fixture should pass:\n{r_reuse.stdout}\n{r_reuse.stderr}")
+        self.assertIn("VERIFIED_FSM_LIFECYCLE", r_reuse.stdout)
+        self.assertIn("final_phase=destroyed", r_reuse.stdout)
+        self.assertIn("aql_create_count=1", r_reuse.stdout)
+        self.assertIn("cycles=2", r_reuse.stdout)
+
+        r_pois = self._run_cert(["check-fsm-lifecycle", str(FIXTURES_DIR / "fsm_lifecycle_poisoned_valid.json")])
+        self.assertEqual(r_pois.returncode, 0, f"poisoned fixture should pass:\n{r_pois.stdout}\n{r_pois.stderr}")
+        self.assertIn("VERIFIED_FSM_LIFECYCLE", r_pois.stdout)
+        self.assertIn("final_phase=poisoned", r_pois.stdout)
+        self.assertIn("gpu_resources_held=true", r_pois.stdout)
+
+        # All 5 core negative fixtures must be rejected with rc=1
+        neg_cases = [
+            ("bad_fsm_free_before_barrier.json", "free_gpu_resources rejected in phase 'ctrl_barrier_done'"),
+            ("bad_fsm_double_decrement.json", "double decrement / active_fsms underflow prevented"),
+            ("bad_fsm_gen_zero.json", "observed_generation must be non-zero"),
+            ("bad_fsm_restart_after_poisoned.json", "poisoned FSM is absorbing; action 'begin_start' is rejected"),
+            ("bad_fsm_second_aql_create.json", "second init / aql_create rejected"),
+        ]
+        for fname, expected in neg_cases:
+            with self.subTest(fixture=fname):
+                r = self._run_cert(["check-fsm-lifecycle", str(FIXTURES_DIR / fname)])
+                self.assertEqual(r.returncode, 1, f"{fname} should be rejected with rc=1, got {r.returncode}")
+                self.assertIn("REJECTED", r.stderr)
+                self.assertIn(expected, r.stderr)
+
+        def ev(action: str, active: int, aql: int, gen: int, held: bool) -> dict[str, object]:
+            return {
+                "action": action,
+                "observed_active_fsms": active,
+                "observed_aql_create_count": aql,
+                "observed_generation": gen,
+                "observed_gpu_resources_held": held,
+            }
+
+        # Additional valid lifecycle traces: start_submit_fail common recovery + non-zero base_active_fsms
+        submit_fail_ok = {
+            "base_active_fsms": 3,
+            "initial_generation": 0,
+            "events": [
+                ev("init", 3, 1, 1, True),
+                ev("begin_start", 4, 1, 2, True),
+                ev("start_submit_fail", 3, 1, 2, True),
+                ev("free_gpu_resources", 3, 1, 2, False),
+            ],
+        }
+        r_sf = self._run_cert(["check-fsm-lifecycle", "-"], stdin_data=json.dumps(submit_fail_ok))
+        self.assertEqual(r_sf.returncode, 0, r_sf)
+        self.assertIn("active_fsms=3", r_sf.stdout)
+        self.assertIn("final_phase=destroyed", r_sf.stdout)
+
+        # Additional contract rejections covering every barrier/free/poison/counter violation
+        rejects = [
+            ({"base_active_fsms": 0, "initial_generation": 0, "events": []}, "events must not be empty"),
+            ({"base_active_fsms": 2**32 - 1, "initial_generation": 0, "events": [ev("init", 2**32 - 1, 1, 1, True)]},
+             "base_active_fsms"),
+            # Free while running
+            ({"base_active_fsms": 0, "initial_generation": 0, "events": [
+                ev("init", 0, 1, 1, True), ev("begin_start", 1, 1, 2, True),
+                ev("start_ack", 1, 1, 2, True), ev("free_gpu_resources", 1, 1, 2, False),
+            ]}, "free_gpu_resources rejected in phase 'running'"),
+            # Free while poisoned
+            ({"base_active_fsms": 0, "initial_generation": 0, "events": [
+                ev("init", 0, 1, 1, True), ev("begin_start", 1, 1, 2, True),
+                ev("start_timeout", 1, 1, 2, True), ev("free_gpu_resources", 1, 1, 2, False),
+            ]}, "poisoned FSM is absorbing; action 'free_gpu_resources' is rejected"),
+            # Worker barrier before control barrier
+            ({"base_active_fsms": 0, "initial_generation": 0, "events": [
+                ev("init", 0, 1, 1, True), ev("begin_start", 1, 1, 2, True),
+                ev("start_ack", 1, 1, 2, True), ev("request_stop", 1, 1, 2, True),
+                ev("cta_stopped_ack", 1, 1, 2, True), ev("worker_barrier_complete", 1, 1, 2, True),
+            ]}, "barrier order violation"),
+            # Control barrier before CTA stopped
+            ({"base_active_fsms": 0, "initial_generation": 0, "events": [
+                ev("init", 0, 1, 1, True), ev("begin_start", 1, 1, 2, True),
+                ev("start_ack", 1, 1, 2, True), ev("request_stop", 1, 1, 2, True),
+                ev("ctrl_barrier_complete", 1, 1, 2, True),
+            ]}, "barrier order violation"),
+            # Observed aql_create_count inflated on reuse
+            ({"base_active_fsms": 0, "initial_generation": 0, "events": [
+                ev("init", 0, 1, 1, True), ev("begin_start", 1, 2, 2, True),
+            ]}, "observed_aql_create_count (2) does not match expected (1)"),
+            # Observed active_fsms double-decremented
+            ({"base_active_fsms": 1, "initial_generation": 0, "events": [
+                ev("init", 1, 1, 1, True), ev("begin_start", 2, 1, 2, True),
+                ev("start_submit_fail", 0, 1, 2, True),
+            ]}, "observed_active_fsms (0) does not match expected (1)"),
+            # Observed GPU resources released while poisoned
+            ({"base_active_fsms": 0, "initial_generation": 0, "events": [
+                ev("init", 0, 1, 1, True), ev("begin_start", 1, 1, 2, True),
+                ev("start_timeout", 1, 1, 2, False),
+            ]}, "observed_gpu_resources_held (false) does not match expected (true)"),
+        ]
+        for idx, (trace, expected) in enumerate(rejects):
+            with self.subTest(stage_c_reject=idx):
+                r = self._run_cert(["check-fsm-lifecycle", "-"], stdin_data=json.dumps(trace))
+                self.assertEqual(r.returncode, 1, (trace, r))
+                self.assertIn("REJECTED", r.stderr)
+                self.assertIn(expected, r.stderr)
+
+        # Strict JSON schema rejections (rc=2)
+        base_trace = json.loads((FIXTURES_DIR / "fsm_lifecycle_poisoned_valid.json").read_text())
+        parse_bad = [
+            "null",
+            "[]",
+            json.dumps({**base_trace, "extra": 1}),
+            json.dumps({k: v for k, v in base_trace.items() if k != "events"}),
+            json.dumps({**base_trace, "base_active_fsms": -1}),
+            json.dumps({**base_trace, "initial_generation": 2**32}),
+            json.dumps({**base_trace, "events": [{**base_trace["events"][0], "action": "bogus"}]}),
+            json.dumps({**base_trace, "events": [{**base_trace["events"][0], "observed_gpu_resources_held": 1}]}),
+            json.dumps({**base_trace, "events": [{**base_trace["events"][0], "extra": 0}]}),
+        ]
+        for idx, raw in enumerate(parse_bad):
+            with self.subTest(stage_c_parse=idx):
+                r = self._run_cert(["check-fsm-lifecycle", "-"], stdin_data=raw)
+                self.assertEqual(r.returncode, 2, (raw, r))
+                self.assertIn("PARSE_ERROR", r.stderr)
+                self.assertNotIn("VERIFIED", r.stdout)
 
 
 def _cli_main() -> int:

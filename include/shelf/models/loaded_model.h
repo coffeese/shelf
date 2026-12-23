@@ -3,9 +3,8 @@
 #include <shelf/core/memory/arena.h>
 #include <shelf/core/status.h>
 #include <shelf/models/model_descriptor.h>
-#include <shelf/models/model_weights_factory.h>
+#include <shelf/models/model_classification.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/loop_gate.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
 #include <shelf/weights/matrix_weight.h>
 
@@ -19,7 +18,6 @@
 namespace shelf::models {
 
 class TpRankModel;
-class PipelineStageModel;
 
 struct HostMemoryBytes {
     std::uint64_t embedding = 0;
@@ -45,18 +43,16 @@ public:
         gpu::GpuArena& arena,
         hipStream_t stream,
         bool verify_payload_crc = false,
-        bool load_mtp = false,
-        const std::string& mtp_dir = {});
+        bool load_mtp = false);
 
     static LoadedModel from_instance(std::unique_ptr<IModelInstance> instance);
 
     static LoadedModel borrow(const shelf::qwen35::Qwen35Model& model);
-    static LoadedModel borrow(const shelf::qwen35::moe::Qwen35MoeModel& model);
     static LoadedModel borrow(const shelf::qwen4::exp::Qwen4ExpModel& model);
     static LoadedModel borrow(const shelf::qwen4::moe::Qwen4MoeModel& model);
+    static LoadedModel borrow(const shelf::muse_glimmer::MuseGlimmerModel& model);
 
     static LoadedModel borrow_rank_model(const TpRankModel& model);
-    static LoadedModel borrow_stage_model(const PipelineStageModel& model);
 
     [[nodiscard]] const IModelInstance& instance() const noexcept { return *instance_; }
     [[nodiscard]] const ModelCapabilities& capabilities() const noexcept {
@@ -69,8 +65,14 @@ public:
     [[nodiscard]] bool runs_grouped_experts() const noexcept {
         return instance_->runs_grouped_experts();
     }
-    [[nodiscard]] const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const noexcept {
-        return instance_->hybrid_config();
+    [[nodiscard]] const ModelRuntimeInfo& runtime_info() const noexcept {
+        return instance_->runtime_info();
+    }
+    [[nodiscard]] ModelInfo model_info() const {
+        return instance_->model_info();
+    }
+    [[nodiscard]] state::GdnStatePoolLayout gdn_state_layout() const noexcept {
+        return instance_->gdn_state_layout();
     }
     [[nodiscard]] const shelf::weights::MatrixWeight& embed_tokens() const noexcept {
         return instance_->embed_tokens();
@@ -82,9 +84,6 @@ public:
     [[nodiscard]] const shelf::qwen35::Qwen35Model* dense_model() const noexcept {
         return instance_ != nullptr ? instance_->dense_model() : nullptr;
     }
-    [[nodiscard]] const shelf::qwen35::moe::Qwen35MoeModel* moe_model() const noexcept {
-        return instance_ != nullptr ? instance_->moe_model() : nullptr;
-    }
     [[nodiscard]] const shelf::qwen4::exp::Qwen4ExpModel* qwen4exp_model() const noexcept {
         return instance_ != nullptr ? instance_->qwen4exp_model() : nullptr;
     }
@@ -92,33 +91,13 @@ public:
         return instance_ != nullptr ? instance_->qwen4moe_model() : nullptr;
     }
 
-    Status load_looped_adapter(
-        const std::string& adapter_path,
-        const std::string& model_dir,
-        std::uint32_t loop_depth,
-        gpu::GpuArena& arena,
-        hipStream_t stream);
-
-    [[nodiscard]] const shelf::qwen35::LoopedAdapterWeights* looped_adapter() const noexcept {
-        return instance_ != nullptr ? instance_->looped_adapter() : nullptr;
-    }
-    [[nodiscard]] const shelf::qwen4::exp::Qwen4ExpLoopedAdapterWeights*
-    qwen4exp_looped_adapter() const noexcept {
-        return instance_ != nullptr ? instance_->qwen4exp_looped_adapter() : nullptr;
-    }
-    [[nodiscard]] bool has_looped_adapter() const noexcept {
-        return instance_ != nullptr && instance_->has_looped_adapter();
-    }
-
-    [[nodiscard]] float resolve_loop_cd_alpha(
-        std::uint32_t loop_depth,
-        shelf::runtime::LoopGateMode gate,
-        float requested_alpha) const noexcept;
-
-    [[nodiscard]] std::uint32_t effective_attention_layers(
-        std::uint32_t loop_depth) const noexcept;
-    [[nodiscard]] std::uint32_t effective_gdn_layers(
-        std::uint32_t loop_depth) const noexcept;
+    [[nodiscard]] std::uint32_t effective_attention_layers() const noexcept;
+    [[nodiscard]] std::uint32_t effective_gdn_layers() const noexcept;
+    [[nodiscard]] std::size_t kv_aux_bytes_per_page(
+        kernel::KVCacheDType dtype, std::uint32_t page_tokens) const noexcept;
+    [[nodiscard]] std::size_t kv_aux_fixed_bytes(
+        kernel::KVCacheDType dtype, std::uint32_t max_logical_pages,
+        std::uint32_t max_batch_rows) const noexcept;
 
     [[nodiscard]] shelf::weights::Exl3LinearShape exl3_linear_shape() const;
     [[nodiscard]] std::uint64_t host_pinned_bytes() const noexcept;

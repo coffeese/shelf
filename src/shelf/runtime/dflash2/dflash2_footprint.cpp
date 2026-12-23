@@ -1,11 +1,11 @@
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
 
-#include <shelf/runtime/dflash2_config.h>
-#include <shelf/runtime/dflash2_spec_decoder.h>
-#include <shelf/runtime/spec_decode.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
+#include <shelf/runtime/spec/spec_decode.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/runtime/batch/device_batch_context.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
 #include <shelf/kernels/dflash2/batch.h>
 #include <shelf/kernels/dflash2/topk.h>
 #include <shelf/kernels/dflash2/candidate_selector.h>
@@ -45,15 +45,6 @@ std::size_t state_history_bytes(const ExecutorPlan* target, std::size_t rows) no
 }  // namespace
 
 uint32_t DFlash2SpecDecoderConfig::compact_log_rows() const noexcept {
-    if (tree) {
-        const auto enabled = [](const char* name, bool fallback) {
-            const char* value = std::getenv(name);
-            return value == nullptr ? fallback : value[0] != '\0' && value[0] != '0';
-        };
-        if (enabled("SHELF_DFLASH2_TREE_COMPACT_BRANCH", false) ||
-            (enabled("SHELF_GDN_VERIFY_CHUNKED", true) && enabled("SHELF_GDN_TREE_CHUNKED", false)))
-            return history_rows();
-    }
     return verify_drafts() + 1u;
 }
 
@@ -199,7 +190,8 @@ std::size_t dflash2_draft_scratch_bytes(const ::shelf::runtime::DFlash2Config& c
         4u * bf16_bytes(ctx_rows * kv_features) + 3u * bf16_bytes(rows * intermediate) +
         bf16_bytes(rows * config.conv_projection_rows()) + bf16_bytes(draft * config.selector_rank);
 
-    const std::size_t logits_bytes = tensor_bytes(draft * config.vocab_size * sizeof(float));
+    const std::size_t padded_vocab = ((config.vocab_size + 127u) / 128u) * 128u;
+    const std::size_t logits_bytes = tensor_bytes(draft * padded_vocab * sizeof(float));
     total += logits_bytes;
     if (exl3_mul24_head) total += logits_bytes;
     total += tensor_bytes(draft * 2u * sizeof(float));
@@ -220,7 +212,8 @@ std::size_t dflash2_draft_scratch_bytes(const ::shelf::runtime::DFlash2Config& c
             static_cast<uint32_t>(linear_rows));
         total += tensor_bytes(linear_layout.codes_bytes()) + tensor_bytes(linear_layout.scales_bytes());
         total += tensor_bytes(std::max(rows * 4u, ctx_rows) *
-                          std::max({hidden, intermediate, q_features, kv_features}) * sizeof(float));
+                          std::max({hidden, intermediate, q_features, kv_features,
+                                    config.conv_projection_rows()}) * sizeof(float));
     }
 
     total += tensor_bytes(rows * sizeof(uint32_t)) + tensor_bytes(rows * sizeof(int32_t)) +

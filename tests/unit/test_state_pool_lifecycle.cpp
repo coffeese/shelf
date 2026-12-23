@@ -1,5 +1,11 @@
 #include <shelf/runtime/prefix_cache.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/kernels/types/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/kernels/fused/moe/persistent_m1.h>
 #include <shelf/runtime/tp/sequence_mirrors.h>
@@ -22,16 +28,16 @@
 #include <utility>
 #include <vector>
 
-static_assert(std::is_same_v<shelf::runtime::PageId, shelf::state::PageId>);
-static_assert(std::is_same_v<shelf::runtime::SequenceSlotId, shelf::state::SequenceSlotId>);
-static_assert(shelf::runtime::PageId{42} == 42);
-static_assert(shelf::runtime::SequenceSlotId{7} == 7);
-static_assert(std::is_unsigned_v<shelf::runtime::PageId>);
-static_assert(std::is_unsigned_v<shelf::runtime::SequenceSlotId>);
-static_assert(shelf::runtime::kInvalidPageId == std::numeric_limits<shelf::runtime::PageId>::max());
-static_assert(shelf::runtime::kInvalidSlot == std::numeric_limits<shelf::runtime::SequenceSlotId>::max());
-static_assert(shelf::runtime::kInvalidPageId != 0);
-static_assert(shelf::runtime::kInvalidSlot != 0);
+static_assert(std::is_same_v<shelf::state::PageId, shelf::state::PageId>);
+static_assert(std::is_same_v<shelf::state::SequenceSlotId, shelf::state::SequenceSlotId>);
+static_assert(shelf::state::PageId{42} == 42);
+static_assert(shelf::state::SequenceSlotId{7} == 7);
+static_assert(std::is_unsigned_v<shelf::state::PageId>);
+static_assert(std::is_unsigned_v<shelf::state::SequenceSlotId>);
+static_assert(shelf::state::kInvalidPageId == std::numeric_limits<shelf::state::PageId>::max());
+static_assert(shelf::state::kInvalidSlot == std::numeric_limits<shelf::state::SequenceSlotId>::max());
+static_assert(shelf::state::kInvalidPageId != 0);
+static_assert(shelf::state::kInvalidSlot != 0);
 
 namespace {
 using namespace shelf;
@@ -86,22 +92,6 @@ void test_arena() {
     GpuArena closed(std::move(dst));
     require(closed.is_shutdown() && !closed.allocate_aligned(1, 1).ok(), "move closed arena");
 
-    setenv("SHELF_ARENA_VMM", "1", 1);
-    auto vmm = take(GpuArena::create(0, 512ull << 20));
-    take(vmm.allocate_aligned(256ull << 20, 1));
-    take(vmm.allocate_aligned(256ull << 20, 1));
-    fail_device = true;
-    require(!vmm.shutdown().ok() && unmaps == 0, "failed device switch keeps ownership");
-    fail_device = false;
-    unmap_failures = release_failures = free_failures = 1;
-    auto first = vmm.shutdown();
-    require(!first.ok() && first.message().find("hipMemUnmap") != std::string::npos &&
-            unmaps == 2 && releases == 1 && frees == 0, "first failure and independent cleanup");
-    auto second = vmm.shutdown();
-    require(!second.ok() && second.message().find("hipMemAddressFree") != std::string::npos &&
-            unmaps == 3 && releases == 3 && frees == 1, "retry only unfinished operations");
-    require(vmm.shutdown().ok() && frees == 2 && releases == 3 && unmaps == 3, "retry VA free");
-    unsetenv("SHELF_ARENA_VMM");
 }
 
 void test_layout() {
@@ -182,7 +172,7 @@ public:
         if (std::exchange(fail_release, false)) return Status::invalid_state("mirror release", __FILE__, __LINE__);
         return Status::make_ok();
     }
-    Result<runtime::BatchExecutionOutput> on_execute(const runtime::ScheduledBatch& batch) override {
+    Result<runtime::BatchExecutionOutput> on_execute(const scheduling::ScheduledBatch& batch) override {
         runtime::BatchExecutionOutput out;
         for (const auto& req : batch.requests) {
             auto st = reserve_sequence_append(*req.sequence, req.num_tokens, nullptr);
@@ -194,7 +184,7 @@ public:
         out.sampled_tokens = sampled;
         return out;
     }
-    Result<runtime::BatchExecutionOutput> on_execute(const runtime::ScheduledBatch& batch,
+    Result<runtime::BatchExecutionOutput> on_execute(const scheduling::ScheduledBatch& batch,
                                                        const runtime::ExecuteBatchOptions*) override {
         return on_execute(batch);
     }
@@ -204,22 +194,12 @@ public:
     int release_calls = 0;
 };
 
-void test_stage_and_tables() {
+void test_tables() {
     shelf_test::ScopedTempDir temp_dir("shelf-rank-models-");
     require(temp_dir.ok(), "model test directory");
     const std::filesystem::path& root = temp_dir.path();
     require(shelf_test::write_text_file(root / "config.json", shelf_test::make_qwen4_35b_config_json()),
             "write qwen4 config");
-    auto arena = take(GpuArena::create(0, 4096));
-    runtime::TpRankRuntimeConfig cfg;
-    cfg.model_dir = root.string();
-    cfg.tp_size = 2;
-    cfg.pipeline_stage.enabled = true;
-    cfg.pipeline_stage.layers.layer_hi = 4;
-    auto model = qwen4::exp::build_qwen4exp_tp_rank_model(cfg, arena, nullptr);
-    require(!model.ok() && model.status().code() == Status::Code::unsupported &&
-            model.status().message().find("pipeline stage") != std::string::npos && arena.used() == 0,
-            "rank builder passes stage restrictions before weight access");
     auto make_vocab = [&](const char* name, int size) {
         const auto dir = root / name;
         require(shelf_test::write_text_file(dir / "config.json", nlohmann::json{{"vocab_size", size}}.dump()),
@@ -250,15 +230,18 @@ void test_registration_rollback() {
     auto slots0 = take(SequenceSlotPool::create(arena, 1, 4));
     auto slots1 = take(SequenceSlotPool::create(arena, 1, 4));
     auto slots2 = take(SequenceSlotPool::create(arena, 1, 4));
+    auto slots3 = take(SequenceSlotPool::create(arena, 1, 4));
     auto g0 = take(GdnStatePool::create(arena, 1, {}));
     auto g1 = take(GdnStatePool::create(arena, 1, {}));
     auto g2 = take(GdnStatePool::create(arena, 1, {}));
+    auto g3 = take(GdnStatePool::create(arena, 1, {}));
     auto leader = take(create_paged_sequence_state(slots0, g0, kv, 4, nullptr));
     auto busy = take(slots2.allocate_handle());
     SampleBatch child({});
     runtime::MirrorRankPools ranks[] = {{0, nullptr, slots0, g0, kv, &child},
                                         {0, nullptr, slots1, g1, kv, &child},
-                                        {0, nullptr, slots2, g2, kv}};
+                                        {0, nullptr, slots2, g2, kv},
+                                        {0, nullptr, slots3, g3, kv}};
     runtime::SequenceMirrorMap mirrors;
     child.fail_release = true;
     require(!runtime::register_sequence_mirrors(mirrors, ranks, leader).ok() && mirrors.size() == 1 &&
@@ -266,9 +249,14 @@ void test_registration_rollback() {
     require(runtime::release_sequence_mirrors(mirrors, ranks, leader).ok() && mirrors.empty() &&
             slots1.num_used_slots() == 0 && child.release_calls == 3, "retry releases remaining child and mirror");
     require(slots2.release_handle(busy).ok(), "release unavailable rank");
+    leader.has_multimodal = true;
+    leader.mrope_delta = -2;
     require(runtime::register_sequence_mirrors(mirrors, ranks, leader).ok(), "register again using original handle");
     auto& states = mirrors.at(runtime::request_handle_key(leader.request_handle())).states;
-    require(states.size() == 2 && states[0].generation != leader.generation, "independent mirror generation");
+    for (const auto& replica : states) {
+        require(replica.has_multimodal && replica.mrope_delta == -2, "multimodal metadata on every TP rank");
+    }
+    require(states.size() == 3 && states[0].generation != leader.generation, "independent mirror generation");
     require(runtime::release_sequence_mirrors(mirrors, ranks, leader).ok() &&
             release_paged_sequence_state(leader, nullptr).ok(), "all registration resources released");
 }
@@ -438,6 +426,7 @@ void test_codec() {
 }
 
 extern "C" {
+hipError_t hipDeviceGetPCIBusId(char*, int, int) { return hipErrorInvalidDevice; }
 hipError_t hipGetDeviceCount(int* count) { *count = 1; return fail_device ? hipErrorUnknown : hipSuccess; }
 hipError_t hipGetDevicePropertiesR0600(hipDeviceProp_t* props, int) {
     std::strcpy(props->gcnArchName, "gfx1201");
@@ -560,7 +549,6 @@ hipError_t hipGetLastError() { return hipSuccess; }
 }
 
 int main() try {
-    unsetenv("SHELF_ARENA_VMM");
     bool launched = true;
     require(kernel::try_launch_moe_b1_persistent_m1({}, nullptr, launched) == hipSuccess && !launched,
             "non-cooperative device selects split MoE");
@@ -569,7 +557,7 @@ int main() try {
     test_ring_and_release();
     test_batch_cleanup();
     test_registration_rollback();
-    test_stage_and_tables();
+    test_tables();
     test_prefix();
     test_codec();
     test_shared_tier();

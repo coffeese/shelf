@@ -1,7 +1,6 @@
 # Target LM sampling
 
-Qwen3.5 / Qwen3.8 target runtime の sampling 契約。DFlash2 の CandidateSelector や
-MTP の sampling とは別物で、target LM の logits から次 token を決める経路だけを扱う。
+対象モデルのロジットから次のトークンを選ぶ手順と、投機デコードで提案側と乱数を共有する条件を示す。
 
 ## 範囲
 
@@ -53,17 +52,13 @@ CLI、stdio、HTTP は `temperature`、`top_p`、`min_p` の範囲を単精度�
 
 ## sample_index
 
-`sample_index = request.generated_tokens`（その request が既に生成した token 数）。
-
-- prefill 後の最初の sample は `0`
-- 次は `1`
-
-`sequence.position` は使わない。batch 構成が変わっても
-同じ prompt + 同じ seed なら同じ sampling sequence になるようにするため。
+通常の自己回帰生成では、要求ごとに生成済みのトークン数を使う。最初のサンプルは `0` から始める。
+MTP と DFlash2 は検証に使った物理行数だけ進め、棄却した行の乱数も再利用しない。
+同一ラウンドの提案と検証は、同じステップで共通のインデックスを参照する。
 
 ## RNG contract
 
-`include/shelf/kernels/optimized/sampling_common.h`
+`include/shelf/kernels/optimized/sampling_rng.h`
 
 counter-based hash（SplitMix64 系）で、key は
 
@@ -72,8 +67,7 @@ counter-based hash（SplitMix64 系）で、key は
 ```
 
 だけ。**batch index、sequence slot、kernel partition id、block index は key に入れない。**
-したがって同じ `(seed, sample_index)` と同じ logits なら、batch のどこに置かれても
-同じ token を sample する。
+同じ抽出方式、パラメーター、ロジット、`(seed, sample_index)` を使う限り、バッチ内の位置で結果は変わらない。
 
 一様乱数は `(uint32_bits + 0.5) * 2^-32` で求め、FP32 の上限を 1 の直前の表現可能値
 （`1 - 2^-24`）とする。これにより Gumbel 変換の入力は常に開区間 `(0, 1)` に入る。
@@ -139,12 +133,19 @@ correctness backend もこのフラグを見て同じ方式に切り替えるた
 処理は次の順。
 
 ```
-exact F32 Radix Top-K           (score 降順、同値なら token id 昇順)
+exact F32 Top-K                 (score 降順、同値なら token id 昇順)
     ↓
 top_p prefix mass と min_p membership で active set を決定
     ↓
 active set 上で 1 回だけ Gumbel-Max   (attempt = 0)
 ```
+
+`1 <= top_k <= 64` で作業領域が足りる場合、`launch_stochastic_partitioned_topk_sampling_f32` が
+2 個のカーネルを起動する。第 1 段は出力行ごとに語彙を最大 64 分割し、各区間の上位候補、最大値、NaN の有無を求める。
+第 2 段は 8 個の Wave32 で区間の候補を統合し、フィルタと抽出を行う。語彙数が K 未満の場合や
+一部のロジットをマスクした場合、`-Inf` の埋め草は有効候補数に含めない。
+分割できない場合や `65 <= top_k <= 128` では Radix Top-K を使う。どちらも
+`sampling_topk_active_from_stats` で候補を絞る。
 
 - `top_p` を指定しないときは `Z` を計算しない。`lmax` は row max の finite 検査と
   NaN 検査に使い、full vocab の `exp` scan は行わない。min_p は `w_i` の比較だけで
@@ -159,12 +160,75 @@ active set 上で 1 回だけ Gumbel-Max   (attempt = 0)
   score が同値なら token id が小さい方を選ぶ。
 - Top-K selection は常に exact F32。
 
-top-k path が使われない batch（`top_k = 0`、`top_k > 128`、
-`top_k` が row ごとに異なる、stochastic が混在）は rejection path を使う。top-k と top-p を併用する行では radix で k 位の
-logit を特定し、それより大きい重みと、残りの枠を占める同点の重みを足して `Z_K` を求める。
+全行で同じ Top-K を使えない場合は、各行を 1 ブロックで処理する。
+`kSamplingPreFilterGumbelFlag` が立つ行では、Top-K の境界の同点をトークン ID 順に解決し、
+浮動小数点数の順序を保つ整数キーを二分探索して Top-P の境界を求める。
+他の確率的な行では [棄却サンプリング](#rejection-sampling) を使う。
 
-`kSamplingMaxTopK = 128` は
-`include/shelf/kernels/optimized/sampling_limits.h` にある。
+## Mistral 5 の抽選
+
+AR と MTP は要求ごとのシード、出力位置、語彙全体でのトークン ID から同じ Gumbel 乱数を生成する。
+投機では一致した先頭部分と、最初に異なる検証トークン（全件一致なら次のトークン）を返し、
+出力位置は実際に返した個数だけ進める。バッチ内の位置や TP の分割数を乱数に使わない。
+
+確率的な行がすべて `top_k=0`、`top_p=1` なら、各 GPU で有限値の最大値を求め、
+全ランクの最大値を共有してから各ランクで Gumbel スコアを縮約する。同点では小さい ID を選ぶ。
+最大値と状態、スコアと ID のみをホストへ戻す。NaN と正の無限大、全ランクで有限値のない行はエラーとする。
+`min_p` の下限は、参照実装の倍精度の指数関数を単精度に丸めた重みがしきい値以上になる
+最小の単精度ロジット差を二分探索で求める。CPU と GPU で同じ下限を使う。
+
+`top_p < 1` の行は、マスク、存在ペナルティ、`top_k > 0` を含まない場合に GPU の Top-P / Min-P 経路を使う。
+TP=1 では既存の全語彙ロジット領域を使う。TP=2 で P2P が有効なときは、各ランクが自分の語彙範囲を
+ランク 0 の専用領域に書き込む。受信領域は必要時に `hipDeviceMallocFinegrained` で確保する。
+各送信元でシステムスコープの書き込みを行い、両ストリームの完了後にランク 0 が読み取る。
+P2P 無効の TP=2 と TP=4 では Top-P に CPU 参照経路を使う。
+262,144 語彙でも GPU gather 時はロジット全体をホストへダウンロードせず、行最大値・状態・初回 ID と
+最終的な選択 ID だけをホストへ戻す。Top-P は Wave32 ごとに重みを倍精度で集計し、ロジット降順、同点は ID 昇順で境界を決める。Min-P の
+条件を適用した後、同一の `(seed, sample_index, 0, token_id)` で Gumbel-Max を実行する。
+負のロジットも同じ単調な整数キーで順序付けし、`+0` と `-0` は同値として ID 昇順で解決する。
+Top-P と従来経路が混在するバッチでは、連続する物理行の区間ごとにオフセットを指定して読み、
+元の行へ結果を書き戻す。マスク、存在ペナルティ、Top-K が必要な行は従来のホスト参照経路へフォールバックする。
+`serve-stdio` の `done.generated_ids` は終了理由にかかわらず送出済みのトークン列で、待機中の取り消しでは空配列になる。
+
+## 投機サンプリングカップリング
+
+提案側と検証側はそれぞれのロジットに Top-K、Top-P、Min-P を適用した後、
+同じ `(seed, sample_index, 0, token_id)` から生成した Gumbel 乱数を使う。
+提案と一致した先頭部分を採用し、不一致の位置では検証側のトークンを返す。
+このため、提案の分布が異なっても各ステップの出力は検証側の分布に従う。
+乱数を共有しても両者のトークンが常に一致するわけではない。
+
+- `auto`（未設定、空文字列を含む）では、単一 GPU、非分割の出力層、並列検証を使う MTP-2 に加え、
+  Qwen4-35B-A3B の GPU-MCU 経路（`c=1` 自律ループ MTP および `c=2..16` バッチ MTP）のうち、
+  バッチ内の全出力要求が `temperature > 0` かつ同一の `1 <= top_k <= 64` を使う同質バッチに限り有効になる。
+  非 MCU 経路では提案側・検証側の双方が 2 カーネル分割 Top-K 経路を通るバッチに限定し、
+  `MtpDraftResult::coupled` を検証側の `ScheduledRequest::mtp_coupled` に渡し、
+  検証側も `stochastic_topk_eligible` が成立する同質バッチでのみ事前フィルタフラグを付与する
+  （単一ブロックの棄却経路へフォールバックする混在バッチには `auto` で事前フィルタフラグを流さない）。
+  GPU-MCU 経路では、`c=1` 自律ループ MTP のドラフト出力層（カップリング有効時は Top-K 再現率確保のため
+  検証側と同等の精査ブロック数へ自動拡張）およびバッチ MTP のドラフト・検証段で
+  検証側と同一の `(seed, sample_index + step, 0, token_id)` Gumbel-Max を共有する
+  （`presence_penalty` 有効時は O(1) ビット集合と投機先頭トークンを含めて採点し、バッチ MTP の検証段は
+  全語彙 6-bit 精査と 16 分割 Top-K を使う）。ペナルティがない場合は各行の HeadScreen 候補内で検証する。
+  無偏性は検証側で実際に使う候補集合とフィルタが定める分布に対して成り立つ。
+  提案の選択を終えてから同じロジット領域に検証結果を書き、分割用の作業領域は必要になった時点で確保する。
+  バッチ用ロジット領域は検証行数に応じて拡張し、縮小時は再利用する。GDN と同様に、拡張前に常駐処理を止める。
+  バッチの抽選用カーネルは提案と同じ HSACO から解決し、作業領域を確保できない場合は解放後に通常処理へ戻る。
+  乱数を共有する間は GPU 内の Shadow N-gram による提案の置き換えと履歴の転送を省く。
+  Greedy（`temperature == 0`）・`top_k == 0`・`top_k > 64`・`K=20` と `K=40` の異種 `K` 混在・
+  Greedy と確率的生成の混在・通常デコード行・事前計算した提案・DFA / DRY 制約付き実行は対象外となる。
+  停止済みの要求を除き、通常デコード行も含めて検証の分割前に判定する。共有ドラフターで一部の要求だけを
+  N-gram の提案に差し替える場合も、そのバッチ全体で乱数の共有を無効にする。
+  DFlash2、Hy4-Flash はそれぞれの既定方式を使う。
+- `0`、`off`、`none`、`false`、未知の値は非 MCU・GPU-MCU の双方で乱数の共有を無効にする
+  （GPU-MCU ではドラフト側が従来の貪欲 argmax となり、Greedy や `coupling=0` の挙動と一致する）。
+- `1`、`on`、`true`、`gumbel`、`gumbel_max`、`gumbel-max` は確率的な行の事前フィルタを強制する。
+  非分割の MTP、GPU-MCU MTP（対象範囲内）、DFlash2 の候補選択、Hy4-Flash の DFly2 で乱数を共有する。
+  Hy4-Flash は独自の位置とシードを用いる。
+
+HIP Graph は出力行数、確率的な行数、全行共通の K、ステージングスロットなどを照合する。
+分割数は出力行数と実行器の語彙数、作業領域、K から決まる。各行の `top_p`、`min_p`、
+乱数のキーとフラグは毎回デバイスへ転送する。
 
 ### seed と生成列の互換性
 
@@ -183,7 +247,7 @@ Gate 導入前との historical な seed → token 列の一致は保証しな�
 
 ## rejection sampling
 
-active-set path が使われない `top_k` 指定では、従来どおり full softmax から
+事前フィルタを使わない確率的な行は full softmax から
 sample して accept 集合に外れた token を却下する。
 
 accept されなければ `attempt` を 1 増やして Gumbel-Max をやり直す。full softmax から
@@ -251,10 +315,11 @@ device 上の params を D2H して eligibility を判断することはない�
 | top-k path の定数 | `include/shelf/kernels/optimized/sampling_limits.h` |
 | optimized kernel | `include/shelf/kernels/optimized/stochastic_sampling.h` / `src/shelf/kernels/optimized/stochastic_sampling.hip` |
 | greedy kernel | `include/shelf/kernels/optimized/sampling.h` / `src/shelf/kernels/optimized/sampling.hip` |
-| Top-K selection | `src/shelf/kernels/optimized/radix_topn.hip` |
+| Top-K selection | `src/shelf/kernels/optimized/stochastic_sampling.hip` / `src/shelf/kernels/optimized/radix_topn.hip` |
 | correctness backend | `src/shelf/kernels/correctness/detail/output.inc` |
 | dispatch | `include/shelf/inference/execution/sampling_dispatch.h` / `src/shelf/inference/execution/sampling_dispatch.hip` |
 | selector | `include/shelf/inference/execution/selectors/sampling_selector.h` / `src/shelf/inference/execution/selectors/sampling_selector.cpp` |
+| 投機サンプリングカップリング | `include/shelf/components/spec/spec_sampling_coupling.h` / `src/shelf/components/spec/spec_sampling_coupling.cpp` |
 
 correctness backend と optimized kernel が同じ方式を使うときは
 `sampling_sample_row` / `sampling_topk_active_row` / `sampling_topk_select_reference`
@@ -268,7 +333,7 @@ sampling 前に logit を `-Inf` にする。`ScheduledRequest::token_bitmask_ro
 は複数出力行（verify など）における行間の word ストライドであり、`0` のときは
 単一 mask を共有する。呼び出し元は語彙数に応じた word 数（`ceil(vocab_size / 32)`）
 と、実行完了までのメモリ寿命を保証する。bitmask がない batch では追加の device kernel
-を起動しない。tensor parallel および pipeline parallel では bitmask を拒否する。
+を起動しない。tensor parallel では bitmask を拒否する。
 
 HIP graph 対応:
 
@@ -312,7 +377,7 @@ dispatch し、`required` / 名前指定は先頭から強制する。XGrammar �
   - `4 = CyrillicOther`（キリル・アラビア・タイ・多文字ギリシャ語等）
 - **CoT 無介入・think 非搭載モデル・マルチターンの扱い**: `tokenizer.json`（または `thinking.close_token`）から `<think>` / `</think>` トークン ID を解決する。思考領域内（`</think>` 到達前）は `active_flags = 0` を維持し、マルチターン会話で再度 `<think>` を検出すると `</think>` 到達まで `post_think = false` および保護領域 FSM 状態をリセットする。`enable_thinking=false` 等でプロンプト側が既に `</think>` で閉じられている場合、および `</think>` トークンを持たないモデル（`close_token < 0`）では生成開始時からアクティブ状態となる。一方、`</think>` を語彙に持つ非 thinking Instruct モデルではプロンプトに `</think>` が含まれない限り pre-think 扱いで安全側に倒れ発動しない。
 - **保護領域 FSM（`JaLangMixRequestState`）**: `</think>` 以降も、フェンスコードブロック（```` ``` ```` / `~~~`）、インラインコード（`` ` ``）、URL（`http://`, `https://`, `ftp://`, `file://`）、引用符（`"..."`, `“...”`）、ブロック数式（`$$...$$`）の内部では `active_flags = 0` を返しロジットを変更しない。単一 `$` によるインライン数式トグルは行わないため、`$20$` 等の通貨表記で状態が反転しない。
-- **GPU マージンゲートカーネル（Preset 1 `hanzi_only`）**: `apply_ja_langmix_guard_impl` が `sampling_dispatch.hip` の optimized `SAMPLING` 経路で token bitmask 適用後・サンプリング前に実行される（通常バッチ decode・MTP・DFlash2 verify を対象とし、`Correctness` 実装へのフォールバック時やデバイステーブル未構成時は 1 回だけ警告を出してスキップする）。TP では `DeviceSamplingParams::reserved[1] != 0` のとき `SHELF_TP_ARGMAX` 高速パスをバイパスして通常 `SAMPLING` 経路を通し、MTP / n-gram / DFlash2 の `K+1` 行検証では全行がステップ開始前の FSM 状態を共有して採択トークンでのみ FSM を進める。`DeviceSamplingParams::reserved[1]` 経由でフラグを受け取るため HIP Graph のキャプチャ形状は不変である。
+- **GPU マージンゲートカーネル（Preset 1 `hanzi_only`）**: `apply_ja_langmix_guard_impl` が `sampling_dispatch.hip` の optimized `SAMPLING` 経路で token bitmask 適用後・サンプリング前に実行される（通常バッチ decode・MTP・DFlash2 verify に加え、`Correctness` 実装へのフォールバック時も `presence_penalty` 適用後に起動する。デバイステーブル未構成時は 1 回だけ警告を出してスキップする）。TP では `DeviceSamplingParams::reserved[1] != 0` のとき `SHELF_TP_ARGMAX` 高速パスをバイパスして通常 `SAMPLING` 経路を通し、MTP / n-gram / DFlash2 の `K+1` 行検証では全行がステップ開始前の FSM 状態を共有して採択トークンでのみ FSM を進める。`DeviceSamplingParams::reserved[1]` 経由でフラグを受け取るため HIP Graph のキャプチャ形状は不変である。
   - 発火条件: `best_ja >= top1 - tau` かつ候補窓 `top1 - 16.0` 以内に `NonJisHanzi`（`tau_hanzi = 6.0`, `delta_hanzi = 12.0`）または `Hangul` / `CyrillicOther`（`tau_other = 8.0`, `delta_other = 12.0`）が出現した場合にのみ、該当クラスの全ロジットから `delta` を減算する（`temperature > 0` の stochastic サンプリング時は実効ロジット差が `delta / T` となる）。
 
 TP decode Graph の再利用には、出力数、sampling の実装と分割数、top-k、トークンマスクの適用有無が一致する必要がある。日本語 langmix の分類表は同じモデルとデバイスを使うセッションで共有し、各セッションは自分の Graph と worker の終了まで参照を保持する。
@@ -326,7 +391,7 @@ TP decode Graph の再利用には、出力数、sampling の実装と分割数�
 
 ## `presence_penalty`
 
-OpenAI 互換の生成トークン存在ペナルティ（`[-2.0, 2.0]`）。`shelf-compute` 単体（CLI および `--serve-stdio` JSONL）の既定値は常に `0.0` であり、低レベルベンチマークや決定論的パリティ検証は不変である。`shelf-server` では Qwen4 系統（`model_type` が `qwen4`、`qwen4_moe`、`qwen4_moe_text`、`qwen4_moe_vision` のいずれか）に限り省略時既定を `1.0` とし（`--default-presence-penalty` でサーバー全体を上書き可能）、その他のモデル系統は `0.0` とする。リクエストで `presence_penalty: 0.0` を明示指定した場合は常に `0.0` を尊重する。
+OpenAI 互換の生成トークン存在ペナルティ（`[-2.0, 2.0]`）。`shelf-compute` 単体（CLI および `--serve-stdio` JSONL）の既定値は常に `0.0` であり、低レベルベンチマークや決定論的パリティ検証は不変である。`shelf-server` では Qwen4 系統（`model_type` が `qwen4`、`qwen4_moe`、`qwen4_moe_text`、`qwen4_moe_vision`、`qwen4_exp`、`qwen4_exp_text` のいずれか）に限り省略時既定を `1.5` とし（`--default-presence-penalty` でサーバー全体を上書き可能）、その他のモデル系統は `0.0` とする。リクエストで `presence_penalty: 0.0` を明示指定した場合は常に `0.0` を尊重する。
 
 - **数理定義**: 当該リクエストで既に生成されたトークン集合 $G$（プロンプトトークンは含めない）に 1 回以上出現したトークン $t \in G$ に対し、サンプリング前のロジットを $\text{logit}[t] \leftarrow \text{logit}[t] - \text{presence\_penalty}$ と更新する。正の値は再利用を抑止し、負の値は再利用を促進する。同一トークンが複数回生成されても減算は 1 回のみであり、既に `-INFINITY`（token bitmask や禁止バイアス）の要素は `-INFINITY` のまま維持する。
 - **適用順**: `token_bitmask` → `logit_bias` → `presence_penalty` → `ja_langmix_guard` → `temperature` / `top_k` / `top_p` / `min_p` の順に適用する。
@@ -334,7 +399,7 @@ OpenAI 互換の生成トークン存在ペナルティ（`[-2.0, 2.0]`）。`sh
 - **GPU スロット管理と HIP Graph / 投機 / 並列対応**:
   - `Executor` は `presence_penalty != 0.0` の初回バッチで `max_sequences × ceil(vocab_size / 32)` の固定アドレス GPU ビットセット（1 スロット約 31 KiB）を遅延確保し、`RequestHandle::generation` の変化を検知してスロット再利用・キャンセル・prefix cache 復元時に自動でゼロ初期化する。
   - 各ステップの Graph 実行前に、未反映の新規確定トークンのみを `mark_presence_tokens_impl` で差分更新し、Graph 内では固定アドレスのビットセットから `apply_presence_penalty_impl`（ビットセットワード走査）で対象トークンのみを更新する。`GraphCacheSlot::has_presence_penalty` および `TpSegmentGraphKey::has_presence_penalty` でキャッシュキーを分離する。
-  - `presence_penalty != 0.0` を含むバッチでは、そのバッチに限り `head_screen`（LM head 候補絞り込み）と TP の `SHELF_TP_ARGMAX` 高速パスをバイパスし、全語彙ロジットに対して正確に適用する。TP=2/4・PP=2/4 では各ランク／最終ステージの `Executor` がホスト側の確定済みトークン列から独立して同期する。
+  - `presence_penalty != 0.0` を含むバッチでは、そのバッチに限り `head_screen`（LM head 候補絞り込み）と TP の `SHELF_TP_ARGMAX` 高速パスをバイパスし、全語彙ロジットに対して正確に適用する。TP では各ランクの `Executor` がホスト側の確定済みトークン列から独立して同期する。
   - MTP・DFlash2（チェーン検証／ツリー検証／逐次検証）・Online N-gram の並列検証では、確定済みビットセット $G$ に加えて、`SPEC_VERIFY` 行 $j \ge 1$ の入力トークン列（チェーンでは `token_ids[row_begin + 1 .. row_begin + j]`、ツリーでは `tree_row_parent` の非ルート祖先列）のうち $G$ 未登録かつ重複しないトークンにも 1 回だけペナルティを適用し、非投機 AR デコードと同じロジット意味論を保つ。次のステップでビットセットに追加するのは、受理トークンとターゲットが確定した補正・ボーナストークンである。並列検証と単一行デコードでターゲットのロジットに数値差がある場合、同じ補正を適用しても選択する ID が異なることがある。
 
 ## 思考終了後のサンプリング
@@ -344,7 +409,7 @@ OpenAI 互換の生成トークン存在ペナルティ（`[-2.0, 2.0]`）。`sh
 `seed` は要求全体で共通とし、日本語ガードにはその時点の `langmix_guard_flags` を渡す。
 `presence_penalty` の対象となる生成済みトークン集合は思考領域と回答領域を通じて要求全体で共有し、フェーズ切替時に適用係数のみを切り替える。
 
-`shelf-server` でサーバー既定の非ゼロ `presence_penalty`（Qwen4 既定 `1.0` や `--default-presence-penalty` 指定）が適用され、かつ thinking が有効でクライアントが `presence_penalty` および `post_thinking.presence_penalty` を明示指定していない場合、サーバーは自動的に `post_thinking.presence_penalty = 0.0` を設定する。これにより思考領域内の過思考ループを抑止しつつ、回答フェーズでの数式記号・変数・コード識別子の再利用を阻害しない。クライアントが `presence_penalty` または `post_thinking.presence_penalty` を明示指定した場合は通常の継承・上書き規則に従う。
+`shelf-server` でサーバー既定の非ゼロ `presence_penalty`（Qwen4 既定 `1.5` や `--default-presence-penalty` 指定）が適用され、かつ thinking が有効でクライアントが `presence_penalty` および `post_thinking.presence_penalty` を明示指定していない場合、サーバーは自動的に `post_thinking.presence_penalty = 0.0` を設定する。これにより思考領域内の過思考ループを抑止しつつ、回答フェーズでの数式記号・変数・コード識別子の再利用を阻害しない。クライアントが `presence_penalty` または `post_thinking.presence_penalty` を明示指定した場合は通常の継承・上書き規則に従う。
 
 開始時の設定はプロンプト内の最後の思考タグで決まる。終了タグなら最初の生成トークンから
 回答用の設定を使う。開始タグの場合とタグがない場合はベース設定で始める。

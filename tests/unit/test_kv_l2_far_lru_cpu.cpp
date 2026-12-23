@@ -43,7 +43,7 @@ void test_parse_kv_l2_cache_mb() {
 void test_auto_sizing() {
     constexpr uint32_t kLayers = 10u;
     constexpr uint32_t kKvHeads = 2u;
-    const kernel::RotG4KVCacheFormat fmt{4u, 4u, 0u};
+    const kernel::RotG4KVCacheFormat fmt{4u, 4u, 16u};
     constexpr size_t kMiB = 1024ull * 1024ull;
 
     {
@@ -194,14 +194,14 @@ void test_compute_cli_parse() {
         ComputeOptions opts{};
         const int rc = parse_vec({"shelf-compute", "--model-dir", "m",
                                   "--kv-vram-tokens", "262144",
-                                  "--kv-vram-sink-tokens", "1024",
                                   "--kv-l2-cache-mb", "64"},
                                  opts);
         check(rc == kComputeParseOk, "cli valid options");
-        check(!opts.mtp && opts.kv_cache_dtype == "bf16" && !opts.max_seq_len_auto &&
-              opts.max_seq_len == 512ul, "compute defaults remain BF16 AR with 512 tokens");
+        check(opts.mtp_mode == shelf::models::MtpMode::Auto && !opts.mtp &&
+              opts.kv_cache_dtype == "auto" && opts.kv_cache_dtype_auto &&
+              opts.max_seq_len_auto && opts.max_seq_len == 0ul,
+              "compute defaults use unified auto KV, auto MTP, and auto max_seq_len");
         check(opts.kv_vram_tokens == 262144ul, "cli kv_vram_tokens");
-        check(opts.kv_vram_sink_tokens == 1024ul, "cli kv_vram_sink_tokens");
         check(opts.kv_l2_cache.mode == FarLruMode::FixedMb && opts.kv_l2_cache.max_mb == 64u,
               "cli kv_l2_cache fixed 64");
     }

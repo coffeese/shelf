@@ -2,7 +2,6 @@
 
 #include <shelf/core/status.h>
 #include <shelf/inference/state/gdn_state_pool.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
 #include <shelf/runtime/rope_profile.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 
@@ -13,17 +12,27 @@
 
 namespace shelf::models {
 
+inline bool is_power_of_two_degree(std::uint32_t value) noexcept {
+    return ::shelf::runtime::is_power_of_two_degree(value);
+}
+
 class TpRankModel;
 class LoadedModel;
 
 // The family classification the compute side may see without opening a family header.
 enum class ModelClass : std::uint8_t {
     Dense,
-    Moe,
     Qwen4Exp,
     Qwen4Moe,
     Plamo3,
     HunyuanDense,
+    MuseGlimmer,
+};
+
+enum class MtpMode : std::uint8_t {
+    Auto = 0,
+    ForceOn = 1,
+    ForceOff = 2,
 };
 
 struct ModelRuntimeRequest {
@@ -31,8 +40,6 @@ struct ModelRuntimeRequest {
     std::string rope_factor = "auto";
     std::uint32_t max_seq_len = 512;
     std::uint32_t tensor_parallel = 1;
-    std::uint32_t expert_parallel = 1;
-    std::uint32_t pipeline_parallel = 1;
     bool mtp = false;
     std::uint32_t mtp_drafts = 0;
     bool dflash2 = false;
@@ -52,9 +59,12 @@ struct ResolvedModelOptions {
     std::uint32_t max_seq_len = 512;
     std::uint32_t native_max_seq_len = 0;
     bool supports_rotg4_kv = false;
+    std::string default_rotg4_kv_dtype = "rotg4:k4v4";
+    bool supports_embedded_mtp = false;
+    bool embedded_mtp_per_rank = false;
+    bool has_embedded_mtp_weights = false;
     bool fixed_auto_context = false;
     bool dflash2_host_token_ids = false;
-    bool supports_looped_adapter = false;
     bool private_target_weights = false;
     bool private_target_lm_head = true;
     std::uint32_t mtp_drafts = 7;
@@ -64,8 +74,6 @@ struct ResolvedModelOptions {
 
 struct AutoParallelConfig {
     std::uint32_t tensor_parallel = 1u;
-    std::uint32_t expert_parallel = 1u;
-    std::uint32_t backbone_tp = 0u;
 };
 
 Result<AutoParallelConfig> resolve_auto_parallel_config(const std::string& model_dir,
@@ -75,9 +83,6 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
 
 Status validate_model_runtime_options(const ModelRuntimeRequest& request,
                                       const ResolvedModelOptions& resolved);
-
-// Family-specific checkpoint reads the execution layer needs but must not name.
-std::uint32_t pipeline_hidden_width(const std::string& model_dir, ModelClass model_class);
 
 std::size_t mtp_batch_reserve_bytes(
     const runtime::TpRankModel& model,

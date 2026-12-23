@@ -1,14 +1,17 @@
 #pragma once
 
-#include <shelf/inference/execution/optimized_dispatch.h>
+#include <shelf/inference/execution/execution_context.h>
+
+#include <cstdint>
+
+namespace shelf::runtime {
+struct DFlash2AdaptiveCostProfile;
+}
 
 namespace shelf::hunyuan_dense {
 
-Result<execution::OptimizedLaunchResult> try_hunyuan_decode(
-    const runtime::Program& program,
-    size_t dispatch_index,
-    size_t dispatch_end,
-    execution::HostExecutionContext& ctx,
-    hipStream_t stream);
+bool hunyuan_decode_graph_eligible(const execution::HostExecutionContext& ctx);
+uint32_t hunyuan_verify_batch_row_budget(uint32_t kv_dtype) noexcept;
+const runtime::DFlash2AdaptiveCostProfile* hunyuan_dflash2_adaptive_profile() noexcept;
 
 }

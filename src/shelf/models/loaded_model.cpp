@@ -1,11 +1,23 @@
 #include <shelf/models/loaded_model.h>
 
-#include <shelf/models/pipeline_stage_model.h>
 #include <shelf/models/tp_rank_model.h>
 
 #include <utility>
 
 namespace shelf::models {
+
+namespace {
+
+shelf::runtime::mtp::MtpDrafterConfig mtp_reserve_options(
+    const IModelInstance& instance, const shelf::runtime::mtp::MtpDrafterConfig& options) {
+    auto out = options;
+    const bool has_host_experts = instance.memory_report().host_offload_expert_bytes != 0u;
+    if (!shelf::runtime::mtp::mtp_fused_verify_enabled_for_target(has_host_experts))
+        out.serial_verify = true;
+    return out;
+}
+
+}
 
 Result<LoadedModel> LoadedModel::load(
     const ModelLoadConfig& config,
@@ -21,13 +33,11 @@ Result<LoadedModel> LoadedModel::load(
     gpu::GpuArena& arena,
     hipStream_t stream,
     bool verify_payload_crc,
-    bool load_mtp,
-    const std::string& mtp_dir) {
+    bool load_mtp) {
     ModelLoadConfig config;
     config.model_dir = model_dir;
     config.verify_payload_crc = verify_payload_crc;
     config.load_embedded_drafter = load_mtp;
-    config.external_drafter_dir = mtp_dir;
     return load(config, arena, stream);
 }
 
@@ -41,10 +51,6 @@ LoadedModel LoadedModel::borrow(const shelf::qwen35::Qwen35Model& model) {
     return from_instance(borrow_model_instance(model));
 }
 
-LoadedModel LoadedModel::borrow(const shelf::qwen35::moe::Qwen35MoeModel& model) {
-    return from_instance(borrow_model_instance(model));
-}
-
 LoadedModel LoadedModel::borrow(const shelf::qwen4::exp::Qwen4ExpModel& model) {
     return from_instance(borrow_model_instance(model));
 }
@@ -53,42 +59,34 @@ LoadedModel LoadedModel::borrow(const shelf::qwen4::moe::Qwen4MoeModel& model) {
     return from_instance(borrow_model_instance(model));
 }
 
+LoadedModel LoadedModel::borrow(const shelf::muse_glimmer::MuseGlimmerModel& model) {
+    return from_instance(borrow_model_instance(model));
+}
+
 LoadedModel LoadedModel::borrow_rank_model(const TpRankModel& model) {
     if (const auto* q4m = model.qwen4moe_model()) return borrow(*q4m);
     if (const auto* q4 = model.qwen4exp_model()) return borrow(*q4);
-    if (const auto* grouped = model.grouped_model()) return borrow(*grouped);
+    if (const auto* mg = model.muse_glimmer_model()) return borrow(*mg);
     return borrow(*model.dense_model());
 }
 
-LoadedModel LoadedModel::borrow_stage_model(const PipelineStageModel& model) {
-    if (const auto* q4 = model.qwen4exp_model()) return borrow(*q4);
-    if (const auto* grouped = model.grouped_model()) return borrow(*grouped);
-    return borrow(*model.dense_model());
+std::uint32_t LoadedModel::effective_attention_layers() const noexcept {
+    return instance_->effective_attention_layers();
 }
 
-Status LoadedModel::load_looped_adapter(
-    const std::string& adapter_path,
-    const std::string& model_dir,
-    std::uint32_t loop_depth,
-    gpu::GpuArena& arena,
-    hipStream_t stream) {
-    return instance_->load_looped_adapter(adapter_path, model_dir, loop_depth, arena, stream);
+std::uint32_t LoadedModel::effective_gdn_layers() const noexcept {
+    return instance_->effective_gdn_layers();
 }
 
-float LoadedModel::resolve_loop_cd_alpha(
-    std::uint32_t loop_depth,
-    shelf::runtime::LoopGateMode gate,
-    float requested_alpha) const noexcept {
-    return instance_->resolve_loop_cd_alpha(loop_depth, gate, requested_alpha);
+std::size_t LoadedModel::kv_aux_bytes_per_page(
+    kernel::KVCacheDType dtype, std::uint32_t page_tokens) const noexcept {
+    return instance_->kv_aux_bytes_per_page(dtype, page_tokens);
 }
 
-std::uint32_t LoadedModel::effective_attention_layers(
-    std::uint32_t loop_depth) const noexcept {
-    return instance_->effective_attention_layers(loop_depth);
-}
-
-std::uint32_t LoadedModel::effective_gdn_layers(std::uint32_t loop_depth) const noexcept {
-    return instance_->effective_gdn_layers(loop_depth);
+std::size_t LoadedModel::kv_aux_fixed_bytes(
+    kernel::KVCacheDType dtype, std::uint32_t max_logical_pages,
+    std::uint32_t max_batch_rows) const noexcept {
+    return instance_->kv_aux_fixed_bytes(dtype, max_logical_pages, max_batch_rows);
 }
 
 shelf::weights::Exl3LinearShape LoadedModel::exl3_linear_shape() const {
@@ -133,13 +131,14 @@ Result<shelf::runtime::mtp::MtpDrafterInput> LoadedModel::mtp_drafter_input(
 
 std::size_t LoadedModel::mtp_drafter_reserve_bytes(
     const shelf::runtime::mtp::MtpDrafterConfig& options) const {
-    return instance_->mtp_drafter_reserve_bytes(options);
+    return instance_->mtp_drafter_reserve_bytes(mtp_reserve_options(*instance_, options));
 }
 
 std::size_t LoadedModel::mtp_spec_batch_reserve_bytes(
     const shelf::runtime::mtp::MtpDrafterConfig& options,
     std::size_t max_requests) const {
-    return instance_->mtp_spec_batch_reserve_bytes(options, max_requests);
+    return instance_->mtp_spec_batch_reserve_bytes(
+        mtp_reserve_options(*instance_, options), max_requests);
 }
 
 }

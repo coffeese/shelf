@@ -4,8 +4,8 @@
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/unpack_fast.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
 #if defined(SHELF_GPU_MCU_HSACO)
-#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
-#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/components/gpu_mcu/workers/moe_worker_abi.h>
 #endif
 
 #include <hip/hip_fp16.h>
@@ -1198,6 +1198,11 @@ __device__ __forceinline__ uint32_t screen_ord(float v) {
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
+__device__ __forceinline__ float screen_unord(uint32_t k) {
+    const uint32_t mask = (k & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+    return __uint_as_float(k ^ mask);
+}
+
 __device__ __forceinline__ void screen_shfl_swap(uint32_t& k, int& i, int mask, bool desc) {
     const uint32_t ok = __shfl_xor(k, mask, 32);
     const int oi = __shfl_xor(i, mask, 32);
@@ -1266,7 +1271,8 @@ __device__ __forceinline__ void head_screen_pick_body(
     uint32_t* __restrict__ unique_count,
     int nb,
     int hot,
-    bool single_row) {
+    bool single_row,
+    uint32_t prune_cfg = 0u) {
     __shared__ uint32_t sm_lo[16];
     __shared__ uint32_t sm_hi[16];
     __shared__ uint16_t sm_cnt[16][16];
@@ -1490,29 +1496,53 @@ __device__ __forceinline__ void head_screen_pick_body(
     }
     lds_sync();
 
-    auto emit = [&](int pos, int idx) {
+    auto emit = [&](int pos, int idx, bool keep) {
         if (single_row) {
-            unique_blocks[pos] = idx;
-            row_masks[pos] = 1ull;
+            if (keep) {
+                unique_blocks[pos] = idx;
+                row_masks[pos] = 1ull;
+            }
         } else {
-            list[row * hot + pos] = idx;
+            list[row * hot + pos] = keep ? idx : -1;
         }
     };
 
     if (wave == 0) {
+        const int min_hot = static_cast<int>(prune_cfg & 0xFFFFu);
+        const float prune_gap = static_cast<float>(prune_cfg >> 16u) * (1.0f / 256.0f);
+        const bool do_prune = (min_hot > 0) && (min_hot < hot) && (prune_gap > 0.0f);
+        auto compute_cutoff = [&](uint32_t top_k) -> uint32_t {
+            if (!do_prune) return 0u;
+            const float top_v = screen_unord(top_k);
+            return isfinite(top_v) ? screen_ord(top_v - prune_gap) : 0u;
+        };
+        uint32_t kept_total = static_cast<uint32_t>(hot);
         if (n_cand <= 32 && hot <= 32) {
             uint32_t k = (lane < n_cand) ? cand_k[lane] : 0u;
             int idx = (lane < n_cand) ? cand_i[lane] : 0x7fffffff;
             screen_sort32(k, idx, true);
-            if (lane < hot) emit(lane, idx);
+            const uint32_t cutoff_k = compute_cutoff(__shfl(k, 0, 32));
+            const bool keep = !do_prune || (lane < min_hot) || (k >= cutoff_k);
+            if (lane < hot) emit(lane, idx, keep);
+            if (single_row && do_prune) {
+                kept_total = static_cast<uint32_t>(__popc(static_cast<unsigned int>(__ballot(lane < hot && keep))));
+            }
         } else if (n_cand <= 64) {
             uint32_t k0 = (lane < n_cand) ? cand_k[lane] : 0u;
             int i0 = (lane < n_cand) ? cand_i[lane] : 0x7fffffff;
             uint32_t k1 = (lane + 32 < n_cand) ? cand_k[lane + 32] : 0u;
             int i1 = (lane + 32 < n_cand) ? cand_i[lane + 32] : 0x7fffffff;
             screen_sort64(k0, i0, k1, i1, true);
-            if (lane < hot) emit(lane, i0);
-            if (lane + 32 < hot) emit(lane + 32, i1);
+            const uint32_t cutoff_k = compute_cutoff(__shfl(k0, 0, 32));
+            const bool keep0 = !do_prune || (lane < min_hot) || (k0 >= cutoff_k);
+            const bool keep1 = !do_prune || (lane + 32 < min_hot) || (k1 >= cutoff_k);
+            if (lane < hot) emit(lane, i0, keep0);
+            if (lane + 32 < hot) emit(lane + 32, i1, keep1);
+            if (single_row && do_prune) {
+                kept_total =
+                    static_cast<uint32_t>(__popc(static_cast<unsigned int>(__ballot(lane < hot && keep0)))) +
+                    static_cast<uint32_t>(__popc(static_cast<unsigned int>(__ballot(lane + 32 < hot && keep1))));
+            }
         } else {
             uint32_t k[4];
             int idx[4];
@@ -1523,14 +1553,21 @@ __device__ __forceinline__ void head_screen_pick_body(
                 idx[j] = (p < n_cand) ? cand_i[p] : 0x7fffffff;
             }
             screen_sort128(k, idx);
+            const uint32_t cutoff_k = compute_cutoff(__shfl(k[0], 0, 32));
+            uint32_t cnt = 0u;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int pos = lane + j * 32;
-                if (pos < hot) emit(pos, idx[j]);
+                const bool keep = !do_prune || (pos < min_hot) || (k[j] >= cutoff_k);
+                if (pos < hot) emit(pos, idx[j], keep);
+                if (single_row && do_prune) {
+                    cnt += static_cast<uint32_t>(__popc(static_cast<unsigned int>(__ballot(pos < hot && keep))));
+                }
             }
+            if (single_row && do_prune) kept_total = cnt;
         }
         if (single_row && lane == 0) {
-            *unique_count = static_cast<uint32_t>(hot);
+            *unique_count = kept_total;
         }
     }
 }
@@ -1734,12 +1771,24 @@ __device__ __forceinline__ void head_screen_refine_body(
         uint32_t cur[12];
         uint32_t nxt[12];
 #pragma unroll
-        for (uint32_t w_i = 0u; w_i < 12u; ++w_i) cur[w_i] = wp_fast[w_i * 32u];
+        for (uint32_t w_i = 0u; w_i < 12u; ++w_i) {
+            if constexpr (kFullVocab) {
+                cur[w_i] = __builtin_nontemporal_load(wp_fast + w_i * 32u);
+            } else {
+                cur[w_i] = wp_fast[w_i * 32u];
+            }
+        }
 
         for (uint32_t g = 0u; g < groups; ++g) {
             if (g + 1u < groups) {
 #pragma unroll
-                for (uint32_t w_i = 0u; w_i < 12u; ++w_i) nxt[w_i] = wp_fast[384u + w_i * 32u];
+                for (uint32_t w_i = 0u; w_i < 12u; ++w_i) {
+                    if constexpr (kFullVocab) {
+                        nxt[w_i] = __builtin_nontemporal_load(wp_fast + 384u + w_i * 32u);
+                    } else {
+                        nxt[w_i] = wp_fast[384u + w_i * 32u];
+                    }
+                }
             }
             int32x2_t afrag[8];
 #pragma unroll
@@ -2194,37 +2243,13 @@ HeadScreenMode parse_head_screen_mode(const char* value, HeadScreenMode fallback
     return fallback;
 }
 
-HeadScreenMode default_head_screen_mode() noexcept {
-    const char* value = std::getenv("SHELF_HEAD_SCREEN");
-    return parse_head_screen_mode(value, HeadScreenMode::Bit3);
-}
+HeadScreenMode default_head_screen_mode() noexcept { return HeadScreenMode::Bit3; }
 
-uint32_t default_head_screen_hot() noexcept {
-    const char* value = std::getenv("SHELF_HEAD_SCREEN_HOT");
-    if (value == nullptr || value[0] == '\0') return kHeadScreenDefaultHot;
-    char* end = nullptr;
-    const unsigned long parsed = std::strtoul(value, &end, 10);
-    if (*value < '0' || *value > '9' || *end != '\0') return kHeadScreenDefaultHot;
-    if (parsed > kHeadScreenMaxHot) return kHeadScreenMaxHot;
-    return static_cast<uint32_t>(parsed);
-}
+uint32_t default_head_screen_hot() noexcept { return kHeadScreenDefaultHot; }
 
-HeadScreenMode default_draft_head_screen_mode() noexcept {
-    const char* value = std::getenv("SHELF_MTP_DRAFT_HEAD_SCREEN_MODE");
-    return value != nullptr && std::strcmp(value, "bit2") == 0
-        ? HeadScreenMode::Bit2 : HeadScreenMode::Bit3;
-}
+HeadScreenMode default_draft_head_screen_mode() noexcept { return HeadScreenMode::Bit3; }
 
-uint32_t default_draft_head_screen_hot() noexcept {
-    const char* value = std::getenv("SHELF_MTP_DRAFT_HEAD_SCREEN_HOT");
-    if (value == nullptr || value[0] == '\0') return kHeadScreenDraftDefaultHot;
-    char* end = nullptr;
-    const unsigned long parsed = std::strtoul(value, &end, 10);
-    if (*value < '0' || *value > '9' || *end != '\0') return kHeadScreenDraftDefaultHot;
-    if (parsed < kHeadScreenDraftMinHot) return kHeadScreenDraftMinHot;
-    if (parsed > kHeadScreenDraftMaxHot) return kHeadScreenDraftMaxHot;
-    return static_cast<uint32_t>(parsed);
-}
+uint32_t default_draft_head_screen_hot() noexcept { return kHeadScreenDraftDefaultHot; }
 
 std::size_t head_screen_codes_bytes(uint32_t vocab, uint32_t hidden, HeadScreenMode mode) noexcept {
     if ((mode != HeadScreenMode::Bit3 && mode != HeadScreenMode::Bit2) ||
@@ -2318,6 +2343,7 @@ __device__ __forceinline__ void mcu_head_screen_fwd_body(
     const _Float16* __restrict__ xh,
     const float* __restrict__ gscale,
     const float* __restrict__ gbias,
+    float* __restrict__ logits,
     float* __restrict__ bmax,
     uint32_t rows,
     uint32_t vocab,
@@ -2372,6 +2398,9 @@ __device__ __forceinline__ void mcu_head_screen_fwd_body(
     for (int r = 0; r < MR; ++r) {
         if (static_cast<uint32_t>(r) < rows) {
             const float v = out[r];
+            if (logits != nullptr) {
+                logits[static_cast<size_t>(r) * vocab + j] = v;
+            }
             float m = (v == v) ? v : -INFINITY;
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
@@ -2579,12 +2608,17 @@ void shelf_gpu_mcu_head_screen_fwd_r4(
     const uint32_t hot = a->hot;
     const ScratchOffsets off = compute_scratch_offsets(rows, vocab, hidden, hot);
     auto* sb = static_cast<uint8_t*>(a->scratch);
+    const uint32_t offset = a->trace_offset != nullptr ? *a->trace_offset : 0u;
+    float* out_logits = (a->full_logits != nullptr && a->full_logits_use_screen != 0u)
+        ? (a->full_logits + static_cast<size_t>(offset) * vocab)
+        : nullptr;
     mcu_head_screen_fwd_body<4, 2>(
         static_cast<const uint4*>(a->screen_codes),
         a->screen_scales,
         reinterpret_cast<const _Float16*>(sb + off.xh),
         reinterpret_cast<const float*>(sb + off.gscale),
         reinterpret_cast<const float*>(sb + off.gbias),
+        out_logits,
         reinterpret_cast<float*>(sb + off.bmax),
         rows, vocab, hidden);
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
@@ -2597,13 +2631,14 @@ void shelf_gpu_mcu_head_screen_pick(
     const ScratchOffsets off = compute_scratch_offsets(a->rows, a->vocab, a->hidden_size, a->hot);
     auto* sb = static_cast<uint8_t*>(a->scratch);
     const uint32_t nb = a->vocab >> 7u;
+    const uint32_t prune_cfg = (a->full_logits == nullptr) ? a->prune_cfg : 0u;
     head_screen_pick_body(
         reinterpret_cast<const float*>(sb + off.bmax),
         reinterpret_cast<int32_t*>(sb + off.list),
         reinterpret_cast<int32_t*>(sb + off.unique_blocks),
         reinterpret_cast<uint64_t*>(sb + off.row_masks),
         reinterpret_cast<uint32_t*>(sb + off.unique_count),
-        static_cast<int>(nb), static_cast<int>(a->hot), a->rows == 1u);
+        static_cast<int>(nb), static_cast<int>(a->hot), a->rows == 1u, prune_cfg);
     ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
 }
 
@@ -2632,11 +2667,23 @@ void shelf_gpu_mcu_head_screen_refine_argmax(
     auto* sb = static_cast<uint8_t*>(a->scratch);
     if (a->full_logits != nullptr) {
         const uint32_t offset = a->trace_offset != nullptr ? *a->trace_offset : 0u;
-        head_screen_refine_body<false, false, true>(
-            a->x_codes, a->x_scales, reinterpret_cast<const uint32_t*>(a->trellis),
-            a->svh, nullptr, nullptr, nullptr, a->full_logits + static_cast<size_t>(offset) * a->vocab,
-            nullptr, nullptr, 0u,
-            a->rows, a->hidden_size, a->code_stride, a->scale_stride, a->vocab);
+        float* dst_logits = a->full_logits + static_cast<size_t>(offset) * a->vocab;
+        if (a->full_logits_use_screen != 0u) {
+            head_screen_refine_body<false, false, false>(
+                a->x_codes, a->x_scales, reinterpret_cast<const uint32_t*>(a->trellis),
+                a->svh,
+                reinterpret_cast<const int32_t*>(sb + off.unique_blocks),
+                reinterpret_cast<const uint64_t*>(sb + off.row_masks),
+                reinterpret_cast<const uint32_t*>(sb + off.unique_count),
+                dst_logits, nullptr, nullptr, 0u,
+                a->rows, a->hidden_size, a->code_stride, a->scale_stride, a->vocab);
+        } else {
+            head_screen_refine_body<false, false, true>(
+                a->x_codes, a->x_scales, reinterpret_cast<const uint32_t*>(a->trellis),
+                a->svh, nullptr, nullptr, nullptr, dst_logits,
+                nullptr, nullptr, 0u,
+                a->rows, a->hidden_size, a->code_stride, a->scale_stride, a->vocab);
+        }
         ::shelf::runtime::gpu_mcu::mcu_chain_done_1d();
         return;
     }

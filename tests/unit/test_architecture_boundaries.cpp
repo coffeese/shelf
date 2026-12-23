@@ -12,7 +12,7 @@ int main() {
         scan_clean(dir, {"qwen35", "Qwen35", "shelf/models/qwen35", "shelf/models/qwen",
                          "qwen_hybrid", "QwenHybrid", "declared_model_type",
                          "declared_text_model_type", "hy4_flash", "shelf_hy4_",
-                         "Hy4Expert", "Hy4Route"});
+                         "Hy4Expert", "Hy4Route", "mistral5", "shelf_mistral5_"});
     }
 
     const std::vector<fs::path> generic_dirs = {
@@ -25,7 +25,8 @@ int main() {
     };
     for (const auto& dir : generic_dirs) {
         scan_clean(dir, {"qwen35", "Qwen35", "shelf/models/qwen",
-                         "hy4_flash", "shelf_hy4_", "Hy4Expert", "Hy4Route"});
+                         "hy4_flash", "shelf_hy4_", "Hy4Expert", "Hy4Route",
+                         "mistral5", "shelf_mistral5_"});
     }
     for (const auto& dir : {root / "include/shelf/inference",
                             root / "src/shelf/inference"}) {
@@ -33,7 +34,30 @@ int main() {
                          "declared_model_type", "declared_text_model_type"});
     }
 
-    for (const auto& dir : {root / "src/shelf/kernels/hy4_flash", root / "include/shelf/kernels/hy4_flash"}) {
+    scan_clean(root / "include/shelf/kernels/device",
+               {"qwen", "Qwen", "mistral5", "hy4", "plamo3",
+                "gdn", "qsa", "ple", "gdp", "hyper_connection"});
+
+    for (const auto& file : {root / "include/shelf/inference/state/opaque_state_pool.h",
+                             root / "src/shelf/inference/state/opaque_state_pool.cpp"}) {
+        scan_clean(file, {"GdnStatePool", "QsaStatePool", "QsaKeyStatePool",
+                          "PleConvStatePool", "shelf/models/"});
+    }
+
+    for (const auto& dir : {root / "include/shelf/models/mistral5",
+                            root / "src/shelf/models/mistral5",
+                            root / "include/shelf/models/hy4_flash",
+                            root / "src/shelf/models/hy4_flash",
+                            root / "include/shelf/models/inkling2",
+                            root / "src/shelf/models/inkling2"}) {
+        scan_clean(dir, {"GdnStatePool", "QsaStatePool", "QsaKeyStatePool",
+                         "PleConvStatePool"});
+    }
+
+    for (const auto& dir : {root / "src/shelf/kernels/hy4_flash",
+                            root / "include/shelf/kernels/hy4_flash",
+                            root / "src/shelf/kernels/mistral5",
+                            root / "include/shelf/kernels/mistral5"}) {
         if (fs::exists(dir)) fail(dir.string() + " must be model-local");
         else ++context.passed;
     }
@@ -83,32 +107,19 @@ int main() {
                          "PagedKVPool::create"});
     }
 
-    // The dense family and the MoE family are siblings: neither names the other. Both use
-    // models/common/qwen_hybrid for what they share, and the choice between the two
-    // loaders lives in models/model_weights_factory, the only target that links both.
+    // The dense family uses models/common/qwen_hybrid for the shared backbone.
     const std::vector<fs::path> qwen35_dirs = {
         root / "include/shelf/models/qwen35",
         root / "src/shelf/models/qwen35",
     };
-    // qwen35/moe is the MoE module of the same family: it may use qwen35's config and
-    // weight vocabulary, but it may not reach into the qwen35 model lowering or the dense
-    // FFN weights.
-    for (const auto& dir : {root / "include/shelf/models/qwen35/moe",
-                            root / "src/shelf/models/qwen35/moe"}) {
-        scan_clean(dir, {"Qwen35TextConfig", "Qwen35MtpWeights", "DenseFfnConfig",
-                         "DenseFfnWeights", "quantized_model_body",
-                         "models/qwen35/model/lower_to_primitives"});
-    }
-
     // A family keeps no runtime/ directory: the Definition producer lives in model/ and the
     // rank / stage loaders in weights/. None of them owns an Executor or a state pool.
     for (const auto& dir : {root / "include/shelf/models/qwen4",
                             root / "src/shelf/models/qwen4",
-                            root / "include/shelf/models/qwen35/moe",
-                            root / "src/shelf/models/qwen35/moe"}) {
+                            root / "include/shelf/models/qwen35"}) {
         for (const auto& file : scan(dir)) {
             const std::string code = code_only(read_file(file));
-            for (const char* needle : {"qwen4/runtime/", "qwen35moe/runtime/",
+            for (const char* needle : {"qwen4/runtime/",
                                        "qwen4moe/runtime/", "SequenceSlotPool::create",
                                        "GdnStatePool::create", "PagedKVPool::create",
                                        "create_executor_from_plan(", "LocalRuntime"}) {
@@ -155,42 +166,27 @@ int main() {
         }
     }
 
-    // The hybrid module is the shared part, so it may not reach down into either family.
-    scan_clean(root / "include/shelf/models/common/qwen_hybrid",
-               {"Qwen35Moe", "qwen35moe", "Qwen35Text", "Qwen35Layer", "Qwen35Model",
-                "MoeExpert", "MoeFfn", "load_qwen35"});
-    scan_clean(root / "src/shelf/models/common/qwen_hybrid",
-               {"Qwen35Moe", "qwen35moe", "Qwen35Text", "Qwen35Layer", "Qwen35Model",
-                "MoeExpert", "MoeFfn", "load_qwen35"});
-
-    scan_clean(root / "include/shelf/models/common/moe", {"qwen", "Qwen"});
-    scan_clean(root / "src/shelf/models/common/moe", {"qwen", "Qwen"});
-
-    const std::vector<fs::path> common_dirs = {
-        root / "include/shelf/models/common",
-        root / "src/shelf/models/common",
-    };
-    for (const auto& dir : common_dirs) {
+    for (const auto& dir : {root / "include/shelf/models/common",
+                            root / "src/shelf/models/common"}) {
         for (const auto& file : scan(dir)) {
             const std::string code = code_only(read_file(file));
-            for (const char* needle : {"qwen4exp", "qwen4moe"}) {
+            for (const char* needle : {"qwen", "Qwen", "ple_", "qsa_",
+                                       "hyper_connection", "gdn_"}) {
                 if (contains(code, needle)) {
-                    fail(file.string() + " uses " + needle);
+                    fail(file.string() + " uses forbidden " + needle);
                 }
             }
             ++context.passed;
         }
     }
 
-    const std::vector<fs::path> backbone_dirs = {
-        root / "include/shelf/models/common/qwen_backbone",
-        root / "src/shelf/models/common/qwen_backbone",
-    };
-    for (const auto& dir : backbone_dirs) {
-        scan_clean(dir, {"qwen35", "qwen4exp", "qwen4moe", "plamo3",
-                         "hunyuan_dense", "inkling2", "QwenHybridConfig",
-                         "Qwen4TextConfig", "Executor", "ContinuousBatcher",
-                         "LocalRuntime"});
+    for (const auto& path : {
+             root / "include/shelf/models/model_descriptor.h",
+             root / "include/shelf/models/loaded_model.h",
+             root / "include/shelf/models/tp_rank_model.h",
+             root / "include/shelf/models/model_policy.h",
+             root / "src/shelf/engine"}) {
+        scan_clean(path, {"QwenHybridConfig", "hybrid_config("});
     }
 
     check_cmake_target_edges(root);
@@ -237,8 +233,6 @@ int main() {
                {"kLinearShapeRules"});
     scan_clean(root / "src/shelf/inference/execution/selectors/paged_attention_selector.cpp",
                {"kPagedAttentionRules"});
-    scan_clean(root / "include/shelf/runtime/program/program.h",
-               {"plamo_exl3_linear", "plamo_exl3_split4"});
     scan_clean(root / "src/shelf/inference/execution/optimized_dispatch.hip",
                {"hunyuan_decode.h", "try_hunyuan_decode"});
     scan_clean(root / "include/shelf/inference/execution",
@@ -250,6 +244,32 @@ int main() {
     scan_clean(root / "src/shelf/runtime/mtp/mtp_drafter.cpp",
                {"allocate_qsa_history", "allocate_ple_conv_history",
                 "restore_rank_qsa", "restore_rank_ple"});
+    for (const auto& file : {root / "include/shelf/components/sampling/logit_processor.h",
+                             root / "src/shelf/components/sampling/logit_processor.cpp"}) {
+        scan_clean(file, {"ScheduledRequest", "ScheduledBatch", "Executor",
+                          "ContinuousBatcher", "shelf/models/"});
+    }
+    for (const auto& file : {root / "include/shelf/components/prefix/paged_radix_pool.h",
+                             root / "src/shelf/components/prefix/paged_radix_pool.cpp"}) {
+        scan_clean(file, {"PagedKVPool", "GpuArena", "hipStream_t", "Executor",
+                          "ContinuousBatcher", "shelf/models/"});
+    }
+    for (const auto& dir : {root / "include/shelf/components/gpu_mcu",
+                            root / "src/shelf/components/gpu_mcu"}) {
+        scan_clean(dir, {"qwen4", "Qwen4", "qwen4_35b", "shelf/kernels/fused/qwen4",
+                         "mistral5", "hy4_flash"});
+    }
+    {
+        const std::string substrate_cmake = read_file(root / "cmake/gpu_mcu/substrate.cmake");
+        for (const char* needle : {"qwen4", "Qwen4", "qwen4_35b",
+                                   "shelf/kernels/fused/qwen4", "mistral5", "hy4_flash"}) {
+            if (contains(substrate_cmake, needle)) {
+                fail(std::string("cmake/gpu_mcu/substrate.cmake references ") + needle);
+            } else {
+                ++context.passed;
+            }
+        }
+    }
     {
         const std::string cmake_text = read_file(root / "cmake/targets.cmake");
         const size_t pos = cmake_text.find("add_library(shelf_inference_execution");
@@ -265,6 +285,83 @@ int main() {
                 ++context.passed;
             }
         }
+    }
+
+    for (const auto& removed : {
+             root / "include/shelf/runtime/execution_types.h",
+             root / "include/shelf/runtime/scheduling_types.h",
+             root / "include/shelf/runtime/state_types.h",
+             root / "include/shelf/runtime/selector_types.h",
+             root / "include/shelf/runtime/parallel",
+             root / "src/shelf/runtime/parallel",
+             root / "include/shelf/runtime/gpu_mcu",
+             root / "src/shelf/runtime/gpu_mcu",
+             root / "include/shelf/engine/inference_backend.h",
+             root / "include/shelf/engine/inkling2_generation.h",
+             root / "src/shelf/engine/inkling2_generation.cpp",
+             root / "include/shelf/kernels/fused/qwen4_35b",
+             root / "src/shelf/kernels/fused/qwen4_35b",
+             root / "include/shelf/kernels/fused/qwen4_flashnext",
+             root / "src/shelf/kernels/fused/qwen4_flashnext",
+             root / "include/shelf/kernels/fused/plamo3",
+             root / "src/shelf/kernels/fused/plamo3",
+             root / "include/shelf/kernels/fused/hunyuan_dense",
+             root / "src/shelf/kernels/fused/hunyuan_dense",
+             root / "include/shelf/kernels/optimized/gdn",
+             root / "src/shelf/kernels/optimized/gdn",
+             root / "include/shelf/models/model_weights_factory.h",
+             root / "src/shelf/models/model_weights_factory.cpp",
+             root / "include/shelf/runtime/mtp/mtp_spec_drafter.h",
+             root / "src/shelf/runtime/mtp/mtp_spec_drafter.cpp",
+             root / "src/shelf/engine/inference_backend.cpp",
+             root / "include/shelf/models/hy4_flash/backend.h",
+             root / "src/shelf/models/hy4_flash/backend.cpp",
+             root / "include/shelf/components/gpu_mcu/workers/moe_exl3_abi.h",
+             root / "include/shelf/runtime/ple_prefetch_worker.h",
+             root / "include/shelf/runtime/clef_types.h",
+             root / "include/shelf/inference/execution/mcu_moe_dispatch.h",
+             root / "src/shelf/inference/execution/mcu_moe_dispatch.hip",
+             root / "include/shelf/kernels/model_dispatch_state.h",
+             root / "include/shelf/runtime/graph",
+             root / "src/shelf/runtime/graph",
+             root / "include/shelf/runtime/program",
+             root / "src/shelf/runtime/program",
+             root / "include/shelf/inference/execution/program_executor.h",
+             root / "src/shelf/inference/execution/program_executor.hip",
+             root / "include/shelf/runtime/staging_layout.h",
+             root / "include/shelf/models/common/emitter.h",
+             root / "include/shelf/runtime/graph/value_type.h",
+             root / "include/shelf/runtime/graph/grouped_row_shape.h",
+             root / "include/shelf/inference/state/gdn_state.h",
+             root / "include/shelf/models/common/qwen_backbone",
+             root / "src/shelf/models/common/qwen_backbone",
+             root / "include/shelf/models/common/qwen_hybrid",
+             root / "src/shelf/models/common/qwen_hybrid",
+             root / "include/shelf/runtime/inference_backend.h",
+             root / "include/shelf/models/backend_factory.h",
+             root / "src/shelf/models/inkling2/backend.cpp",
+             root / "src/apps/compute/inkling2_compute.cpp",
+             root / "include/shelf/models/hy4_flash/exec/tp_team.h",
+             root / "include/shelf/models/hy4_flash/state/sync.h",
+             root / "src/shelf/models/mistral5/state/tp_team.hip"}) {
+        if (fs::exists(removed)) {
+            fail(removed.string() + " is a removed legacy path");
+        } else {
+            ++context.passed;
+        }
+    }
+    scan_clean(root / "src/apps/compute/main.hip",
+               {"shelf/models/hy4_flash", "shelf/models/mistral5",
+                "shelf/models/inkling2", "shelf/models/backend_factory.h"});
+    for (const auto& dir : {root / "include/shelf/runtime",
+                            root / "src/shelf/runtime"}) {
+        scan_clean(dir, {"ple_prefetch_worker", "clef_types"});
+    }
+    scan_clean(root / "include/shelf/components/gpu_mcu/workers/moe_worker_abi.h",
+               {"kernels/arch/", "hyper_connection", "qsa", "Qsa", "ple", "Ple"});
+    for (const auto& dir : {root / "include/shelf/engine",
+                            root / "src/shelf/engine"}) {
+        scan_clean(dir, {"inkling2", "mistral5"});
     }
 
     return context.finish("test_architecture_boundaries");

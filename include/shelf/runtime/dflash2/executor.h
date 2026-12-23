@@ -5,8 +5,9 @@
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/core/status.h>
-#include <shelf/runtime/dflash2_config.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
 #include <shelf/runtime/dflash2/weights.h>
+#include <shelf/kernels/dflash2/candidate_selector.h>
 #include <shelf/kernels/dflash2/feature_concat.h>
 #include <shelf/kernels/optimized/embedding.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
@@ -37,6 +38,26 @@ public:
         hipStream_t stream) = 0;
 };
 
+struct DFlash2TpAllReduceState {
+    uint32_t self_rank = 0u;
+    uint32_t max_rows = 0u;
+    void* my_inbox = nullptr;
+    void* peer_inbox = nullptr;
+    uint32_t* my_flags = nullptr;
+    uint32_t* peer_flags = nullptr;
+    uint32_t* my_seq = nullptr;
+    const uint32_t* aborted = nullptr;
+};
+
+struct DFlash2Executor;
+
+struct DFlash2TpPeerRuntime {
+    DFlash2Executor* draft = nullptr;
+    DFlash2ContextState* context = nullptr;
+    int device = -1;
+    hipStream_t stream = nullptr;
+};
+
 struct DFlash2ExecutorConfig {
     uint32_t max_rows = 0;
     uint32_t max_batch_rows = 0;
@@ -61,7 +82,11 @@ struct DFlash2ExecutorConfig {
     shelf::kernel::HeadScreenMode shared_head_screen_mode = shelf::kernel::HeadScreenMode::Off;
     uint32_t shared_head_screen_hot = 0;
     bool need_proposal_normalizers = true;
+    float target_output_multiplier = 1.0f;
+    float target_final_logit_softcapping = 0.0f;
     hipStream_t init_stream = nullptr;
+    bool backbone_only = false;
+    DFlash2TpAllReduceState tp_ar{};
 };
 
 struct DFlash2GraphDeleter {
@@ -87,8 +112,12 @@ struct DFlash2Executor {
     uint32_t max_context_rows = 0;
     uint32_t vocab_offset = 0;
     uint32_t local_vocab = 0;
+    uint32_t lm_head_rows = 0;
     bool proposal_sharded = false;
     bool need_proposal_normalizers = true;
+    float output_multiplier = 1.0f;
+    float final_logit_softcapping = 0.0f;
+    bool selector_softcap_after_correction = false;
     DFlash2ProposalDistributor* proposal_distributor = nullptr;
 
     gpu::Tensor target_concat;
@@ -158,6 +187,9 @@ struct DFlash2Executor {
     gpu::Tensor conv_row_has_prev;
     gpu::Tensor batch_descriptors;
     gpu::Tensor rope_inv_freq;
+
+    DFlash2TpAllReduceState tp_ar{};
+    DFlash2TpPeerRuntime* tp_peer = nullptr;
 
     bool initialized = false;
 };
@@ -245,7 +277,17 @@ Status dflash2_run_candidate_selector(
     uint32_t draft_rows,
     int32_t anchor_token,
     int32_t* output_draft_tokens,
-    hipStream_t stream);
+    hipStream_t stream,
+    const shelf::kernel::DFlash2SelectorSamplingParams* sampling = nullptr);
+
+struct DFlash2AdaptiveTreeLaunchConfig {
+    shelf::kernel::DFlash2AdaptiveTreeDeviceOut* tree_out = nullptr;
+    uint32_t position = 0u;
+    uint32_t max_nodes = shelf::kernel::kDflash2AdaptiveTreeMaxNodes;
+    uint32_t force_chain = 0u;
+    float p_lock = 0.85f;
+    float ext_gamma = 0.75f;
+};
 
 Status dflash2_select_draft_tokens(
     DFlash2Executor& executor,
@@ -253,7 +295,9 @@ Status dflash2_select_draft_tokens(
     uint32_t block_rows,
     int32_t anchor_token,
     int32_t* output_draft_tokens,
-    hipStream_t stream);
+    hipStream_t stream,
+    const shelf::kernel::DFlash2SelectorSamplingParams* sampling = nullptr,
+    const DFlash2AdaptiveTreeLaunchConfig* adaptive_tree = nullptr);
 
 Status dflash2_forward_and_select_stateless(
     DFlash2Executor& executor,
@@ -294,7 +338,9 @@ Status dflash2_forward_and_select_cached(
     uint32_t block_rows,
     int32_t anchor_token,
     int32_t* output_draft_tokens,
-    hipStream_t stream);
+    hipStream_t stream,
+    const shelf::kernel::DFlash2SelectorSamplingParams* sampling = nullptr,
+    const DFlash2AdaptiveTreeLaunchConfig* adaptive_tree = nullptr);
 
 Status dflash2_prepare_noise_embedding(
     DFlash2Executor& executor,
@@ -308,12 +354,15 @@ Status dflash2_propose_cached(
     int32_t anchor_token,
     uint32_t num_drafts,
     int32_t* output_drafts,
-    hipStream_t stream);
+    hipStream_t stream,
+    const shelf::kernel::DFlash2SelectorSamplingParams* sampling = nullptr,
+    const DFlash2AdaptiveTreeLaunchConfig* adaptive_tree = nullptr);
 
 struct DFlash2ProposeRequest {
     const DFlash2ContextState* context = nullptr;
     int32_t anchor_token = 0;
     uint32_t num_drafts = 0u;
+    shelf::kernel::DFlash2SelectorSamplingParams sampling{};
 };
 
 Status dflash2_propose_batch(

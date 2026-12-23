@@ -6,7 +6,7 @@
 #include <shelf/kernels/kv_types.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
 #include <shelf/kernels/optimized/attention/paged_verify.h>
-#include <shelf/kernels/optimized/attention/qsa_sparse.h>
+#include <shelf/kernels/arch/qsa/qsa_sparse.h>
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
@@ -121,12 +121,9 @@ void run_cpu_contract_tests() {
     check(parse_rotg4_kv_cache_format("rotg4:k5v4", fmt) &&
               fmt.k_bits == 5 && fmt.v_bits == 4 && fmt.sink_tokens == 16,
           "parse rotg4:k5v4");
-    check(parse_rotg4_kv_cache_format("rotg4:s0", fmt) &&
-              fmt.k_bits == 4 && fmt.v_bits == 4 && fmt.sink_tokens == 0,
-          "parse rotg4:s0");
-    check(parse_rotg4_kv_cache_format("rotg4:k5v4:s0", fmt) &&
-              fmt.k_bits == 5 && fmt.v_bits == 4 && fmt.sink_tokens == 0,
-          "parse rotg4:k5v4:s0");
+    check(!parse_rotg4_kv_cache_format("rotg4:s0", fmt) &&
+              !parse_rotg4_kv_cache_format("rotg4:k5v4:s0", fmt),
+          "reject disabled sink suffix");
     check(parse_rotg4_kv_cache_format("rotg4:k5v4:s16", fmt) &&
               fmt.k_bits == 5 && fmt.v_bits == 4 && fmt.sink_tokens == 16,
           "parse rotg4:k5v4:s16");
@@ -158,8 +155,7 @@ void run_cpu_contract_tests() {
               PagedKVPool::pages_for_budget(budget - 1, 16, 2, 1, 256, KVCacheDType::ROTG4, f4) == pages - 1,
               "exact sink budget boundary");
     }
-    check(PagedKVPool::sink_overhead_bytes(10000u, 16u, 16u, 4u, 256u, KVCacheDType::ROTG4, {4, 4, 0}) == 0u,
-          "s0 has zero sink overhead");
+    check(!rotg4_format_valid({4, 4, 0}), "reject disabled sink");
 }
 
 void run_wmma_layout_test() {
@@ -294,7 +290,7 @@ bool matches_rotg4_reference(const bf16_t* input, const uint8_t* packed,
 }
 
 void run_append_dequant_and_sink_test() {
-    for (RotG4KVCacheFormat fmt : {RotG4KVCacheFormat{4, 4, 16}, RotG4KVCacheFormat{5, 4, 16}, RotG4KVCacheFormat{4, 4, 0}}) {
+    for (RotG4KVCacheFormat fmt : {RotG4KVCacheFormat{4, 4, 16}, RotG4KVCacheFormat{5, 4, 16}}) {
         constexpr uint32_t kRows = 20u;
         constexpr uint32_t kPages = 2u;
         constexpr uint32_t kPageTokens = 16u;
@@ -480,33 +476,55 @@ void run_attention_parity_tests() {
         bool test_hip_graph;
         const char* label;
         bool reference_qsa = false;
+        uint32_t head_dim = 256u;
+        uint32_t sliding_window = 0u;
     };
 
     const CaseCfg cases[] = {
         {{5, 4, 16}, 24u, 2u, 45u, 2u, 1u, false, false, false, true, false, "QSA reader direct", true},
-        {{4, 4, 0}, 24u, 4u, 45u, 2u, 4u, false, false, false, true, false, "QSA reader split", true},
+        {{4, 4, 16}, 24u, 4u, 45u, 2u, 4u, false, false, false, true, false, "QSA reader split", true},
         {{5, 4, 16}, 24u, 2u, 48u, 6u, 1u, false, false, true, true, false, "masked tree k5v4"},
         {{4, 4, 16}, 24u, 4u, 48u, 1u, 4u, false, false, false, false, true,  "decode k4v4 s16 + graph"},
         {{5, 4, 16}, 24u, 4u, 48u, 1u, 8u, false, false, false, false, false, "decode k5v4 s16"},
-        {{4, 4, 0},  24u, 4u, 48u, 1u, 4u, false, false, false, false, false, "decode k4v4 s0"},
         {{4, 4, 16}, 12u, 2u, 64u, 4u, 4u, false, false, false, false, false, "decode tp2 12/2 multi-row"},
         {{4, 4, 16}, 24u, 4u, 48u, 6u, 4u, false, false, true,  false, false, "tree verify multi-split"},
         {{4, 4, 16}, 24u, 4u, 48u, 2u, 4u, false, false, false, true,  false, "qsa sparse rotg4"},
         {{4, 4, 16}, 24u, 4u, 48u, 48u, 1u, true, false, false, false, false, "prefill splitkv + direct"},
+        {{4, 4, 16}, 16u, 2u, 77u, 77u, 1u, true, false, false, false, false, "prefill splitkv hd256 nonaligned rows=77"},
+        {{4, 4, 16}, 12u, 4u, 145u, 77u, 1u, true, false, false, false, false, "prefill splitkv hd256 prefix=68 rows=77 odd-gqa"},
+        {{4, 4, 16}, 4u, 2u, 2047u, 65u, 1u, true, false, false, false, false, "prefill splitkv tail 2047"},
+        {{4, 4, 16}, 4u, 2u, 2048u, 65u, 1u, true, false, false, false, false, "prefill splitkv full block"},
+        {{4, 4, 16}, 4u, 2u, 2049u, 65u, 1u, true, false, false, true, false, "prefill splitkv masked tail 1"},
+        {{4, 4, 16}, 4u, 2u, 2115u, 77u, 1u, true, false, false, false, false, "prefill splitkv hd256 multiblock cross-2048"},
+        {{4, 4, 16}, 16u, 2u, 96u, 65u, 1u, true, false, false, true, false, "prefill splitkv hd256 qsa masked rows=65"},
         {{4, 4, 16}, 24u, 2u, 48u, 6u, 4u, false, true, false, false, false, "paged verify 24/2 k4v4 rows=6"},
         {{5, 4, 16}, 24u, 2u, 48u, 12u, 4u, false, true, false, false, false, "paged verify 24/2 k5v4 rows=12"},
         {{4, 4, 16}, 24u, 4u, 48u, 6u, 4u, false, true,  false, false, false, "paged verify k4v4 rows=6"},
         {{5, 4, 16}, 24u, 4u, 48u, 12u, 4u, false, true, false, false, false, "paged verify k5v4 rows=12"},
+        {{5, 4, 16}, 32u, 2u, 2064u, 1u, 64u, false, false, false, false, true,  "decode d128 k5v4 s64 + graph", false, 128u, 0u},
+        {{5, 4, 16}, 32u, 2u, 4113u, 1u, 128u, false, false, false, false, false, "decode d128 k5v4 s128 tail", false, 128u, 0u},
+        {{4, 4, 16}, 32u, 2u, 4113u, 1u, 128u, false, false, false, false, false, "decode d128 k4v4 s128 tail", false, 128u, 0u},
+        {{5, 4, 16}, 32u, 2u, 4113u, 1u, 32u, false, false, false, false, false, "decode d128 k5v4 swa2048", false, 128u, 2048u},
+        {{5, 4, 16}, 32u, 2u, 520u, 4u, 32u, false, false, false, false, false, "decode d128 k5v4 rows=4", false, 128u, 0u},
+        {{5, 4, 16}, 32u, 2u, 2064u, 4u, 64u, false, true,  false, false, false, "paged verify d128 k5v4 rows=4 s64", false, 128u, 0u},
+        {{5, 4, 16}, 32u, 2u, 2064u, 5u, 128u, false, true,  false, false, false, "paged verify d128 k5v4 rows=5 s128", false, 128u, 0u},
+        {{5, 4, 16}, 32u, 2u, 4113u, 8u, 128u, false, true,  false, false, false, "paged verify d128 k5v4 rows=8 swa2048", false, 128u, 2048u},
+        {{4, 4, 16}, 32u, 2u, 520u, 12u, 16u, false, true,  false, false, false, "paged verify d128 k4v4 rows=12 s16", false, 128u, 0u},
+        {{5, 4, 16}, 8u,  2u, 530u, 1u,  32u,  false, false, false, false, false, "decode d128 k5v4 q8/kv2", false, 128u, 0u},
+        {{5, 4, 16}, 32u, 2u, 17u,  1u,  128u, false, false, false, false, false, "decode d128 k5v4 vis17 s128", false, 128u, 0u},
+        {{5, 4, 16}, 32u, 2u, 1u,   1u,  16u,  false, false, false, false, false, "decode d128 k5v4 vis1 s16", false, 128u, 0u},
+        {{4, 4, 16}, 32u, 2u, 520u, 2u,  64u,  false, true,  false, false, false, "paged verify d128 k4v4 rows=2 s64", false, 128u, 0u},
     };
 
     for (const auto& tc : cases) {
         constexpr uint32_t kPageTokens = 16u;
         constexpr uint32_t kLayers = 2u;
         constexpr uint32_t kTargetLayer = 1u;
+        const uint32_t hd = tc.head_dim;
         const uint32_t num_pages = (tc.context_tokens + tc.query_rows + kPageTokens - 1u) / kPageTokens + 2u;
-        const uint32_t kv_dim = tc.kv_heads * 256u;
-        const uint32_t q_dim = tc.q_heads * 256u;
-        const float scale = 1.0f / std::sqrt(256.0f);
+        const uint32_t kv_dim = tc.kv_heads * hd;
+        const uint32_t q_dim = tc.q_heads * hd;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
         const uint32_t total_kv_tok = tc.context_tokens;
         std::vector<bf16_t> h_k(total_kv_tok * kv_dim);
@@ -546,7 +564,8 @@ void run_attention_parity_tests() {
 
         std::vector<uint32_t> h_row_pos(tc.query_rows);
         if (tc.use_prefill) {
-            for (uint32_t r = 0u; r < tc.query_rows; ++r) h_row_pos[r] = r;
+            const uint32_t base_pos = total_kv_tok - tc.query_rows;
+            for (uint32_t r = 0u; r < tc.query_rows; ++r) h_row_pos[r] = base_pos + r;
         } else if (tc.use_verify_tile) {
             const uint32_t base_pos = total_kv_tok - tc.query_rows;
             for (uint32_t r = 0u; r < tc.query_rows; ++r) h_row_pos[r] = base_pos + r;
@@ -591,7 +610,9 @@ void run_attention_parity_tests() {
                     vis_pos.push_back(h_tree_anc[idx]);
             } else {
                 const uint32_t vis = h_row_pos[r] + 1u;
-                for (uint32_t k = 0u; k < vis; ++k) vis_pos.push_back(k);
+                const uint32_t start =
+                    (tc.sliding_window != 0u && vis > tc.sliding_window) ? (vis - tc.sliding_window) : 0u;
+                for (uint32_t k = start; k < vis; ++k) vis_pos.push_back(k);
             }
             if (tc.use_qsa) {
                 std::erase_if(vis_pos, [&](uint32_t pos) {
@@ -606,25 +627,25 @@ void run_attention_parity_tests() {
                 for (std::size_t ti = 0; ti < vis_pos.size(); ++ti) {
                     const uint32_t p = vis_pos[ti];
                     double acc = 0.0;
-                    for (uint32_t d = 0u; d < 256u; ++d) {
-                        acc += static_cast<double>(bf16_to_f32(h_q[r * q_dim + qh * 256u + d])) *
-                               static_cast<double>(bf16_to_f32(h_k[p * kv_dim + kvh * 256u + d]));
+                    for (uint32_t d = 0u; d < hd; ++d) {
+                        acc += static_cast<double>(bf16_to_f32(h_q[r * q_dim + qh * hd + d])) *
+                               static_cast<double>(bf16_to_f32(h_k[p * kv_dim + kvh * hd + d]));
                     }
                     acc *= scale;
                     sc[ti] = acc;
                     mx = std::max(mx, acc);
                 }
                 double sm = 0.0;
-                std::vector<double> o(256u, 0.0);
+                std::vector<double> o(hd, 0.0);
                 for (std::size_t ti = 0; ti < vis_pos.size(); ++ti) {
                     const double w = std::exp(sc[ti] - mx);
                     sm += w;
                     const uint32_t p = vis_pos[ti];
-                    for (uint32_t d = 0u; d < 256u; ++d)
-                        o[d] += w * static_cast<double>(bf16_to_f32(h_v[p * kv_dim + kvh * 256u + d]));
+                    for (uint32_t d = 0u; d < hd; ++d)
+                        o[d] += w * static_cast<double>(bf16_to_f32(h_v[p * kv_dim + kvh * hd + d]));
                 }
-                for (uint32_t d = 0u; d < 256u; ++d)
-                    ref_out[r * q_dim + qh * 256u + d] = static_cast<float>(o[d] / sm);
+                for (uint32_t d = 0u; d < hd; ++d)
+                    ref_out[r * q_dim + qh * hd + d] = static_cast<float>(o[d] / sm);
             }
         }
 
@@ -637,15 +658,15 @@ void run_attention_parity_tests() {
         float *d_out = nullptr, *d_partials = nullptr;
 
         const std::size_t vecs = static_cast<std::size_t>(kLayers) * num_pages * kPageTokens * tc.kv_heads;
-        const std::size_t k_bytes = vecs * rotg4_k_slot_bytes(tc.fmt);
-        const std::size_t v_bytes = vecs * rotg4_v_slot_bytes(tc.fmt);
+        const std::size_t k_bytes = vecs * rotg4_k_slot_bytes(tc.fmt, hd);
+        const std::size_t v_bytes = vecs * rotg4_v_slot_bytes(tc.fmt, hd);
         const std::size_t sink_elems =
-            static_cast<std::size_t>(kLayers) * std::max(1u, sink_slots) * kPageTokens * tc.kv_heads * 256u;
+            static_cast<std::size_t>(kLayers) * std::max(1u, sink_slots) * kPageTokens * tc.kv_heads * hd;
         const std::size_t partials_bytes = tc.use_verify_tile
-            ? paged_verify_workspace_bytes(tc.query_rows, tc.q_heads, tc.splits, KVCacheDType::ROTG4)
+            ? paged_verify_workspace_bytes(tc.query_rows, tc.q_heads, tc.splits, KVCacheDType::ROTG4, hd)
             : (tc.use_prefill
-                ? rotg4_prefill_splitkv_scratch_bytes(tc.query_rows, tc.q_heads, tc.kv_heads, 256u)
-                : static_cast<std::size_t>(tc.query_rows) * tc.q_heads * tc.splits * 258u * sizeof(float));
+                ? rotg4_prefill_splitkv_scratch_bytes(tc.query_rows, tc.q_heads, tc.kv_heads, hd)
+                : static_cast<std::size_t>(tc.query_rows) * tc.q_heads * tc.splits * (hd + 2u) * sizeof(float));
 
         bool ok =
             hip_ok(hipMalloc(&d_kin, h_k.size() * sizeof(bf16_t)), "m kin") &&
@@ -699,7 +720,7 @@ void run_attention_parity_tests() {
             ca.num_pages = num_pages;
             ca.num_attention_layers = kLayers;
             ca.kv_heads = tc.kv_heads;
-            ca.head_dim = 256u;
+            ca.head_dim = hd;
             ca.elems_per_token = kv_dim;
             ca.elems_per_page = kPageTokens * kv_dim;
             ca.elems_per_layer = num_pages * ca.elems_per_page;
@@ -725,7 +746,8 @@ void run_attention_parity_tests() {
             pa.num_attention_layers = kLayers;
             pa.q_heads = tc.q_heads;
             pa.kv_heads = tc.kv_heads;
-            pa.head_dim = 256u;
+            pa.head_dim = hd;
+            pa.sliding_window = tc.sliding_window;
             pa.elems_per_token = kv_dim;
             pa.elems_per_page = kPageTokens * kv_dim;
             pa.elems_per_layer = num_pages * pa.elems_per_page;
@@ -757,7 +779,24 @@ void run_attention_parity_tests() {
                                     pa, KVCacheDType::ROTG4, d_partials, tc.splits, nullptr),
                                 "verify reduce");
                 } else if (tc.use_prefill) {
-                    ok = hip_ok(shelf::kernel::launch_attention_paged_prefill_rotg4_splitkv(
+                    const auto reject_invalid = [&](const auto& args, uint32_t visible, const char* label) {
+                        check(shelf::kernel::launch_attention_paged_prefill_rotg4_splitkv(
+                                  args, d_kpool, d_vpool, d_ksink, d_vsink, d_psid, sink_slots,
+                                  sink_slot_tokens, tc.fmt, d_partials, 0u, visible,
+                                  nullptr) == hipErrorInvalidValue, label);
+                    };
+                    reject_invalid(pa, 0u, "reject zero splitkv length");
+                    reject_invalid(pa, pa.block_table_stride * pa.page_tokens + 1u,
+                                   "reject splitkv length beyond block table");
+                    auto oversized = pa;
+                    oversized.block_table_stride = UINT32_MAX;
+                    constexpr uint32_t block = shelf::kernel::kRotG4PrefillKvBlockTokens;
+                    reject_invalid(oversized, UINT32_MAX - block + 2u, "reject splitkv block rounding overflow");
+                    reject_invalid(oversized, UINT32_MAX, "reject maximum splitkv length");
+                    oversized.q_heads = oversized.kv_heads = UINT32_MAX / block + 1u;
+                    reject_invalid(oversized, 1u, "reject splitkv grid overflow");
+                    ok = hip_ok(hipMemset(d_partials, 0xff, partials_bytes), "poison splitkv scratch") &&
+                         hip_ok(shelf::kernel::launch_attention_paged_prefill_rotg4_splitkv(
                                     pa, d_kpool, d_vpool, d_ksink, d_vsink, d_psid,
                                     sink_slots, sink_slot_tokens, tc.fmt, d_partials,
                                     partials_bytes, total_kv_tok, nullptr),
@@ -802,7 +841,7 @@ void run_attention_parity_tests() {
                 std::vector<float> got(ref_out.size());
                 if (hip_ok(hipMemcpy(got.data(), d_out, got.size() * sizeof(float), hipMemcpyDeviceToHost), "d2h out")) {
                     const double cos_val = cosine_similarity(ref_out, got);
-                    const double min_cos = tc.fmt.k_bits == 5u ? 0.996 : (tc.fmt.sink_tokens == 0u ? 0.990 : 0.995);
+                    const double min_cos = tc.fmt.k_bits == 5u ? 0.996 : 0.995;
                     if (cos_val <= min_cos) {
                         std::printf("  [%s] cosine=%.6f (expected > %.3f)\n", tc.label, cos_val, min_cos);
                     }
@@ -904,7 +943,8 @@ int main() {
                         check(pool.ensure_sink_page(page.value(), nullptr).ok() &&
                               pool.page_sink_slot(page.value()) == i, "unique sink slot");
                     }
-                    check(held.size() == 63u && pool.ensure_sink_page(p1, nullptr).ok() &&
+                    check(held.size() == 63u &&
+                          pool.ensure_sink_page(p1, nullptr).code() == shelf::Status::Code::insufficient_memory &&
                           pool.page_sink_slot(p1) == shelf::state::kInvalidSinkSlot, "sink exhaustion");
                     check(pool.attach(p0).ok() && pool.retain_cache(p0).ok(), "attach shared sink");
                     check(!pool.copy_page_from(p0, pool, p1, nullptr).ok(), "reject shared overwrite");

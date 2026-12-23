@@ -4,7 +4,13 @@
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/prefix_cache.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/kernels/types/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 
 #include <hip/hip_runtime.h>
@@ -493,9 +499,10 @@ int main() {
             check(req.ok(), "submit 113-token request");
 
             const uint32_t captures_before = retry_cache.stats().captures_active;
-            executor.program_set_ready = false;
+            const bool prev_direct = executor.direct_only;
+            executor.direct_only = false;
             auto failed = retry_batcher.step();
-            executor.program_set_ready = true;
+            executor.direct_only = prev_direct;
             const RuntimeRequest* r = retry_batcher.request(req.value());
             check(!failed.ok() && r != nullptr && r->sequence.position == 0u &&
                       r->prefix_tail_captured_pos == 0u && r->prefix_capture == 0u &&
@@ -514,7 +521,7 @@ int main() {
                   "retry chunk saves boundary 112");
 
             if (r != nullptr && hit112.hit()) {
-                auto dst_res = shelf::runtime::create_paged_sequence_state(
+                auto dst_res = shelf::state::create_paged_sequence_state(
                     seq_pool, gdn_pool, kv_pool, max_seq_len, stream);
                 check(dst_res.ok(), "allocate restore verification sequence");
                 if (dst_res.ok()) {
@@ -540,7 +547,7 @@ int main() {
                         fetch(gv.recurrent_base, gv.recurrent_slot_stride, dst.slot);
                     check(conv_live == conv_rest && rec_live == rec_rest,
                           "retry boundary 112 checkpoint matches live GDN state");
-                    (void)shelf::runtime::release_paged_sequence_state(dst, stream);
+                    (void)shelf::state::release_paged_sequence_state(dst, stream);
                 }
             }
             (void)retry_batcher.cancel_all();

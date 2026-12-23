@@ -2,15 +2,22 @@
 #include "bench_runners.h"
 #include "executor_build.h"
 #include <shelf/core/memory/arena.h>
+#include <shelf/core/memory/auto_arena_budget.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/models/loaded_model.h>
-#include <shelf/models/model_weights_factory.h>
+#include <shelf/models/model_classification.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/models/qwen35/weights/tp_rank_model.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/kernels/types/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <hip/hip_runtime.h>
 
@@ -32,22 +39,17 @@ using shelf::bench::BatchResult;
 
 uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
 
-uint32_t count_attention_layers(const shelf::qwen_hybrid::QwenHybridConfig& tc) {
-    return static_cast<uint32_t>(
-        shelf::qwen_hybrid::count_layer_topology(tc).attention_layers);
-}
-
 void usage(FILE* f) {
     std::fprintf(f,
         "Usage: shelf-bench batch [options]\n"
         "  --model-dir PATH       (required)\n"
         "  --device LIST          comma separated GPUs, one per --tensor-parallel rank\n"
         "                         (default 0; e.g. --device 0,2)\n"
-        "  --tensor-parallel N    tensor parallel degree 1 | 2 | 4 (default 1)\n"
+        "  --tensor-parallel N    tensor parallel degree: a power of two (1, 2, 4, 8, ...) (default 1)\n"
         "  --page-tokens N        (default 16)\n"
         "  --kv-cache-dtype SPEC  bf16|fp8|rotg4[:FORMAT] (default bf16)\n"
         "  --rope-factor FACTOR   auto | 1 | 2 | 4 (default auto)\n"
-        "  --arena-gib N          (default auto = free VRAM minus 0.8 GiB)\n"
+        "  --arena-gib N          (default auto = free VRAM minus 1.125 GiB)\n"
         "  --prefix-tokens N      shared prefix length (default 512)\n"
         "  --suffix-tokens N      per-request suffix length (default 8)\n"
         "  --max-new-tokens N     decode tokens per request (default 8)\n"
@@ -97,7 +99,7 @@ bool parse_args(int argc, char** argv, BatchOptions& o) {
         };
         if (a == "--model-dir") { const char* v = next("--model-dir"); if (!v) return false; o.model_dir = v; }
         else if (a == "--device") { const char* v = next("--device"); if (!v || !parse_devices(v, o.devices)) return false; }
-        else if (a == "--tensor-parallel") { const char* v = next("--tensor-parallel"); if (!v || !parse_int(v, o.tp) || (o.tp != 1 && o.tp != 2 && o.tp != 4)) return false; }
+        else if (a == "--tensor-parallel") { const char* v = next("--tensor-parallel"); if (!v || !parse_int(v, o.tp) || (o.tp < 1 || !shelf::runtime::is_power_of_two_degree(static_cast<std::uint32_t>(o.tp)))) return false; }
         else if (a == "--page-tokens") { const char* v = next("--page-tokens"); if (!v || !parse_int(v, o.page_tokens)) return false; }
         else if (a == "--kv-cache-dtype") {
             const char* v = next("--kv-cache-dtype");
@@ -226,7 +228,7 @@ RunResult run_pass(shelf::runtime::ContinuousBatcher& batcher,
 }
 
 int run_batch_with_runtime(const BatchOptions& opts,
-                           const shelf::qwen_hybrid::QwenHybridConfig& tc,
+                           const shelf::models::ModelRuntimeInfo& tc,
                            uint32_t sched_tokens,
                            uint32_t seq_len,
                            shelf::state::SequenceSlotPool& seq_pool,
@@ -238,10 +240,10 @@ int run_batch_with_runtime(const BatchOptions& opts,
                            hipStream_t stream,
                            FILE* out,
                            BatchResult* result_out) {
-    const uint32_t num_attn_layers = count_attention_layers(tc);
+    const uint32_t num_attn_layers = tc.num_full_attention_layers;
     std::fprintf(stderr,
-        "[batch] layers=%zu attn_layers=%u gdn_states=%u conv_dim=%u conv_pad=%u conv_hist=%u v_heads=%u hk=%u hv=%u\n",
-        tc.num_hidden_layers, num_attn_layers, gdn_pool.num_gdn_states(),
+        "[batch] layers=%u attn_layers=%u gdn_states=%u conv_dim=%u conv_pad=%u conv_hist=%u v_heads=%u hk=%u hv=%u\n",
+        tc.num_layers, num_attn_layers, gdn_pool.num_gdn_states(),
         gdn_pool.conv_dim(), gdn_pool.conv_dim_padded(), gdn_pool.conv_history(),
         gdn_pool.num_v_heads(), gdn_pool.head_k(), gdn_pool.head_v());
 
@@ -350,10 +352,10 @@ int run_batch_loaded(const BatchOptions& opts,
         return 2;
     }
 
-    const auto& tc = model.hybrid_config();
-    const uint32_t kv_heads = static_cast<uint32_t>(tc.num_key_value_heads);
-    const uint32_t head_dim = static_cast<uint32_t>(tc.attention_head_dim);
-    const uint32_t num_attn_layers = count_attention_layers(tc);
+    const auto& tc = model.runtime_info();
+    const uint32_t kv_heads = tc.num_kv_heads;
+    const uint32_t head_dim = tc.head_dim;
+    const uint32_t num_attn_layers = tc.num_full_attention_layers;
 
     auto seq_pool_result = shelf::state::SequenceSlotPool::create(arena, 2, num_pages);
     if (!seq_pool_result.ok()) {
@@ -364,7 +366,7 @@ int run_batch_loaded(const BatchOptions& opts,
     auto seq_pool = std::make_unique<shelf::state::SequenceSlotPool>(seq_pool_result.release());
 
     auto gdn_pool_result = shelf::state::GdnStatePool::create(
-        arena, 2, shelf::qwen35::make_qwen35_gdn_state_layout(tc));
+        arena, 2, model.gdn_state_layout());
     if (!gdn_pool_result.ok()) {
         std::fprintf(stderr, "GdnStatePool::create failed: %s\n",
                      gdn_pool_result.status().message().c_str());
@@ -434,7 +436,7 @@ int run_batch_loaded_tp(const BatchOptions& opts,
     }
     const uint32_t seq_len = config_result.value().max_context_tokens;
     hipStream_t stream = tp_coordinator.rank(0).stream();
-    const auto tc = *shelf::models::rank_hybrid_config(tp_coordinator.rank(0).rank_model());
+    const auto tc = *shelf::models::rank_runtime_info(tp_coordinator.rank(0).rank_model());
     return run_batch_with_runtime(
         opts, tc, sched_tokens, seq_len,
         tp_coordinator.rank(0).sequence_pool(),
@@ -465,12 +467,12 @@ int run_batch(int argc, char** argv) {
             std::fprintf(stderr, "hipMemGetInfo failed: %s\n", hipGetErrorString(arena_err));
             return 1;
         }
-        const std::size_t margin = 820ull * 1024ull * 1024ull;
-        arena_bytes = free_bytes > margin ? free_bytes - margin : free_bytes / 2u;
-        if (arena_bytes == 0) {
-            std::fprintf(stderr, "no VRAM available for the arena\n");
+        auto cap = shelf::gpu::compute_auto_arena_capacity(free_bytes);
+        if (!cap.ok()) {
+            std::fprintf(stderr, "%s\n", cap.status().message().c_str());
             return 1;
         }
+        arena_bytes = cap.value();
         std::fprintf(stderr, "batch arena auto: free=%zu capacity=%zu\n", free_bytes, arena_bytes);
     } else {
         arena_bytes = static_cast<std::size_t>(opts.arena_gib * 1024.0 * 1024.0 * 1024.0);
@@ -582,7 +584,7 @@ int run_batch(int argc, char** argv) {
     }
     auto tp_coordinator = tp_result.release();
     hipStream_t stream = tp_coordinator->rank(0).stream();
-    const auto tc = *shelf::models::rank_hybrid_config(tp_coordinator->rank(0).rank_model());
+    const auto tc = *shelf::models::rank_runtime_info(tp_coordinator->rank(0).rank_model());
 
     const int rc = run_batch_with_runtime(
         opts, tc, sched_tokens, seq_len,

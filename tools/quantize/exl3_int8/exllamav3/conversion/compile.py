@@ -1,6 +1,8 @@
 import os
 import shutil
 import json
+from .low_disk import atomic_write as _atomic_write
+from pathlib import Path
 import torch
 from ..loader.safetensors import SafetensorsCollection
 from ..version import __version__
@@ -17,8 +19,17 @@ def dsize(d):
     for _, v in d.items(): size += tsize(v)
     return size
 
+
 def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model = None):
 
+    from .low_disk import staged_output
+    if args.get("_defer_cleanup"):
+        return _compile_model(args, model, config, tokenizer, mtp_model, vision_model)
+    with staged_output(args["out_dir"]) as stage:
+        _compile_model(dict(args, out_dir=str(stage)), model, config, tokenizer, mtp_model, vision_model)
+
+
+def _compile_model(args, model, config, tokenizer, mtp_model, vision_model):
     in_dir = args["in_dir"]
     out_dir = args["out_dir"]
     if args.get("model_stc"):
@@ -26,7 +37,11 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
     else:
         work_dir = args["work_dir"]
         qtensors_dir = os.path.join(work_dir, "qtensors")
-        qtensors_stc = SafetensorsCollection(qtensors_dir, tensor_name_fixes = config.get_tensor_name_fixes())
+        qtensors_stc = SafetensorsCollection(
+            qtensors_dir,
+            load_method = getattr(config.stc, "load_method", None),
+            tensor_name_fixes = config.get_tensor_name_fixes(),
+        )
 
     # Prepare output directory
     if not os.path.exists(out_dir):
@@ -110,7 +125,10 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
     # Write model tensors
     map_dict = {}
     remaining = {}
-    keep_for_resume = args.get("reuse_exl3") and not args.get("no_checkpoint")
+    keep_for_resume = (
+        not args.get("model_stc") and not args.get("no_checkpoint")
+        and (Path(args["work_dir"]) / "ckpt/job.json").is_file()
+    )
     if args.get("low_disk") and not args.get("model_stc") and not keep_for_resume:
         for key, filename in qtensors_stc.tensor_file_map.items():
             remaining.setdefault(filename, set()).add(key)
@@ -139,7 +157,9 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
         total_size += dsize(file_dict)
         for name in file_dict.keys():
             map_dict[name] = filename
-        save_file(file_dict, os.path.join(out_dir, filename))
+        _atomic_write(
+            os.path.join(out_dir, filename), lambda temporary: save_file(file_dict, temporary)
+        )
         if remaining:
             for name in file_dict:
                 source = qtensors_stc.tensor_file_map.get(name)
@@ -177,9 +197,9 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
             continue
         if f.endswith(".safetensors"):
             continue
-        if f == "config.json":
+        if f in ("config.json", "quantize_report.json", "quantization_config.json"):
             continue
-        if f == "model.safetensors.index.json":
+        if f in ("model.safetensors.index.json", "consolidated.safetensors.index.json", "SHA256SUMS"):
             continue
         if any(f.endswith(x) for x in [".bin", ".ckpt", ".pth", ".pt"]):
             ignored_files.append(f)
@@ -216,13 +236,24 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
             },
             "weight_map": map_dict
         }
-        with open(os.path.join(out_dir, "model.safetensors.index.json"), "w") as f:
-            f.write(json.dumps(safetensors_index, indent = 4))
+        _atomic_write(
+            os.path.join(out_dir, "model.safetensors.index.json"),
+            lambda temporary: Path(temporary).write_text(json.dumps(safetensors_index, indent = 4)),
+        )
 
     # Update and write config.json
     print(f" -- Writing config.json")
-    with open(os.path.join(in_dir, "config.json"), "r") as f:
-        config_dict = json.load(f)
+    in_config_path = os.path.join(in_dir, "config.json")
+    if os.path.isfile(in_config_path):
+        with open(in_config_path, "r", encoding = "utf-8") as f:
+            config_dict = json.load(f)
+    elif hasattr(config, "to_hf_config_dict"):
+        config_dict = config.to_hf_config_dict()
+    else:
+        raise FileNotFoundError(f"config.json not found in {in_dir}")
+
+    if config_dict.get("model_type") == "mistral5" and hasattr(config, "params_dict"):
+        config_dict["mistral5_params"] = config.params_dict
 
     qcfg = {
         "quant_method": "exl3",
@@ -285,11 +316,16 @@ def compile_model(args, model, config, tokenizer, mtp_model = None, vision_model
 
     update_config(config_dict)
     config_dict["quantization_config"] = qcfg
-    with open(os.path.join(out_dir, "config.json"), "w") as f:
-        f.write(json.dumps(config_dict, indent = 4))
-
+    _atomic_write(
+        os.path.join(out_dir, "config.json"),
+        lambda temporary: Path(temporary).write_text(json.dumps(config_dict, indent = 4)),
+    )
     # Add extra metadata to quant_config
     print(f" -- Creating quantization_config.json")
-    create_quantization_config_json(out_dir, [side for side in (mtp_model, vision_model) if side])
+    create_quantization_config_json(
+        out_dir,
+        [side for side in (mtp_model, vision_model) if side],
+        load_method = getattr(config.stc, "load_method", None),
+    )
 
     print(f" -- Finished compiling model to {out_dir}")

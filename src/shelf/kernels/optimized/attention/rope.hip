@@ -398,4 +398,291 @@ hipError_t launch_rope_f32_bf16(
     return hipGetLastError();
 }
 
+namespace {
+
+__device__ __forceinline__ uint32_t mrope_interleaved_pos(
+    const uint32_t* __restrict__ mrope_pos_3d,
+    uint32_t row, uint32_t rows, uint32_t pair_idx,
+    uint32_t sec_h, uint32_t sec_w) {
+    uint32_t axis = 0u;
+    const uint32_t rem = pair_idx % 3u;
+    if (rem == 1u && pair_idx < sec_h * 3u) axis = 1u;
+    else if (rem == 2u && pair_idx < sec_w * 3u) axis = 2u;
+    return mrope_pos_3d[static_cast<size_t>(axis) * rows + row];
+}
+
+__global__ __launch_bounds__(kRopeThreads)
+void mrope_interleaved_f32_bf16_kernel(
+    const float* __restrict__ input, uint32_t input_row_stride,
+    bf16* __restrict__ output, uint32_t output_row_stride,
+    const uint32_t* __restrict__ mrope_pos_3d,
+    uint32_t sec_h, uint32_t sec_w,
+    uint32_t rows, uint32_t features, uint32_t head_dim, uint32_t rotary, float theta,
+    const double* __restrict__ inv_freq, float attention_factor) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t half = rotary >> 1;
+
+    __shared__ float s_cos[kRopeMaxHalf];
+    __shared__ float s_sin[kRopeMaxHalf];
+    if (tid < half) {
+        const uint32_t pos = mrope_interleaved_pos(mrope_pos_3d, row, rows, tid, sec_h, sec_w);
+        const double freq = inv_freq != nullptr
+            ? inv_freq[tid]
+            : 1.0 / pow(static_cast<double>(theta),
+                        static_cast<double>(tid) / static_cast<double>(half));
+        const double angle = static_cast<double>(pos) * freq;
+        double sn = 0.0;
+        double cs = 0.0;
+        sincos(angle, &sn, &cs);
+        s_cos[tid] = static_cast<float>(cs) * attention_factor;
+        s_sin[tid] = static_cast<float>(sn) * attention_factor;
+    }
+    __syncthreads();
+
+    const size_t in_base = static_cast<size_t>(row) * input_row_stride;
+    const size_t out_base = static_cast<size_t>(row) * output_row_stride;
+    for (uint32_t idx = tid; idx < features; idx += kRopeThreads) {
+        const uint32_t head_col = idx % head_dim;
+        const float x = input[in_base + idx];
+        float y = x;
+        if (head_col < rotary) {
+            const uint32_t pi = head_col < half ? head_col : head_col - half;
+            const uint32_t partner_col = head_col < half ? head_col + half : head_col - half;
+            const float cs = s_cos[pi];
+            const float sn = s_sin[pi];
+            const float partner = input[in_base + (idx - head_col) + partner_col];
+            y = head_col < half ? x * cs - partner * sn : x * cs + partner * sn;
+        }
+        output[out_base + idx] = __float2bfloat16(y);
+    }
+}
+
+__global__ __launch_bounds__(kRopeThreads)
+void mrope_interleaved_bf16_rounded_kernel(
+    const bf16* __restrict__ in, uint32_t in_stride,
+    bf16* __restrict__ out, uint32_t out_stride,
+    const uint32_t* __restrict__ mrope_pos_3d,
+    uint32_t sec_h, uint32_t sec_w,
+    uint32_t rows, uint32_t features, uint32_t head_dim, uint32_t rotary, float theta,
+    const double* __restrict__ inv_freq, float factor) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t half = rotary >> 1;
+
+    __shared__ float s_cos[kRopeMaxHalf];
+    __shared__ float s_sin[kRopeMaxHalf];
+    if (tid < half) {
+        const uint32_t pos = mrope_interleaved_pos(mrope_pos_3d, row, rows, tid, sec_h, sec_w);
+        const double freq = inv_freq != nullptr
+            ? inv_freq[tid]
+            : 1.0 / pow(static_cast<double>(theta),
+                        static_cast<double>(tid) / static_cast<double>(half));
+        const float angle = static_cast<float>(pos) * static_cast<float>(freq);
+        float cs = __bfloat162float(__float2bfloat16(cosf(angle)));
+        float sn = __bfloat162float(__float2bfloat16(sinf(angle)));
+        s_cos[tid] = __bfloat162float(__float2bfloat16(cs * factor));
+        s_sin[tid] = __bfloat162float(__float2bfloat16(sn * factor));
+    }
+    __syncthreads();
+
+    const bf16* x = in + static_cast<size_t>(row) * in_stride;
+    bf16* dst = out + static_cast<size_t>(row) * out_stride;
+    for (uint32_t col = tid; col < features; col += kRopeThreads) {
+        const uint32_t hc = col % head_dim;
+        float value = __bfloat162float(x[col]);
+        if (hc < rotary) {
+            const uint32_t rc = hc % half;
+            const uint32_t partner = col - hc + (hc < half ? hc + half : hc - half);
+            const float lhs = __bfloat162float(__float2bfloat16(value * s_cos[rc]));
+            const float rhs = __bfloat162float(__float2bfloat16(__bfloat162float(x[partner]) * s_sin[rc]));
+            value = hc < half ? lhs - rhs : lhs + rhs;
+        }
+        dst[col] = __float2bfloat16(value);
+    }
+}
+
+}  // namespace
+
+hipError_t launch_mrope_interleaved_f32_bf16(
+    const float* input, uint32_t input_row_stride,
+    bf16_t* output, uint32_t output_row_stride,
+    const uint32_t* mrope_pos_3d,
+    uint32_t sec_h, uint32_t sec_w,
+    uint32_t rows, uint32_t features, uint32_t head_dim, uint32_t rotary_dim,
+    float theta, const double* inv_freq, float attention_factor,
+    hipStream_t stream) {
+    if (input == nullptr || output == nullptr || mrope_pos_3d == nullptr)
+        return hipErrorInvalidValue;
+    if (rows == 0u || features == 0u || head_dim == 0u || features % head_dim != 0u)
+        return hipErrorInvalidValue;
+    if ((rotary_dim & 1u) != 0u || rotary_dim == 0u || rotary_dim > head_dim)
+        return hipErrorInvalidValue;
+    if (inv_freq == nullptr && theta <= 0.0f)
+        return hipErrorInvalidValue;
+    if (!(attention_factor > 0.0f) || !isfinite(attention_factor))
+        return hipErrorInvalidValue;
+    const uint32_t half = rotary_dim >> 1;
+    if (half > kRopeMaxHalf)
+        return hipErrorNotSupported;
+    const double* table =
+        (inv_freq != nullptr && half <= kRopeInvFreqTable) ? inv_freq : nullptr;
+    mrope_interleaved_f32_bf16_kernel<<<dim3(rows), kRopeThreads, 0, stream>>>(
+        input, input_row_stride, reinterpret_cast<bf16*>(output), output_row_stride,
+        mrope_pos_3d, sec_h, sec_w, rows, features, head_dim, rotary_dim, theta,
+        table, attention_factor);
+    return hipGetLastError();
+}
+
+hipError_t launch_mrope_interleaved_bf16_rounded(
+    const bf16_t* input, uint32_t input_row_stride,
+    bf16_t* output, uint32_t output_row_stride,
+    const uint32_t* mrope_pos_3d,
+    uint32_t sec_h, uint32_t sec_w,
+    uint32_t rows, uint32_t features, uint32_t head_dim, uint32_t rotary_dim,
+    float theta, const double* inv_freq, float attention_factor,
+    hipStream_t stream) {
+    if (input == nullptr || output == nullptr || mrope_pos_3d == nullptr)
+        return hipErrorInvalidValue;
+    if (rows == 0u || features == 0u || head_dim == 0u || features % head_dim != 0u)
+        return hipErrorInvalidValue;
+    if ((rotary_dim & 1u) != 0u || rotary_dim == 0u || rotary_dim > head_dim)
+        return hipErrorInvalidValue;
+    if (inv_freq == nullptr && theta <= 0.0f)
+        return hipErrorInvalidValue;
+    if (!(attention_factor > 0.0f) || !isfinite(attention_factor))
+        return hipErrorInvalidValue;
+    const uint32_t half = rotary_dim >> 1;
+    if (half > kRopeMaxHalf)
+        return hipErrorNotSupported;
+    const double* table =
+        (inv_freq != nullptr && half <= kRopeInvFreqTable) ? inv_freq : nullptr;
+    mrope_interleaved_bf16_rounded_kernel<<<dim3(rows), kRopeThreads, 0, stream>>>(
+        reinterpret_cast<const bf16*>(input), input_row_stride,
+        reinterpret_cast<bf16*>(output), output_row_stride,
+        mrope_pos_3d, sec_h, sec_w, rows, features, head_dim, rotary_dim, theta,
+        table, attention_factor);
+    return hipGetLastError();
+}
+
+namespace {
+
+template <bool kApplyRope>
+__global__ __launch_bounds__(256)
+void weightless_qk_norm_rope_d128_bf16_kernel(
+    const bf16* __restrict__ q_in, uint32_t q_in_stride,
+    bf16* __restrict__ q_out, uint32_t q_out_stride, uint32_t q_heads,
+    const bf16* __restrict__ k_in, uint32_t k_in_stride,
+    bf16* __restrict__ k_out, uint32_t k_out_stride, uint32_t total_heads,
+    const uint32_t* __restrict__ positions, float eps,
+    float theta, const double* __restrict__ inv_freq, float attention_factor) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+
+    __shared__ float s_cos[64];
+    __shared__ float s_sin[64];
+    if constexpr (kApplyRope) {
+        if (tid < 64u) {
+            constexpr double kInvTwoPi = 0.15915494309189533577;
+            constexpr double kTwoPi = 6.28318530717958647692;
+            const uint32_t pos = positions != nullptr ? positions[row] : row;
+            const double freq = inv_freq != nullptr
+                ? inv_freq[tid]
+                : 1.0 / pow(static_cast<double>(theta), static_cast<double>(tid) * (1.0 / 64.0));
+            double angle = static_cast<double>(pos) * freq;
+            angle -= floor(angle * kInvTwoPi) * kTwoPi;
+            float snf = 0.0f;
+            float csf = 0.0f;
+            __sincosf(static_cast<float>(angle), &snf, &csf);
+            s_cos[tid] = csf * attention_factor;
+            s_sin[tid] = snf * attention_factor;
+        }
+        __syncthreads();
+    }
+
+    const float c0 = kApplyRope ? s_cos[lane] : 1.0f;
+    const float s0 = kApplyRope ? s_sin[lane] : 0.0f;
+    const float c1 = kApplyRope ? s_cos[lane + 32u] : 1.0f;
+    const float s1 = kApplyRope ? s_sin[lane + 32u] : 0.0f;
+
+    const bf16* const q_in_base = q_in + static_cast<size_t>(row) * q_in_stride;
+    bf16* const q_out_base = q_out + static_cast<size_t>(row) * q_out_stride;
+    const bf16* const k_in_base = k_in + static_cast<size_t>(row) * k_in_stride;
+    bf16* const k_out_base = k_out + static_cast<size_t>(row) * k_out_stride;
+
+    for (uint32_t h_idx = wave; h_idx < total_heads; h_idx += 8u) {
+        const bool is_q = h_idx < q_heads;
+        const uint32_t head = is_q ? h_idx : (h_idx - q_heads);
+        const bf16* const in_row = (is_q ? q_in_base : k_in_base) + static_cast<size_t>(head) * 128u;
+        bf16* const out_row = (is_q ? q_out_base : k_out_base) + static_cast<size_t>(head) * 128u;
+
+        const float x0 = __bfloat162float(in_row[lane]);
+        const float x1 = __bfloat162float(in_row[lane + 32u]);
+        const float x2 = __bfloat162float(in_row[lane + 64u]);
+        const float x3 = __bfloat162float(in_row[lane + 96u]);
+
+        float ss = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+        ss += __shfl_xor(ss, 16u);
+        ss += __shfl_xor(ss, 8u);
+        ss += __shfl_xor(ss, 4u);
+        ss += __shfl_xor(ss, 2u);
+        ss += __shfl_xor(ss, 1u);
+
+        const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
+        const float n0 = x0 * inv_rms;
+        const float n1 = x1 * inv_rms;
+        const float n2 = x2 * inv_rms;
+        const float n3 = x3 * inv_rms;
+
+        if constexpr (kApplyRope) {
+            out_row[lane] = __float2bfloat16(n0 * c0 - n2 * s0);
+            out_row[lane + 32u] = __float2bfloat16(n1 * c1 - n3 * s1);
+            out_row[lane + 64u] = __float2bfloat16(n2 * c0 + n0 * s0);
+            out_row[lane + 96u] = __float2bfloat16(n3 * c1 + n1 * s1);
+        } else {
+            out_row[lane] = __float2bfloat16(n0);
+            out_row[lane + 32u] = __float2bfloat16(n1);
+            out_row[lane + 64u] = __float2bfloat16(n2);
+            out_row[lane + 96u] = __float2bfloat16(n3);
+        }
+    }
+}
+
+}
+
+hipError_t launch_weightless_qk_norm_rope_d128_bf16(
+    const bf16_t* q_in, uint32_t q_in_stride,
+    bf16_t* q_out, uint32_t q_out_stride, uint32_t q_heads,
+    const bf16_t* k_in, uint32_t k_in_stride,
+    bf16_t* k_out, uint32_t k_out_stride, uint32_t kv_heads,
+    const uint32_t* positions, uint32_t rows, float eps,
+    bool apply_rope, float theta, const double* inv_freq,
+    float attention_factor, hipStream_t stream) {
+    if (q_in == nullptr || q_out == nullptr || k_in == nullptr || k_out == nullptr)
+        return hipErrorInvalidValue;
+    if (rows == 0u || rows > 65535u || q_heads == 0u || kv_heads == 0u)
+        return hipErrorInvalidValue;
+    if (apply_rope && inv_freq == nullptr && theta <= 0.0f)
+        return hipErrorInvalidValue;
+    const uint32_t total_heads = q_heads + kv_heads;
+    if (apply_rope) {
+        weightless_qk_norm_rope_d128_bf16_kernel<true><<<rows, 256u, 0, stream>>>(
+            reinterpret_cast<const bf16*>(q_in), q_in_stride,
+            reinterpret_cast<bf16*>(q_out), q_out_stride, q_heads,
+            reinterpret_cast<const bf16*>(k_in), k_in_stride,
+            reinterpret_cast<bf16*>(k_out), k_out_stride, total_heads,
+            positions, eps, theta, inv_freq, attention_factor);
+    } else {
+        weightless_qk_norm_rope_d128_bf16_kernel<false><<<rows, 256u, 0, stream>>>(
+            reinterpret_cast<const bf16*>(q_in), q_in_stride,
+            reinterpret_cast<bf16*>(q_out), q_out_stride, q_heads,
+            reinterpret_cast<const bf16*>(k_in), k_in_stride,
+            reinterpret_cast<bf16*>(k_out), k_out_stride, total_heads,
+            positions, eps, theta, inv_freq, attention_factor);
+    }
+    return hipGetLastError();
+}
+
 }  // namespace shelf::kernel

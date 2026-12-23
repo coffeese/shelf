@@ -1,9 +1,12 @@
 #include <shelf/engine/serve.h>
+#include <shelf/engine/mm_payload.h>
 
 #include "compute_session_impl.h"
 
 #include <shelf/models/loaded_model.h>
+#include <shelf/core/gpu/scoped_device.h>
 #include <shelf/runtime/dflash2/dflash2_session_pool.h>
+#include <shelf/components/gpu_mcu/mcu_policy.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/dflash2/context_state.h>
@@ -12,21 +15,29 @@
 #include <shelf/runtime/dflash2/weights.h>
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/ja_langmix_guard.h>
-#include <shelf/runtime/logit_bias.h>
-#include <shelf/runtime/ple_prefetch_worker.h>
+#include <shelf/components/sampling/ja_langmix_guard.h>
+#include <shelf/components/sampling/logit_bias.h>
+#include <shelf/runtime/token_prefetcher.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/runtime_request.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/kernels/types/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
@@ -42,24 +53,10 @@ namespace {
 constexpr std::size_t kRecentTerminalLimit = 256;
 
 uint32_t serve_mcu_mtp_mode() noexcept {
-    static const uint32_t mode = []() -> uint32_t {
-        const char* env = std::getenv("SHELF_MCU_MTP");
-        if (env == nullptr) return 0u;
-        if (std::strcmp(env, "2") == 0) return 2u;
-        if (std::strcmp(env, "1") == 0) return 1u;
-        return 0u;
-    }();
-    return mode;
+    return shelf::runtime::gpu_mcu::mcu_mtp_resolved_mode();
 }
 
-uint32_t serve_mcu_mtp_burst_rounds() noexcept {
-    const char* env = std::getenv("SHELF_MCU_SERVE_MTP_BURST");
-    if (env == nullptr || env[0] == '\0' || env[0] == '-') return 8u;
-    char* end = nullptr;
-    const unsigned long v = std::strtoul(env, &end, 10);
-    if (end == env || *end != '\0' || v == 0ul) return 8u;
-    return static_cast<uint32_t>(std::min<unsigned long>(v, 256ul));
-}
+constexpr uint32_t serve_mcu_mtp_burst_rounds() noexcept { return 8u; }
 
 struct ScopedMcuStopTokensGuard {
     shelf::scheduling::StopTokens* stops = nullptr;
@@ -109,6 +106,55 @@ struct ScopedMcuMtpBurstGuard {
         if (active && executor.mcu_mtp_runtime != nullptr &&
             executor.config.set_mcu_mtp_max_loop_rounds != nullptr) {
             (void)executor.config.set_mcu_mtp_max_loop_rounds(
+                executor.mcu_mtp_runtime, prev);
+        }
+    }
+};
+
+struct ScopedMcuMtpServeSamplingGuard {
+    runtime::Executor& executor;
+    runtime::mtp::MtpDrafter& drafter;
+    ::shelf::execution::McuMtpSamplingOverride prev{};
+    float saved_temperature = 0.0f;
+    bool active = false;
+    bool masked_temp = false;
+
+    ScopedMcuMtpServeSamplingGuard(runtime::Executor& ex,
+                                   runtime::mtp::MtpDrafter& d,
+                                   bool mask_temperature,
+                                   bool allow_env_dry) noexcept
+        : executor(ex), drafter(d), saved_temperature(d.sampling.temperature) {
+        if (executor.mcu_mtp_runtime != nullptr &&
+            executor.config.set_mcu_mtp_sampling_override != nullptr) {
+            ::shelf::execution::McuMtpSamplingOverride ov{};
+            ov.active = true;
+            ov.allow_env_dry = allow_env_dry;
+            ov.temperature = d.sampling.temperature;
+            ov.top_p = d.sampling.top_p;
+            ov.min_p = d.sampling.min_p;
+            ov.top_k = d.sampling.top_k;
+            ov.seed = d.sampling.seed;
+            ov.sample_index = d.sample_index;
+            prev = executor.config.set_mcu_mtp_sampling_override(
+                executor.mcu_mtp_runtime, ov);
+            active = true;
+            if (mask_temperature && d.sampling.temperature != 0.0f) {
+                d.sampling.temperature = 0.0f;
+                masked_temp = true;
+            }
+        }
+    }
+
+    ScopedMcuMtpServeSamplingGuard(const ScopedMcuMtpServeSamplingGuard&) = delete;
+    ScopedMcuMtpServeSamplingGuard& operator=(const ScopedMcuMtpServeSamplingGuard&) = delete;
+
+    ~ScopedMcuMtpServeSamplingGuard() {
+        if (masked_temp) {
+            drafter.sampling.temperature = saved_temperature;
+        }
+        if (active && executor.mcu_mtp_runtime != nullptr &&
+            executor.config.set_mcu_mtp_sampling_override != nullptr) {
+            (void)executor.config.set_mcu_mtp_sampling_override(
                 executor.mcu_mtp_runtime, prev);
         }
     }
@@ -291,15 +337,44 @@ struct MtpRequest {
     double prefill_ms = 0.0;
     bool stochastic = false;
     bool ignore_eos = false;
-    runtime::SamplingConfig base_sampling{};
+    scheduling::SamplingConfig base_sampling{};
     runtime::ThinkingBudget thinking{};
     bool thinking_closed = false;
     uint32_t soft_close_index = 0u;
-    runtime::PostThinkingSamplingState post_thinking{};
+    scheduling::PostThinkingSamplingState post_thinking{};
     runtime::OnlineNgramMatcher ngram{};
     runtime::JaLangMixRequestState langmix{};
     uint64_t admit_order = 0u;
     runtime::SpecSessionBudgetState budget_state{};
+};
+
+struct ScopedDeviceBuffer {
+    void* ptr = nullptr;
+    int device_id = -1;
+    ~ScopedDeviceBuffer() {
+        if (ptr != nullptr) {
+            std::optional<shelf::gpu::ScopedDevice> device;
+            if (device_id >= 0) {
+                auto scope = shelf::gpu::ScopedDevice::create(device_id);
+                if (!scope.ok()) {
+                    std::fprintf(stderr, "VISION_BUFFER_DEVICE_ERROR: %s\n", scope.status().message().c_str());
+                    return;
+                }
+                device.emplace(scope.release());
+            }
+            if (const hipError_t err = hipFree(ptr); err != hipSuccess) {
+                std::fprintf(stderr, "VISION_BUFFER_FREE_ERROR: %s\n", hipGetErrorString(err));
+            }
+        }
+    }
+    ScopedDeviceBuffer() = default;
+    ScopedDeviceBuffer(const ScopedDeviceBuffer&) = delete;
+    ScopedDeviceBuffer& operator=(const ScopedDeviceBuffer&) = delete;
+};
+
+struct MmPrefillPayload {
+    MmPayloadHostData host;
+    ScopedDeviceBuffer embeds_bf16_dev;
 };
 
 struct MtpPendingPrefill {
@@ -315,10 +390,11 @@ struct MtpPendingPrefill {
     std::chrono::steady_clock::time_point prefill_started;
     double prefill_ms = 0.0;
     bool ignore_eos = false;
-    runtime::SamplingConfig base_sampling{};
+    scheduling::SamplingConfig base_sampling{};
     runtime::ThinkingBudget thinking{};
-    runtime::PostThinkingSamplingState post_thinking{};
+    scheduling::PostThinkingSamplingState post_thinking{};
     runtime::JaLangMixRequestState langmix{};
+    runtime::OnlineNgramMatcher ngram{};
     MtpPrefillLog log{};
     bool ple_history_stale = false;
     uint32_t save_interval = 0u;
@@ -327,6 +403,7 @@ struct MtpPendingPrefill {
     uint32_t tail_position = 0u;
     uint32_t junction_position = 0u;
     uint32_t hint_position = 0u;
+    std::unique_ptr<MmPrefillPayload> mm_payload;
 
     bool should_save(uint32_t position, const shelf::runtime::mtp::MtpDrafter& drafter) const noexcept {
         if (page_tokens == 0u || position == 0u || position % page_tokens != 0u ||
@@ -366,12 +443,9 @@ struct MtpDeferredWarmup {
 };
 
 struct MtpServeContext {
-    bool wide_verify = false;
-    bool multi_rank_async = false;
-    runtime::mtp::AsyncVerifyProfile async_verify = runtime::mtp::AsyncVerifyProfile::Standard;
-    uint32_t world_size = 1u;
     bool enabled = false;
     uint32_t drafts = 4;
+    bool c1_auto_candidate = false;
     uint32_t spec_verify_budget = 0u;
     uint32_t auto_verify_budget = 0u;
     runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
@@ -397,10 +471,13 @@ struct MtpServeContext {
     uint64_t mcu_auto_rounds = 0u;
     uint64_t mcu_auto_tokens = 0u;
     uint64_t mcu_verify_rounds = 0u;
+    uint64_t mcu_ngram_replace_hits = 0u;
+    uint64_t mcu_ngram_extend_hits = 0u;
+    uint64_t mcu_ngram_full_skip_hits = 0u;
     shelf::runtime::DeviceRequestDescriptor* c1_commit_request = nullptr;
     runtime::mtp::MtpSnapshotCache snapshots;
     runtime::OnlineNgramStats completed_ngram_stats{};
-    std::unique_ptr<shelf::runtime::PlePrefetchWorker> ple_worker;
+    std::unique_ptr<shelf::runtime::ITokenPrefetcher> token_prefetcher;
 };
 
 struct MtpBoundaryContext {
@@ -656,11 +733,6 @@ struct ServeController::Impl {
             fail_all(events, detail);
             return;
         }
-        if (std::getenv("SHELF_BATCH_TRACE") != nullptr) {
-            fprintf(stderr, "SHELF_BATCH_STEP requests=%u tokens=%u arena_used=%zu\n",
-                    step_result.value().num_requests, step_result.value().num_tokens,
-                    state.arena().used());
-        }
         std::vector<int64_t> finished;
         for (auto& entry : inflight) {
             emit_tokens(events, entry.second);
@@ -769,13 +841,13 @@ struct ServeController::Impl {
                         snapshot.value().key =
                             shelf::runtime::mtp::mtp_prefix_key(tokens, position);
                         store_snapshot(std::move(snapshot.value()));
-                        if (std::getenv("SHELF_PFXDBG") != nullptr) {
+                        if (false) {
                             std::fprintf(stderr, "PFXDBG mtp save_output_tail pos=%u ok\n",
                                          position);
                         }
                         return;
                     }
-                    if (std::getenv("SHELF_PFXDBG") != nullptr) {
+                    if (false) {
                         std::fprintf(stderr, "PFXDBG mtp save_output_tail pos=%u: %s\n",
                                      position, saved.message().c_str());
                     }
@@ -787,6 +859,15 @@ struct ServeController::Impl {
 
     void mtp_release(MtpServeContext& context, std::size_t index) {
         MtpRequest& request = *context.active[index];
+        if (const auto st = context.batch.pause_batch(); !st.ok()) {
+            std::fprintf(stderr, "MTP pause failed: %s\n", st.message().c_str());
+            exit_requested = true;
+            request.sequence->mark_poisoned();
+            context.quarantined.push_back(std::move(context.active[index]));
+            context.active[index] = std::move(context.active.back());
+            context.active.pop_back();
+            return;
+        }
         if (state.config_.ngram.enabled) {
             context.completed_ngram_stats += request.ngram.stats();
         }
@@ -826,7 +907,7 @@ struct ServeController::Impl {
         const shelf::Status saved = cache->save_input_boundary(
             *req.sequence, tokens, position, stream, nullptr);
         if (!saved.ok()) {
-            if (std::getenv("SHELF_PFXDBG") != nullptr) {
+            if (false) {
                 std::fprintf(stderr, "PFXDBG mtp save %u: %s\n", position,
                              saved.message().c_str());
             }
@@ -843,7 +924,7 @@ struct ServeController::Impl {
                 shelf::runtime::mtp::mtp_prefix_key(tokens, position);
             store_snapshot(std::move(snapshot.value()));
         }
-        if (std::getenv("SHELF_PFXDBG") != nullptr) {
+        if (false) {
             std::fprintf(stderr, "PFXDBG mtp save %u ok\n", position);
         }
         return shelf::Status::make_ok();
@@ -872,7 +953,7 @@ struct ServeController::Impl {
     }
 
     void mtp_release_pending(MtpServeContext& context, std::size_t index) {
-        if (context.ple_worker) context.ple_worker->clear_pending();
+        if (context.token_prefetcher) context.token_prefetcher->clear_pending();
         MtpPendingPrefill& request = *context.pending_prefill[index];
         auto* tp = state.tp_coordinator_;
         if (tp != nullptr) {
@@ -885,10 +966,8 @@ struct ServeController::Impl {
     }
 
     Status mtp_startup_warmup() {
-        const char* env = std::getenv("SHELF_SERVE_WARMUP");
-        if ((env && std::strcmp(env, "0") == 0) || config.dflash_enabled ||
-            state.config_.tp != 1u || state.config_.expert_parallel != 1u ||
-            state.config_.pipeline_parallel != 1u) return Status::make_ok();
+        if (config.dflash_enabled ||
+            state.config_.tp != 1u) return Status::make_ok();
 
         auto& drafter = *mtp.batch.drafters[mtp.free_slots.back()];
         if (drafter.serial_verify || drafter.tp_hook || !drafter.peers.empty())
@@ -910,13 +989,13 @@ struct ServeController::Impl {
                 : seq_res.status();
         }
         auto sequence = seq_res.release();
-        const runtime::SamplingConfig saved_sampling = drafter.sampling;
+        const scheduling::SamplingConfig saved_sampling = drafter.sampling;
         const int32_t dummy = target.model.geometry.vocab_size > 1u ? 1 : 0;
         const std::array<int32_t, 1> prompt{dummy};
         Status wst = shelf::state::reserve_sequence_append(sequence, 1u, state.stream());
         if (wst.ok()) {
-            std::vector<shelf::runtime::ScheduledRequest> scheduled;
-            runtime::SamplingConfig greedy{};
+            std::vector<shelf::scheduling::ScheduledRequest> scheduled;
+            scheduling::SamplingConfig greedy{};
             greedy.temperature = 0.0f;
             auto batch = shelf::runtime::detail::make_single_request_batch(
                 sequence, scheduled, prompt.data(), 1u, 0u, 1u, true, true,
@@ -932,7 +1011,7 @@ struct ServeController::Impl {
             drafter.last_tokens.assign(1u, prompt[0]);
             drafter.last_position = 0u;
             drafter.last_hidden_offset = 0u;
-            drafter.sampling = runtime::SamplingConfig{};
+            drafter.sampling = scheduling::SamplingConfig{};
             drafter.sampling.temperature = 0.0f;
             auto run_warm_step = [&](uint32_t num_drafts, uint32_t rem,
                                      int32_t& pending_tok) -> Status {
@@ -1025,16 +1104,6 @@ struct ServeController::Impl {
         if (mtp.spec_verify_budget != 0u) {
             return std::min(mtp.spec_verify_budget, mtp.batch.max_rows);
         }
-        const char* adaptive_env = std::getenv("SHELF_MTP_ADAPTIVE_K");
-        if (adaptive_env != nullptr && adaptive_env[0] == '0' && adaptive_env[1] == '\0') {
-            return 0u;
-        }
-        const char* k1_env = std::getenv("SHELF_MTP_ADAPTIVE_K1_MIN");
-        const char* ar_env = std::getenv("SHELF_MTP_ADAPTIVE_AR_MIN");
-        if ((k1_env != nullptr && k1_env[0] != '\0') ||
-            (ar_env != nullptr && ar_env[0] != '\0')) {
-            return 0u;
-        }
         return mtp.auto_verify_budget;
     }
 
@@ -1051,9 +1120,7 @@ struct ServeController::Impl {
                 ? runtime::spec_auto_ar_fallback_triggered(total_concurrent, eff_budget)
                 : (total_concurrent >= eff_budget);
         }
-        return shelf::runtime::mtp::mtp_adaptive_drafts(
-                   mtp.drafts, total_concurrent, mtp.wide_verify, mtp.multi_rank_async,
-                   mtp.world_size, mtp.async_verify) == 0u;
+        return false;
     }
 
     void mtp_prefill_step(std::vector<ServeEvent>& events) {
@@ -1081,15 +1148,19 @@ struct ServeController::Impl {
 
         std::vector<PrefillItem> items;
         std::vector<int32_t> token_ids;
-        std::vector<shelf::runtime::ScheduledRequest> scheduled;
+        std::vector<shelf::scheduling::ScheduledRequest> scheduled;
         uint32_t budget_left = row_budget;
         uint32_t output_count = 0u;
 
+        bool batch_has_mm = false;
         for (std::size_t idx = 0u; idx < mtp.pending_prefill.size(); ++idx) {
             if (budget_left == 0u || scheduled.size() >= req_cap) break;
             MtpPendingPrefill& req = *mtp.pending_prefill[idx];
             const uint32_t prompt_len = static_cast<uint32_t>(req.input_tokens.size());
             if (req.processed_tokens >= prompt_len) continue;
+            if (req.mm_payload != nullptr && !items.empty()) break;
+            if (batch_has_mm) break;
+            if (req.mm_payload != nullptr) batch_has_mm = true;
             const uint32_t end = shelf::runtime::mtp::mtp_prefill_chunk_end(
                 req.processed_tokens, prompt_len, budget_left,
                 req.tail_position, req.junction_position, req.hint_position);
@@ -1102,7 +1173,7 @@ struct ServeController::Impl {
             token_ids.insert(token_ids.end(),
                              req.input_tokens.begin() + req.processed_tokens,
                              req.input_tokens.begin() + end);
-            shelf::runtime::ScheduledRequest sr;
+            shelf::scheduling::ScheduledRequest sr;
             sr.sequence = req.sequence.get();
             sr.handle = req.sequence->request_handle();
             sr.execution_class = shelf::runtime::ExecutionClass::PREFILL;
@@ -1134,9 +1205,9 @@ struct ServeController::Impl {
         }
         if (items.empty()) return;
 
-        shelf::runtime::ScheduledBatch batch;
+        shelf::scheduling::ScheduledBatch batch;
         batch.token_ids = token_ids.data();
-        batch.token_ids_location = shelf::runtime::TokenIdsLocation::Host;
+        batch.token_ids_location = shelf::scheduling::TokenIdsLocation::Host;
         batch.requests = scheduled;
         batch.num_tokens = static_cast<uint32_t>(token_ids.size());
         batch.num_requests = static_cast<uint32_t>(scheduled.size());
@@ -1148,7 +1219,10 @@ struct ServeController::Impl {
         auto* tp = state.tp_coordinator_;
         std::vector<bf16_t> ple_buf;
         bool have_ple = false;
-        const bool ple_on = shelf::runtime::ple_prefetch_enabled() &&
+        const bool ple_on = !batch_has_mm &&
+                            target.token_prefetch_enabled != nullptr &&
+                            target.token_prefetch_enabled() &&
+                            target.token_prefetcher_factory &&
                             target.external_input_stateless && target.external_prefix_restore;
         auto restore_ple_history = [&](MtpPendingPrefill& req, uint32_t count) -> shelf::Status {
             const std::span<const int32_t> span(req.input_tokens.data(), count);
@@ -1159,26 +1233,27 @@ struct ServeController::Impl {
             return shelf::Status::make_ok();
         };
         if (ple_on) {
-            if (mtp.ple_worker == nullptr) {
-                mtp.ple_worker = std::make_unique<shelf::runtime::PlePrefetchWorker>(
+            if (mtp.token_prefetcher == nullptr) {
+                mtp.token_prefetcher = target.token_prefetcher_factory(
                     target.external_input_stateless);
             }
-            std::vector<shelf::runtime::PlePrefetchKey> cur_keys;
+            std::vector<shelf::runtime::TokenPrefetchKey> cur_keys;
             cur_keys.reserve(items.size());
             for (const PrefillItem& item : items) {
                 const MtpPendingPrefill& req = *mtp.pending_prefill[item.pending_idx];
-                cur_keys.push_back(shelf::runtime::PlePrefetchKey{
+                cur_keys.push_back(shelf::runtime::TokenPrefetchKey{
                     static_cast<uint64_t>(req.external_id), item.prompt_begin, item.prompt_end});
             }
             shelf::Status ple_err = shelf::Status::make_ok();
-            if (mtp.ple_worker->try_take(cur_keys, ple_buf, ple_err) && ple_err.ok() &&
+            if (mtp.token_prefetcher != nullptr &&
+                mtp.token_prefetcher->try_take(cur_keys, ple_buf, ple_err) && ple_err.ok() &&
                 ple_buf.size() ==
                     static_cast<std::size_t>(batch.num_tokens) * target.model.geometry.hidden_size) {
                 have_ple = true;
             }
         }
         auto schedule_next_ple_prefetch = [&]() {
-            if (!ple_on || mtp.ple_worker == nullptr) return;
+            if (!ple_on || mtp.token_prefetcher == nullptr) return;
             std::vector<uint32_t> sim_pos(mtp.pending_prefill.size(), 0u);
             for (std::size_t idx = 0u; idx < mtp.pending_prefill.size(); ++idx) {
                 sim_pos[idx] = mtp.pending_prefill[idx]->processed_tokens;
@@ -1186,8 +1261,8 @@ struct ServeController::Impl {
             for (const PrefillItem& item : items) {
                 sim_pos[item.pending_idx] = item.prompt_end;
             }
-            std::vector<shelf::runtime::PlePrefetchKey> next_keys;
-            std::vector<shelf::runtime::PlePrefetchItem> next_items;
+            std::vector<shelf::runtime::TokenPrefetchKey> next_keys;
+            std::vector<shelf::runtime::TokenPrefetchItem> next_items;
             uint32_t next_budget = row_budget;
             uint32_t next_outputs = 0u;
             for (std::size_t idx = 0u; idx < mtp.pending_prefill.size(); ++idx) {
@@ -1195,21 +1270,22 @@ struct ServeController::Impl {
                 const MtpPendingPrefill& req = *mtp.pending_prefill[idx];
                 const uint32_t prompt_len = static_cast<uint32_t>(req.input_tokens.size());
                 if (sim_pos[idx] >= prompt_len) continue;
+                if (req.mm_payload != nullptr) break;
                 const uint32_t next_end = shelf::runtime::mtp::mtp_prefill_chunk_end(
                     sim_pos[idx], prompt_len, next_budget,
                     req.tail_position, req.junction_position, req.hint_position);
                 const uint32_t take = next_end - sim_pos[idx];
                 const bool next_final = (next_end == prompt_len);
                 if (next_final && next_outputs >= out_cap) break;
-                next_keys.push_back(shelf::runtime::PlePrefetchKey{
+                next_keys.push_back(shelf::runtime::TokenPrefetchKey{
                     static_cast<uint64_t>(req.external_id), sim_pos[idx], next_end});
-                next_items.push_back(shelf::runtime::PlePrefetchWorker::make_item(
+                next_items.push_back(shelf::runtime::make_token_prefetch_item(
                     req.input_tokens.data(), sim_pos[idx], next_end, target.external_input_history_tokens));
                 next_budget -= take;
                 if (next_final) ++next_outputs;
             }
             if (!next_keys.empty()) {
-                mtp.ple_worker->submit(std::move(next_keys), std::move(next_items));
+                mtp.token_prefetcher->submit(std::move(next_keys), std::move(next_items));
             }
         };
 
@@ -1239,16 +1315,307 @@ struct ServeController::Impl {
             exec_opt.prepared_external_input_rows = batch.num_tokens;
         }
 
+        ScopedDeviceBuffer mm_rows_dev;
+        ScopedDeviceBuffer mm_embeds_dev;
+        ScopedDeviceBuffer mm_mrope_dev;
+        std::vector<std::unique_ptr<ScopedDeviceBuffer>> tp_mm_rows;
+        std::vector<std::unique_ptr<ScopedDeviceBuffer>> tp_mm_embeds;
+        std::vector<std::unique_ptr<ScopedDeviceBuffer>> tp_mm_mrope;
+        std::vector<shelf::runtime::ExecuteBatchOptions> tp_mm_opts;
+        bool have_mm = false;
+        if (exec_status.ok() && batch_has_mm) {
+            if (items.size() != 1u) {
+                exec_status = shelf::Status::unsupported(
+                    "multimodal prefill requires a single-request batch",
+                    __FILE__, __LINE__);
+            } else if (tp != nullptr) {
+                const PrefillItem& mm_item = items[0];
+                MtpPendingPrefill& mm_req = *mtp.pending_prefill[mm_item.pending_idx];
+                MmPrefillPayload& pl = *mm_req.mm_payload;
+                MmPayloadHostData& hpl = pl.host;
+                auto& vision_rank0 = tp->rank(0);
+                if (hpl.needs_gpu_encode) {
+                    if (state.vision_encoder_ == nullptr) {
+                        exec_status = shelf::Status::unsupported(
+                            "SHLFMM02 payload requires native GPU vision encoder", __FILE__, __LINE__);
+                    } else {
+                        auto device_scope = shelf::gpu::ScopedDevice::create(vision_rank0.device_id());
+                        if (!device_scope.ok()) {
+                            exec_status = device_scope.status();
+                        } else {
+                            const std::size_t out_bytes =
+                                static_cast<std::size_t>(hpl.num_embeds) * hpl.hidden_size * sizeof(bf16_t);
+                            pl.embeds_bf16_dev.device_id = vision_rank0.device_id();
+                            hipError_t alloc_err = hipMalloc(&pl.embeds_bf16_dev.ptr, out_bytes);
+                            if (alloc_err != hipSuccess) {
+                                exec_status = shelf::Status::hip_error(
+                                    "vision output alloc", hipGetErrorString(alloc_err), __FILE__, __LINE__);
+                            } else {
+                                double vit_ms = 0.0;
+                                exec_status = state.vision_encoder_->encode(
+                                    hpl.pixel_values_bf16.data(), hpl.num_patches,
+                                    hpl.grid_thw.data(), hpl.num_images,
+                                    static_cast<bf16_t*>(pl.embeds_bf16_dev.ptr),
+                                    hpl.num_embeds, vision_rank0.stream(), &vit_ms);
+                                if (exec_status.ok()) {
+                                    fprintf(stderr,
+                                            "VISION_GPU_ENCODE rank=0 images=%u patches=%u embeds=%u encode_ms=%.2f\n",
+                                            hpl.num_images, hpl.num_patches, hpl.num_embeds, vit_ms);
+                                    fflush(stderr);
+                                    hipError_t sync_err = hipStreamSynchronize(vision_rank0.stream());
+                                    if (sync_err != hipSuccess) {
+                                        exec_status = shelf::Status::hip_error(
+                                            "vision output sync", hipGetErrorString(sync_err), __FILE__, __LINE__);
+                                    } else {
+                                        hpl.embeds_bf16.resize(
+                                            static_cast<std::size_t>(hpl.num_embeds) * hpl.hidden_size);
+                                        hipError_t copy_err = hipMemcpy(
+                                            hpl.embeds_bf16.data(), pl.embeds_bf16_dev.ptr, out_bytes,
+                                            hipMemcpyDeviceToHost);
+                                        if (copy_err != hipSuccess) {
+                                            exec_status = shelf::Status::hip_error(
+                                                "vision output broadcast copy", hipGetErrorString(copy_err),
+                                                __FILE__, __LINE__);
+                                        } else {
+                                            hpl.needs_gpu_encode = false;
+                                            std::vector<bf16_t>().swap(hpl.pixel_values_bf16);
+                                        }
+                                    }
+                                }
+                                hipError_t free_err = hipFree(pl.embeds_bf16_dev.ptr);
+                                pl.embeds_bf16_dev.ptr = nullptr;
+                                if (exec_status.ok() && free_err != hipSuccess) {
+                                    exec_status = shelf::Status::hip_error(
+                                        "vision output free", hipGetErrorString(free_err), __FILE__, __LINE__);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (exec_status.ok()) {
+                    const uint32_t take = mm_item.prompt_end - mm_item.prompt_begin;
+                    std::vector<uint32_t> chunk_rows;
+                    std::size_t first_embed = 0u;
+                    for (uint32_t ei = 0u; ei < hpl.num_embeds; ++ei) {
+                        const uint32_t p = hpl.embed_positions[ei];
+                        if (p >= mm_item.prompt_begin && p < mm_item.prompt_end) {
+                            if (chunk_rows.empty()) first_embed = static_cast<std::size_t>(ei) * hpl.hidden_size;
+                            chunk_rows.push_back(p - mm_item.prompt_begin);
+                        }
+                    }
+                    std::vector<uint32_t> chunk_mrope(static_cast<std::size_t>(3u) * take, 0u);
+                    for (uint32_t axis = 0u; axis < 3u; ++axis) {
+                        const uint32_t* src = hpl.pos_3d.data() +
+                            static_cast<std::size_t>(axis) * hpl.seq_len + mm_item.prompt_begin;
+                        std::memcpy(chunk_mrope.data() + static_cast<std::size_t>(axis) * take,
+                                    src, static_cast<std::size_t>(take) * sizeof(uint32_t));
+                    }
+                    const std::size_t mrope_bytes = chunk_mrope.size() * sizeof(uint32_t);
+                    tp_mm_opts.assign(static_cast<std::size_t>(tp->tp_size()), exec_opt);
+                    for (int r = 0; r < tp->tp_size(); ++r) {
+                        auto& rank = tp->rank(static_cast<std::size_t>(r));
+                        auto device_scope = shelf::gpu::ScopedDevice::create(rank.device_id());
+                        if (!device_scope.ok()) {
+                            exec_status = device_scope.status();
+                            break;
+                        }
+                        tp_mm_mrope.emplace_back(std::make_unique<ScopedDeviceBuffer>());
+                        tp_mm_mrope.back()->device_id = rank.device_id();
+                        tp_mm_rows.emplace_back(std::make_unique<ScopedDeviceBuffer>());
+                        tp_mm_rows.back()->device_id = rank.device_id();
+                        tp_mm_embeds.emplace_back(std::make_unique<ScopedDeviceBuffer>());
+                        tp_mm_embeds.back()->device_id = rank.device_id();
+                        hipError_t herr = hipMalloc(&tp_mm_mrope.back()->ptr, mrope_bytes);
+                        if (herr == hipSuccess) {
+                            herr = hipMemcpy(tp_mm_mrope.back()->ptr, chunk_mrope.data(), mrope_bytes,
+                                             hipMemcpyHostToDevice);
+                        }
+                        if (herr == hipSuccess && !chunk_rows.empty()) {
+                            const std::size_t rbytes = chunk_rows.size() * sizeof(uint32_t);
+                            herr = hipMalloc(&tp_mm_rows.back()->ptr, rbytes);
+                            if (herr == hipSuccess) {
+                                herr = hipMemcpy(tp_mm_rows.back()->ptr, chunk_rows.data(), rbytes,
+                                                 hipMemcpyHostToDevice);
+                            }
+                            if (herr == hipSuccess) {
+                                const auto bytes = chunk_rows.size() * hpl.hidden_size * sizeof(bf16_t);
+                                herr = hipMalloc(&tp_mm_embeds.back()->ptr, bytes);
+                                if (herr == hipSuccess) {
+                                    herr = hipMemcpy(tp_mm_embeds.back()->ptr, hpl.embeds_bf16.data() + first_embed,
+                                                     bytes, hipMemcpyHostToDevice);
+                                }
+                            }
+                        }
+                        if (herr != hipSuccess) {
+                            exec_status = shelf::Status::hip_error(
+                                "mm prefill TP upload", hipGetErrorString(herr), __FILE__, __LINE__);
+                            break;
+                        }
+                        auto& opt = tp_mm_opts[static_cast<std::size_t>(r)];
+                        opt.mrope_pos_3d = static_cast<const uint32_t*>(tp_mm_mrope.back()->ptr);
+                        opt.mrope_section[0] = hpl.mrope_section[0];
+                        opt.mrope_section[1] = hpl.mrope_section[1];
+                        opt.mrope_section[2] = hpl.mrope_section[2];
+                        if (!chunk_rows.empty()) {
+                            opt.mm_embed_rows = static_cast<const uint32_t*>(tp_mm_rows.back()->ptr);
+                            opt.mm_embeds = static_cast<const bf16_t*>(tp_mm_embeds.back()->ptr);
+                            opt.mm_embed_count = static_cast<uint32_t>(chunk_rows.size());
+                            opt.mm_embed_hidden = hpl.hidden_size;
+                        }
+                    }
+                    if (exec_status.ok()) have_mm = true;
+                }
+            } else {
+                const PrefillItem& mm_item = items[0];
+                MtpPendingPrefill& mm_req = *mtp.pending_prefill[mm_item.pending_idx];
+                MmPrefillPayload& pl = *mm_req.mm_payload;
+                MmPayloadHostData& hpl = pl.host;
+
+                if (hpl.needs_gpu_encode) {
+                    if (state.vision_encoder_ == nullptr) {
+                        exec_status = shelf::Status::unsupported(
+                            "SHLFMM02 payload requires native GPU vision encoder", __FILE__, __LINE__);
+                    } else {
+                        const std::size_t out_bytes =
+                            static_cast<std::size_t>(hpl.num_embeds) * hpl.hidden_size * sizeof(bf16_t);
+                        hipError_t alloc_err = hipMalloc(&pl.embeds_bf16_dev.ptr, out_bytes);
+                        if (alloc_err != hipSuccess) {
+                            exec_status = shelf::Status::hip_error(
+                                "vision output alloc", hipGetErrorString(alloc_err), __FILE__, __LINE__);
+                        } else {
+                            double vit_ms = 0.0;
+                            exec_status = state.vision_encoder_->encode(
+                                hpl.pixel_values_bf16.data(), hpl.num_patches,
+                                hpl.grid_thw.data(), hpl.num_images,
+                                static_cast<bf16_t*>(pl.embeds_bf16_dev.ptr),
+                                hpl.num_embeds,
+                                state.stream(), &vit_ms);
+                            if (exec_status.ok()) {
+                                fprintf(stderr,
+                                        "VISION_GPU_ENCODE images=%u patches=%u embeds=%u encode_ms=%.2f\n",
+                                        hpl.num_images, hpl.num_patches, hpl.num_embeds, vit_ms);
+                                fflush(stderr);
+                                std::vector<bf16_t>().swap(hpl.pixel_values_bf16);
+                                hpl.needs_gpu_encode = false;
+                            }
+                        }
+                    }
+                }
+
+                if (exec_status.ok()) {
+                    const uint32_t take = mm_item.prompt_end - mm_item.prompt_begin;
+                    std::vector<uint32_t> chunk_rows;
+                    std::vector<uint32_t> chunk_ei;
+                    for (uint32_t ei = 0u; ei < hpl.num_embeds; ++ei) {
+                        const uint32_t p = hpl.embed_positions[ei];
+                        if (p >= mm_item.prompt_begin && p < mm_item.prompt_end) {
+                            chunk_rows.push_back(p - mm_item.prompt_begin);
+                            chunk_ei.push_back(ei);
+                        }
+                    }
+                    std::vector<uint32_t> chunk_mrope(static_cast<std::size_t>(3u) * take, 0u);
+                    for (uint32_t axis = 0u; axis < 3u; ++axis) {
+                        const uint32_t* src = hpl.pos_3d.data() +
+                                              static_cast<std::size_t>(axis) * hpl.seq_len +
+                                              mm_item.prompt_begin;
+                        std::memcpy(chunk_mrope.data() + static_cast<std::size_t>(axis) * take,
+                                    src, static_cast<std::size_t>(take) * sizeof(uint32_t));
+                    }
+                    const std::size_t mrope_bytes = chunk_mrope.size() * sizeof(uint32_t);
+                    hipError_t herr = hipMalloc(&mm_mrope_dev.ptr, mrope_bytes);
+                    if (herr == hipSuccess) {
+                        herr = hipMemcpy(mm_mrope_dev.ptr, chunk_mrope.data(), mrope_bytes,
+                                         hipMemcpyHostToDevice);
+                    }
+                    const bf16_t* direct_gpu_embeds = nullptr;
+                    if (herr == hipSuccess && !chunk_rows.empty()) {
+                        const std::size_t rbytes = chunk_rows.size() * sizeof(uint32_t);
+                        herr = hipMalloc(&mm_rows_dev.ptr, rbytes);
+                        if (herr == hipSuccess) {
+                            herr = hipMemcpy(mm_rows_dev.ptr, chunk_rows.data(), rbytes,
+                                             hipMemcpyHostToDevice);
+                        }
+                        if (herr == hipSuccess && pl.embeds_bf16_dev.ptr != nullptr) {
+                            bool contiguous = true;
+                            for (std::size_t k = 1u; k < chunk_ei.size(); ++k) {
+                                if (chunk_ei[k] != chunk_ei[k - 1u] + 1u) {
+                                    contiguous = false;
+                                    break;
+                                }
+                            }
+                            if (contiguous) {
+                                direct_gpu_embeds = static_cast<const bf16_t*>(pl.embeds_bf16_dev.ptr) +
+                                    static_cast<std::size_t>(chunk_ei[0]) * hpl.hidden_size;
+                            } else {
+                                const std::size_t row_bytes = static_cast<std::size_t>(hpl.hidden_size) * sizeof(bf16_t);
+                                herr = hipMalloc(&mm_embeds_dev.ptr, chunk_ei.size() * row_bytes);
+                                for (std::size_t k = 0u; herr == hipSuccess && k < chunk_ei.size(); ++k) {
+                                    const auto* src = static_cast<const bf16_t*>(pl.embeds_bf16_dev.ptr) +
+                                        static_cast<std::size_t>(chunk_ei[k]) * hpl.hidden_size;
+                                    auto* dst = static_cast<bf16_t*>(mm_embeds_dev.ptr) + k * hpl.hidden_size;
+                                    herr = hipMemcpyAsync(dst, src, row_bytes, hipMemcpyDeviceToDevice, state.stream());
+                                }
+                            }
+                        } else if (herr == hipSuccess) {
+                            std::vector<bf16_t> chunk_embeds;
+                            chunk_embeds.reserve(chunk_ei.size() * hpl.hidden_size);
+                            for (uint32_t ei : chunk_ei) {
+                                const bf16_t* src = hpl.embeds_bf16.data() +
+                                                    static_cast<std::size_t>(ei) * hpl.hidden_size;
+                                chunk_embeds.insert(chunk_embeds.end(), src, src + hpl.hidden_size);
+                            }
+                            const std::size_t ebytes = chunk_embeds.size() * sizeof(bf16_t);
+                            herr = hipMalloc(&mm_embeds_dev.ptr, ebytes);
+                            if (herr == hipSuccess) {
+                                herr = hipMemcpy(mm_embeds_dev.ptr, chunk_embeds.data(), ebytes,
+                                                 hipMemcpyHostToDevice);
+                            }
+                        }
+                    }
+                    if (herr != hipSuccess) {
+                        (void)hipStreamSynchronize(state.stream());
+                        exec_status = shelf::Status::hip_error(
+                            "mm prefill upload", hipGetErrorString(herr), __FILE__, __LINE__);
+                    } else {
+                        exec_opt.mrope_pos_3d = static_cast<const uint32_t*>(mm_mrope_dev.ptr);
+                        exec_opt.mrope_section[0] = hpl.mrope_section[0];
+                        exec_opt.mrope_section[1] = hpl.mrope_section[1];
+                        exec_opt.mrope_section[2] = hpl.mrope_section[2];
+                        if (!chunk_rows.empty()) {
+                            exec_opt.mm_embed_rows = static_cast<const uint32_t*>(mm_rows_dev.ptr);
+                            exec_opt.mm_embeds = direct_gpu_embeds != nullptr
+                                ? direct_gpu_embeds
+                                : static_cast<const bf16_t*>(mm_embeds_dev.ptr);
+                            exec_opt.mm_embed_count = static_cast<uint32_t>(chunk_rows.size());
+                            exec_opt.mm_embed_hidden = hpl.hidden_size;
+                        }
+                        have_mm = true;
+                    }
+                }
+            }
+        }
+
+        const bool use_exec_opt = have_ple || have_mm;
         if (exec_status.ok()) schedule_next_ple_prefetch();
         if (exec_status.ok() && tp == nullptr && target.host_sampled_staging != nullptr &&
             target.host_sampled_staging_bytes >=
                 static_cast<std::size_t>(output_count) * sizeof(int32_t)) {
-            auto submitted = have_ple
+            auto submitted = use_exec_opt
                 ? shelf::runtime::submit_batch(target, batch, state.stream(), exec_opt)
                 : shelf::runtime::submit_batch(target, batch, state.stream());
             if (!submitted.ok()) {
                 exec_status = submitted.status();
             } else {
+                if (state.config_.ngram.enabled) {
+                    for (const PrefillItem& item : items) {
+                        auto& req = *mtp.pending_prefill[item.pending_idx];
+                        if (req.max_new_tokens == 1u) continue;
+                        const std::size_t rows = item.prompt_end - item.prompt_begin;
+                        req.ngram.ingest_prompt_prefix(
+                            std::span(req.input_tokens).first(item.prompt_end),
+                            std::max<std::size_t>(4096u, 4u * rows));
+                    }
+                }
                 auto* host_sampled = static_cast<int32_t*>(target.host_sampled_staging);
                 auto completed = shelf::runtime::complete_batch_with_samples(
                     target, std::move(submitted.value()), state.stream(), output_count);
@@ -1260,13 +1627,14 @@ struct ServeController::Impl {
             }
         } else if (exec_status.ok()) {
             std::vector<shelf::runtime::ExecuteBatchOptions> per_rank_opts;
-            if (have_ple && tp != nullptr) {
-                per_rank_opts.assign(std::max<uint32_t>(1u, tp->on_prefix_rank_count()), exec_opt);
+            if (use_exec_opt && tp != nullptr) {
+                if (have_mm) per_rank_opts = std::move(tp_mm_opts);
+                else per_rank_opts.assign(static_cast<std::size_t>(tp->tp_size()), exec_opt);
             }
             auto executed = tp != nullptr
-                ? (have_ple ? tp->on_execute(batch, per_rank_opts.data()) : tp->on_execute(batch))
-                : (have_ple ? shelf::runtime::execute_batch(target, batch, state.stream(), exec_opt)
-                            : shelf::runtime::execute_batch(target, batch, state.stream()));
+                ? (use_exec_opt ? tp->on_execute(batch, per_rank_opts.data()) : tp->on_execute(batch))
+                : (use_exec_opt ? shelf::runtime::execute_batch(target, batch, state.stream(), exec_opt)
+                                : shelf::runtime::execute_batch(target, batch, state.stream()));
             if (!executed.ok()) {
                 exec_status = executed.status();
             } else {
@@ -1341,10 +1709,12 @@ struct ServeController::Impl {
                                           chunk_done - req.prefill_started)
                                           .count();
             mtp_prefill_progress(&req.log, item.prompt_end, elapsed_ms);
-            const bool will_save = has_prefix && req.should_save(item.prompt_end, drafter);
+            const bool is_mm_req = req.mm_payload != nullptr;
+            const bool will_save = has_prefix && !is_mm_req && req.should_save(item.prompt_end, drafter);
             const bool skip_draft_warmup =
-                (ar_regime || drafter.needs_block_align) &&
-                drafter.window_tokens != 0u && drafter.ring_pages != 0u;
+                is_mm_req ||
+                ((ar_regime || drafter.needs_block_align) &&
+                 drafter.window_tokens != 0u && drafter.ring_pages != 0u);
 
             if (!item.final_chunk) {
                 if (skip_draft_warmup) {
@@ -1485,11 +1855,6 @@ struct ServeController::Impl {
             admitted->base_sampling = req.base_sampling;
             admitted->post_thinking = req.post_thinking;
             admitted->post_thinking.ingest_token(pending_token);
-            if (state.config_.ngram.enabled) {
-                admitted->ngram.configure(state.config_.ngram);
-                admitted->ngram.ingest_span(admitted->input_tokens);
-                admitted->ngram.ingest_timed(pending_token);
-            }
             if (shelf::runtime::ja_langmix_guard_enabled()) {
                 admitted->langmix = std::move(req.langmix);
                 admitted->langmix.ingest_token(pending_token);
@@ -1503,7 +1868,7 @@ struct ServeController::Impl {
             push_token(events, admitted->external_id, pending_token);
 
             const bool stop = !admitted->ignore_eos && shelf::scheduling::is_stop_token(
-                state.model().hybrid_config().stop_tokens, pending_token);
+                state.model().runtime_info().stop_tokens, pending_token);
             if (stop || admitted->generated >= admitted->max_new_tokens) {
                 mtp_emit_done(events, *admitted, stop ? "stop" : "length");
                 if (tp != nullptr) (void)tp->on_sequence_released(*admitted->sequence);
@@ -1511,6 +1876,12 @@ struct ServeController::Impl {
                                                                  state.stream());
                 mtp.free_slots.push_back(admitted->drafter_slot);
             } else {
+                if (state.config_.ngram.enabled) {
+                    admitted->ngram = std::move(req.ngram);
+                    admitted->ngram.configure(state.config_.ngram);
+                    admitted->ngram.ingest_prompt_prefix(admitted->input_tokens);
+                    admitted->ngram.ingest_timed(pending_token);
+                }
                 if (skip_draft_warmup) {
                     if (drafter.kv_valid_from < prompt_len) {
                         drafter.kv_valid_from = prompt_len;
@@ -1527,7 +1898,7 @@ struct ServeController::Impl {
                     w.prompt_count = prompt_len;
                     mtp.deferred_warmups.push_back(w);
                 }
-                if (has_prefix) {
+                if (has_prefix && !is_mm_req) {
                     auto capture = state.prefix_cache_->begin_capture(
                         *admitted->sequence, state.stream());
                     if (capture.ok()) admitted->prefix_capture = capture.value();
@@ -1562,7 +1933,8 @@ struct ServeController::Impl {
                     "draft_forwards=%llu max_draft_per_round=%u max_verify_per_round=%u "
                     "max_active=%u round_ms=%.3f shared_draft=%u "
                     "serve_mcu_mtp_rounds=%llu serve_mcu_mtp_tokens=%llu "
-                    "serve_mcu_mtp_verify_rounds=%llu\n",
+                    "serve_mcu_mtp_verify_rounds=%llu serve_mcu_ngram_replace=%llu "
+                    "serve_mcu_ngram_extend=%llu serve_mcu_ngram_full_skip=%llu\n",
                     static_cast<unsigned long long>(mtp.rounds),
                     static_cast<unsigned long long>(mtp.accepted_drafts),
                     static_cast<unsigned long long>(mtp.emitted_tokens),
@@ -1575,7 +1947,10 @@ struct ServeController::Impl {
                     static_cast<unsigned>(mtp.batch.shared_draft != nullptr),
                     static_cast<unsigned long long>(mtp.mcu_auto_rounds),
                     static_cast<unsigned long long>(mtp.mcu_auto_tokens),
-                    static_cast<unsigned long long>(mtp.mcu_verify_rounds));
+                    static_cast<unsigned long long>(mtp.mcu_verify_rounds),
+                    static_cast<unsigned long long>(mtp.mcu_ngram_replace_hits),
+                    static_cast<unsigned long long>(mtp.mcu_ngram_extend_hits),
+                    static_cast<unsigned long long>(mtp.mcu_ngram_full_skip_hits));
         } else {
             fprintf(stderr,
                     "MTP_BATCH rounds=%llu accepted=%llu emitted=%llu chunks=%llu "
@@ -1595,7 +1970,10 @@ struct ServeController::Impl {
     }
 
     bool stop_mcu_mtp(std::vector<ServeEvent>& events) {
-        const Status stopped = state.executor().release_resident_mcu_mtp();
+        return check_mcu_stop(state.executor().release_resident_mcu_mtp(), events);
+    }
+
+    bool check_mcu_stop(const Status& stopped, std::vector<ServeEvent>& events) {
         if (stopped.ok()) return true;
         exit_requested = true;
         auto fail = [&](int64_t id) {
@@ -1610,7 +1988,8 @@ struct ServeController::Impl {
             req->sequence->mark_poisoned();
             fail(req->external_id);
         }
-        mtp.quarantined.swap(mtp.active);
+        for (auto& req : mtp.active) mtp.quarantined.push_back(std::move(req));
+        mtp.active.clear();
         mtp.deferred_warmups.clear();
         while (!mtp.pending_prefill.empty()) {
             fail(mtp.pending_prefill.front()->external_id);
@@ -1621,24 +2000,44 @@ struct ServeController::Impl {
 
     bool try_mtp_c1_mcu_step(std::vector<ServeEvent>& events) {
         auto& target = state.executor();
-        if (mtp.batch.ranks.size() != 1u || target.config.prepare_mcu_sampling != nullptr) return false;
+        if (mtp.batch.ranks.size() != 1u) return false;
         if (mtp.active.size() != 1u || !mtp.pending_prefill.empty() || !inflight.empty()) {
             return false;
         }
-        if (state.tp_coordinator_ != nullptr || state.config_.tp != 1u ||
-            state.config_.expert_parallel != 1u || state.config_.pipeline_parallel != 1u) {
+        if (state.tp_coordinator_ != nullptr || state.config_.tp != 1u) {
             return false;
         }
         MtpRequest& request = *mtp.active[0];
         if (request.generated >= request.max_new_tokens) return false;
+        if (request.sequence->mrope_delta != 0 || request.sequence->has_multimodal) return false;
         auto& drafter = *mtp.batch.drafters[request.drafter_slot];
+        if (drafter.sequence != nullptr &&
+            (drafter.sequence->mrope_delta != 0 || drafter.sequence->has_multimodal)) {
+            return false;
+        }
+        const bool full_vocab_stoch =
+            drafter.sampling.temperature > 0.0f &&
+            (drafter.sampling.top_k == 0u || drafter.sampling.top_k > 128u);
+        const bool sampling_ok =
+            std::isfinite(drafter.sampling.temperature) && drafter.sampling.temperature >= 0.0f &&
+            std::isfinite(drafter.sampling.top_p) && drafter.sampling.top_p > 0.0f &&
+            drafter.sampling.top_p <= 1.0f &&
+            std::isfinite(drafter.sampling.min_p) && drafter.sampling.min_p >= 0.0f &&
+            drafter.sampling.min_p <= 1.0f &&
+            std::isfinite(drafter.sampling.presence_penalty) &&
+            drafter.sampling.presence_penalty >= shelf::scheduling::kMinPresencePenalty &&
+            drafter.sampling.presence_penalty <= shelf::scheduling::kMaxPresencePenalty &&
+            (!full_vocab_stoch ||
+             (drafter.sampling.top_p >= 0.05f && drafter.sampling.min_p <= 0.5f)) &&
+            (drafter.sampling.temperature == 0.0f ||
+             target.config.set_mcu_mtp_sampling_override != nullptr);
         if (!drafter.initialized || drafter.needs_block_align || drafter.serial_verify ||
             drafter.constrained_sampling != nullptr || !drafter.peers.empty() ||
             !drafter.extra_ranks.empty() || drafter.tp_hook != nullptr ||
             drafter.sequence == nullptr || !drafter.sequence->is_usable() ||
             !request.sequence->is_usable() ||
             drafter.last_hidden_offset != 0u ||
-            drafter.sampling.temperature != 0.0f ||
+            !sampling_ok ||
             drafter.sampling.langmix_guard_flags != 0u ||
             shelf::runtime::ja_langmix_guard_enabled() ||
             shelf::runtime::logit_bias_enabled()) {
@@ -1646,22 +2045,23 @@ struct ServeController::Impl {
         }
         const uint32_t eff_budget = mtp_effective_verify_budget();
         mtp.batch.verify_row_budget = eff_budget;
-        const uint32_t base_drafts = eff_budget != 0u
-            ? mtp.drafts
-            : shelf::runtime::mtp::mtp_adaptive_drafts(
-                  mtp.drafts, 1u, mtp.wide_verify, mtp.multi_rank_async,
-                  mtp.world_size, mtp.async_verify);
+        const uint32_t base_drafts = mtp.drafts;
         if ((eff_budget != 0u && eff_budget <= base_drafts) ||
             base_drafts == 0u || base_drafts != drafter.num_drafts ||
-            drafter.num_drafts < 1u || drafter.num_drafts > 3u) {
+            drafter.num_drafts < 1u || drafter.num_drafts > 4u) {
             return false;
         }
+        const uint32_t mcu_mode = serve_mcu_mtp_mode();
+        const auto c1_policy = shelf::runtime::gpu_mcu::resolve_mcu_mtp_c1_auto_policy(
+            base_drafts, !mtp.c1_auto_candidate, mcu_mode,
+            shelf::runtime::gpu_mcu::read_mcu_mtp_dyn_k_env(), eff_budget);
+        const uint32_t c1_drafts = c1_policy.drafts;
         const uint32_t remaining = request.max_new_tokens - request.generated;
         const uint32_t pos = request.sequence->position;
         const uint32_t room = pos < drafter.max_seq_len ? drafter.max_seq_len - pos : 0u;
         if (room < 2u) return false;
         const bool stop_pending = !request.ignore_eos &&
-            shelf::scheduling::is_stop_token(state.model().hybrid_config().stop_tokens,
+            shelf::scheduling::is_stop_token(state.model().runtime_info().stop_tokens,
                                              request.pending_token);
         if (stop_pending) return false;
 
@@ -1671,12 +2071,11 @@ struct ServeController::Impl {
             const bool in_soft_close =
                 !request.thinking.soft_close_tokens.empty() &&
                 request.soft_close_index > 0u;
-            if (in_soft_close || request.generated >= request.thinking.tokens ||
-                drafter.sampling.presence_penalty != 0.0f) {
+            if (in_soft_close || request.generated >= request.thinking.tokens) {
                 return false;
             }
             const uint32_t allowance = request.thinking.tokens - request.generated;
-            if (allowance < std::max<uint32_t>(3u, drafter.num_drafts + 1u)) return false;
+            if (allowance < std::max<uint32_t>(3u, c1_drafts + 1u)) return false;
             if (request.pending_token == request.thinking.close_token) return false;
             step_remaining = std::min(step_remaining, allowance);
             thinking_stop_token = request.thinking.close_token;
@@ -1751,7 +2150,7 @@ struct ServeController::Impl {
             if (emitted_count == 0u) {
                 request.pending_token = next_pending;
             }
-            const runtime::SamplingConfig next_sampling =
+            const scheduling::SamplingConfig next_sampling =
                 request.post_thinking.resolve(request.base_sampling);
             drafter.sampling = next_sampling;
             request.stochastic = next_sampling.temperature != 0.0f;
@@ -1772,7 +2171,7 @@ struct ServeController::Impl {
             log_decode_interval(request.external_id, request.timing, request.generated);
             const bool length_done = request.generated >= request.max_new_tokens;
             const bool stop = !request.ignore_eos && shelf::scheduling::is_stop_token(
-                state.model().hybrid_config().stop_tokens, request.pending_token);
+                state.model().runtime_info().stop_tokens, request.pending_token);
             if (stop || length_done) {
                 if (!stop_mcu_mtp(events)) return;
                 mtp_emit_done(events, request, stop ? "stop" : "length");
@@ -1784,18 +2183,33 @@ struct ServeController::Impl {
             }
         };
 
-        const uint32_t mcu_mode = serve_mcu_mtp_mode();
         if (mcu_mode == 2u) {
+            if (state.config_.ngram.enabled) {
+                const uint32_t long_min_match = std::max<uint32_t>(
+                    request.ngram.config().min_match, request.stochastic ? 10u : 8u);
+                const uint32_t long_min_avail = std::max<uint32_t>(5u, c1_drafts + 2u);
+                if (request.ngram.peek_long_copy_ready(long_min_match, long_min_avail)) {
+                    return false;
+                }
+            }
             if (!target.is_resident_mcu_mtp_active() && step_remaining < 12u) {
                 return false;
             }
-            if (step_remaining >= std::max<uint32_t>(3u, drafter.num_drafts + 1u) &&
-                (drafter.num_drafts == 2u || drafter.num_drafts == 3u)) {
+            if (step_remaining >= std::max<uint32_t>(3u, c1_drafts + 1u) &&
+                c1_drafts >= 2u && c1_drafts <= 4u) {
                 const uint32_t auto_rounds_before = drafter.timing.mcu_auto_rounds;
+                const uint32_t ngram_rep_before = drafter.timing.mcu_ngram_replace_hits;
+                const uint32_t ngram_ext_before = drafter.timing.mcu_ngram_extend_hits;
+                const uint32_t ngram_full_before = drafter.timing.mcu_ngram_full_skip_hits;
                 const uint32_t rounds_before = drafter.timing.rounds;
                 const uint32_t accepted_before = drafter.timing.accepted_drafts;
                 const uint32_t verify_rows_before = drafter.timing.verify_rows;
                 const double round_ms_before = drafter.timing.round_ms;
+                const std::size_t gen_prefix_len =
+                    request.generated_ids.size() > 1u ? (request.generated_ids.size() - 1u) : 0u;
+                const std::span<const int32_t> prompt_span(request.input_tokens);
+                const std::span<const int32_t> gen_suffix_span(
+                    request.generated_ids.data(), gen_prefix_len);
                 shelf::Result<shelf::runtime::mtp::MtpAutonomousOutput> auto_res =
                     shelf::runtime::mtp::MtpAutonomousOutput{};
                 {
@@ -1806,9 +2220,11 @@ struct ServeController::Impl {
                     ScopedBatchRank0Borrow borrow(drafter, mtp.batch.ranks.front(),
                                                   mtp.c1_commit_request, request.generated_ids);
                     ScopedMcuMtpBurstGuard burst_guard(target, serve_mcu_mtp_burst_rounds());
+                    ScopedMcuMtpServeSamplingGuard sampling_guard(target, drafter, true, true);
                     auto_res = shelf::runtime::mtp::mtp_spec_step_autonomous(
                         drafter, target, *request.sequence, request.pending_token,
-                        step_remaining, -1);
+                        step_remaining, -1, prompt_span, state.config_.ngram.enabled,
+                        gen_suffix_span, c1_drafts, c1_policy.dyn_k, eff_budget);
                 }
                 if (!auto_res.ok()) {
                     fail_request("mtp c1 mcu autonomous step failed: " +
@@ -1819,14 +2235,24 @@ struct ServeController::Impl {
                 if (auto_out.executed) {
                     const uint32_t d_auto_rounds =
                         drafter.timing.mcu_auto_rounds - auto_rounds_before;
+                    const uint32_t d_ngram_rep =
+                        drafter.timing.mcu_ngram_replace_hits - ngram_rep_before;
+                    const uint32_t d_ngram_ext =
+                        drafter.timing.mcu_ngram_extend_hits - ngram_ext_before;
+                    const uint32_t d_ngram_full =
+                        drafter.timing.mcu_ngram_full_skip_hits - ngram_full_before;
                     const uint32_t d_rounds = drafter.timing.rounds - rounds_before;
                     const uint32_t d_accepted = drafter.timing.accepted_drafts - accepted_before;
                     const uint32_t d_verify_rows = drafter.timing.verify_rows - verify_rows_before;
                     const double d_round_ms = drafter.timing.round_ms - round_ms_before;
                     const uint32_t d_proposed =
                         d_verify_rows >= d_rounds ? (d_verify_rows - d_rounds) : 0u;
+                    request.ngram.advance_cooldown(d_auto_rounds);
                     mtp.mcu_auto_rounds += d_auto_rounds;
                     mtp.mcu_auto_tokens += static_cast<uint64_t>(auto_out.emitted.size());
+                    mtp.mcu_ngram_replace_hits += d_ngram_rep;
+                    mtp.mcu_ngram_extend_hits += d_ngram_ext;
+                    mtp.mcu_ngram_full_skip_hits += d_ngram_full;
                     finish_c1_step(auto_out.emitted.data(),
                                    static_cast<uint32_t>(auto_out.emitted.size()),
                                    auto_out.pending_token, d_rounds, d_accepted, d_proposed,
@@ -1836,7 +2262,7 @@ struct ServeController::Impl {
             }
             return false;
         }
-        if (mcu_mode != 1u) return false;
+        if (mcu_mode != 1u || drafter.sampling.temperature != 0.0f) return false;
 
         const uint32_t verify_rounds_before = drafter.timing.mcu_verify_rounds;
         const uint32_t rounds_before = drafter.timing.rounds;
@@ -1851,6 +2277,7 @@ struct ServeController::Impl {
             if (!stop_guard.ok) return false;
             ScopedBatchRank0Borrow borrow(drafter, mtp.batch.ranks.front(),
                                           mtp.c1_commit_request, request.generated_ids);
+            ScopedMcuMtpServeSamplingGuard sampling_guard(target, drafter, false, true);
             step_res = shelf::runtime::mtp::mtp_spec_step(
                 drafter, target, *request.sequence, request.pending_token, step_remaining,
                 nullptr, post_stop_token, nullptr);
@@ -1877,8 +2304,10 @@ struct ServeController::Impl {
 
     void mtp_step(std::vector<ServeEvent>& events) {
         if (mtp.active.empty()) return;
-        if (state.executor().mcu_mtp_runtime != nullptr &&
-            (try_mtp_c1_mcu_step(events) || !stop_mcu_mtp(events))) return;
+        if (state.executor().mcu_mtp_runtime != nullptr) {
+            if (mtp.active.size() == 1u && !check_mcu_stop(mtp.batch.pause_batch(), events)) return;
+            if (try_mtp_c1_mcu_step(events) || !stop_mcu_mtp(events)) return;
+        }
         std::vector<shelf::runtime::mtp::MtpSpecBatchSlot> slots;
         std::vector<std::size_t> indices;
         std::vector<uint64_t> ngram_hits_before;
@@ -1890,17 +2319,9 @@ struct ServeController::Impl {
         const bool has_extra_spec_state =
             state.executor().qsa_state_pool != nullptr ||
             state.executor().ple_conv_state_pool != nullptr;
-        uint32_t runnable_requests = 0u;
-        for (const auto& req : mtp.active) {
-            if (req->generated < req->max_new_tokens) ++runnable_requests;
-        }
         const uint32_t eff_budget = mtp_effective_verify_budget();
         mtp.batch.verify_row_budget = eff_budget;
-        const uint32_t base_drafts = eff_budget != 0u
-            ? mtp.drafts
-            : shelf::runtime::mtp::mtp_adaptive_drafts(
-                  mtp.drafts, runnable_requests, mtp.wide_verify, mtp.multi_rank_async,
-                  mtp.world_size, mtp.async_verify);
+        const uint32_t base_drafts = mtp.drafts;
         for (std::size_t i = 0u; i < mtp.active.size(); ++i) {
             MtpRequest& request = *mtp.active[i];
             if (request.generated >= request.max_new_tokens) continue;
@@ -1955,7 +2376,7 @@ struct ServeController::Impl {
                 }
             }
             const bool stop_pending = !request.ignore_eos &&
-                shelf::scheduling::is_stop_token(state.model().hybrid_config().stop_tokens,
+                shelf::scheduling::is_stop_token(state.model().runtime_info().stop_tokens,
                                                  slot.pending_token);
             if (stop_pending) desired_k = 0u;
             runtime::SpecBudgetSession bs{};
@@ -2008,6 +2429,7 @@ struct ServeController::Impl {
             MtpRequest& request = *mtp.active[indices[j]];
             if (request.prefix_capture == 0u || state.config_.page_tokens == 0u) continue;
             const uint32_t pt = state.config_.page_tokens;
+            slots[j].capture_page_tokens = pt;
             if (request.ignore_eos) {
                 const uint32_t prompt_end = static_cast<uint32_t>(request.prompt_tokens);
                 const uint32_t end_pos = prompt_end + request.max_new_tokens - 1u;
@@ -2025,12 +2447,24 @@ struct ServeController::Impl {
             }
             boundary_contexts[j].controller = this_controller;
             boundary_contexts[j].request = &request;
-            slots[j].capture_page_tokens = pt;
             slots[j].capture_target_context = &boundary_contexts[j];
             slots[j].capture_target_boundary = mtp_capture_target_boundary;
         }
+        if (mtp.batch.batch_backend) {
+            mtp.batch.keep_batch_resident = inflight.empty() && mtp.pending_prefill.empty() &&
+                mtp.deferred_warmups.empty();
+        }
+        std::vector<uint32_t> batch_ng_rep_before(slots.size(), 0u);
+        std::vector<uint32_t> batch_ng_ext_before(slots.size(), 0u);
+        std::vector<uint32_t> batch_ng_full_before(slots.size(), 0u);
+        for (std::size_t j = 0u; j < slots.size(); ++j) {
+            batch_ng_rep_before[j] = slots[j].drafter->timing.mcu_ngram_replace_hits;
+            batch_ng_ext_before[j] = slots[j].drafter->timing.mcu_ngram_extend_hits;
+            batch_ng_full_before[j] = slots[j].drafter->timing.mcu_ngram_full_skip_hits;
+        }
         auto stepped = shelf::runtime::mtp::mtp_spec_step_batch(mtp.batch, slots);
         if (!stepped.ok()) {
+            if (!check_mcu_stop(mtp.batch.pause_batch(), events)) return;
             const std::string message = "mtp batch step failed: " + stepped.status().message();
             for (std::size_t i = 0u; i < mtp.active.size(); ++i) {
                 ServeEvent error;
@@ -2044,15 +2478,22 @@ struct ServeController::Impl {
             return;
         }
         const auto& result = stepped.value();
-        mtp.rounds += 1u;
-        mtp.lane_rounds += static_cast<uint64_t>(slots.size());
+        for (std::size_t j = 0u; j < slots.size(); ++j) {
+            const auto& tm = slots[j].drafter->timing;
+            mtp.mcu_ngram_replace_hits += tm.mcu_ngram_replace_hits - batch_ng_rep_before[j];
+            mtp.mcu_ngram_extend_hits += tm.mcu_ngram_extend_hits - batch_ng_ext_before[j];
+            mtp.mcu_ngram_full_skip_hits += tm.mcu_ngram_full_skip_hits - batch_ng_full_before[j];
+        }
+        mtp.rounds += result.rounds;
+        mtp.lane_rounds += static_cast<uint64_t>(slots.size()) * result.rounds;
         mtp.round_ms += result.round_ms;
         mtp.verify_chunks += result.verify_chunks;
         mtp.draft_forwards += result.draft_forwards;
-        if (result.draft_forwards > mtp.max_draft_forwards_per_round)
-            mtp.max_draft_forwards_per_round = result.draft_forwards;
-        if (result.verify_chunks > mtp.max_verify_chunks_per_round)
-            mtp.max_verify_chunks_per_round = result.verify_chunks;
+        const uint32_t forwards = result.rounds > 1u
+            ? result.draft_forwards / result.rounds : result.draft_forwards;
+        const uint32_t verifies = result.rounds > 1u ? 1u : result.verify_chunks;
+        mtp.max_draft_forwards_per_round = std::max(mtp.max_draft_forwards_per_round, forwards);
+        mtp.max_verify_chunks_per_round = std::max(mtp.max_verify_chunks_per_round, verifies);
         if (static_cast<uint32_t>(slots.size()) > mtp.max_active_requests)
             mtp.max_active_requests = static_cast<uint32_t>(slots.size());
         std::vector<bool> finished(slots.size(), false);
@@ -2085,7 +2526,7 @@ struct ServeController::Impl {
             if (shelf::runtime::ja_langmix_guard_enabled()) {
                 request.base_sampling.langmix_guard_flags = request.langmix.active_flags();
             }
-            const runtime::SamplingConfig next_sampling =
+            const scheduling::SamplingConfig next_sampling =
                 request.post_thinking.resolve(request.base_sampling);
             mtp.batch.drafters[request.drafter_slot]->sampling = next_sampling;
             request.stochastic = next_sampling.temperature != 0.0f;
@@ -2096,7 +2537,7 @@ struct ServeController::Impl {
             log_decode_interval(request.external_id, request.timing, request.generated);
             const bool length_done = request.generated >= request.max_new_tokens;
             const bool stop = !request.ignore_eos && shelf::scheduling::is_stop_token(
-                state.model().hybrid_config().stop_tokens, request.pending_token);
+                state.model().runtime_info().stop_tokens, request.pending_token);
             finished[j] = stop || length_done;
             reasons[j] = stop ? "stop" : "length";
         }
@@ -2165,7 +2606,7 @@ struct ServeController::Impl {
             return outcome;
         }
         const shelf::Status post_thinking_status =
-            runtime::validate_post_thinking_sampling(request.post_thinking, state.executor().model.geometry.vocab_size);
+            scheduling::validate_post_thinking_sampling(request.post_thinking, state.executor().model.geometry.vocab_size);
         if (!post_thinking_status.ok()) {
             outcome.code = "invalid_argument";
             outcome.message = post_thinking_status.message();
@@ -2183,6 +2624,46 @@ struct ServeController::Impl {
         auto sequence = std::make_unique<shelf::state::PagedSequenceState>(
             sequence_result.release());
         auto* tp = state.tp_coordinator_;
+        const bool is_multimodal = !request.mm_payload_path.empty();
+        std::unique_ptr<MmPrefillPayload> mm_payload;
+        if (is_multimodal) {
+            if (!vision_supported()) {
+                outcome.code = "invalid_argument";
+                outcome.message = "multimodal image requests are not supported in this configuration";
+                (void)shelf::state::release_paged_sequence_state(*sequence, state.stream());
+                return outcome;
+            }
+            mm_payload = std::make_unique<MmPrefillPayload>();
+            MmPayloadExpectation expect{};
+            expect.seq_len = static_cast<uint32_t>(request.input_ids.size());
+            expect.hidden_size = state.executor().model.geometry.hidden_size;
+            expect.allow_v2 = (!state.config_.vision_cpu && state.vision_encoder_ != nullptr);
+            expect.max_mrope_section_sum = state.executor().config.rope.rotary_dim / 2u;
+            if (state.vision_encoder_ != nullptr) {
+                expect.expected_patch_dim = state.vision_encoder_->patch_dim();
+                expect.expected_spatial_merge_size = state.vision_encoder_->spatial_merge_size();
+                expect.expected_out_hidden_size = state.vision_encoder_->out_hidden_size();
+            }
+            std::string mm_err;
+            if (!load_mm_payload_host(
+                    request.mm_payload_path, expect, mm_payload->host, mm_err)) {
+                outcome.code = "invalid_argument";
+                outcome.message = mm_err;
+                (void)shelf::state::release_paged_sequence_state(*sequence, state.stream());
+                return outcome;
+            }
+            const auto& positions = mm_payload->host.pos_3d;
+            const int64_t next_position = static_cast<int64_t>(*std::max_element(
+                positions.begin(), positions.end())) + 1;
+            if (next_position != static_cast<int64_t>(request.input_ids.size()) + request.mrope_delta) {
+                outcome.code = "invalid_argument";
+                outcome.message = "mrope_delta does not match mm_payload positions";
+                (void)shelf::state::release_paged_sequence_state(*sequence, state.stream());
+                return outcome;
+            }
+            sequence->mrope_delta = request.mrope_delta;
+            sequence->has_multimodal = true;
+        }
         if (tp != nullptr) {
             const shelf::Status mirror = tp->on_sequence_created(*sequence);
             if (!mirror.ok()) {
@@ -2197,14 +2678,14 @@ struct ServeController::Impl {
         uint32_t junction_position = 0u;
         shelf::runtime::mtp::MtpDraftSnapshot restored_snapshot;
         bool has_snapshot = false;
-        if (state.prefix_cache_.has_value()) {
+        if (state.prefix_cache_.has_value() && !is_multimodal) {
             auto* cache = &state.prefix_cache_.value();
             std::vector<uint32_t> prefix(request.input_ids.size());
             for (std::size_t i = 0u; i < request.input_ids.size(); ++i)
                 prefix[i] = static_cast<uint32_t>(request.input_ids[i]);
             const runtime::PrefixHit hit =
                 cache->lookup(prefix, static_cast<uint32_t>(prefix.size()) - 1u);
-            if (std::getenv("SHELF_PFXDBG") != nullptr) {
+            if (false) {
                 std::fprintf(stderr,
                              "PFXDBG mtp lookup hit=%d state=%u in=%zu snapshots=%zu\n",
                              static_cast<int>(hit.hit()), hit.state_position, prefix.size(),
@@ -2294,16 +2775,16 @@ struct ServeController::Impl {
                 (void)shelf::state::release_paged_sequence_state(*sequence, state.stream());
                 return outcome;
             }
-            if (std::getenv("SHELF_PFXDBG") != nullptr) {
+            if (false) {
                 std::fprintf(stderr,
-                             "PFXDBG mtp restored prefix=%u target=%u mtp=%u last=%u\n",
+                             "PFXDBG mtp restored prefix=%u target=%u mtp=%u last=%u tier=%u\n",
                              restored_tokens, sequence->position, drafter.sequence->position,
-                             drafter.last_position);
+                             drafter.last_position, static_cast<unsigned>(restore_tier));
             }
         }
         mtp.free_slots.pop_back();
-        runtime::SamplingConfig base_sampling = request.sampling;
-        runtime::PostThinkingSamplingState post_thinking;
+        scheduling::SamplingConfig base_sampling = request.sampling;
+        scheduling::PostThinkingSamplingState post_thinking;
         post_thinking.reset_for_prompt(
             request.post_thinking, request.input_ids.data(), request.input_ids.size());
         runtime::JaLangMixRequestState langmix;
@@ -2311,11 +2792,23 @@ struct ServeController::Impl {
             langmix.reset_for_prompt(request.input_ids, request.thinking.close_token);
             base_sampling.langmix_guard_flags = langmix.active_flags();
         }
-        runtime::SamplingConfig prefill_sampling = post_thinking.resolve(base_sampling);
+        scheduling::SamplingConfig prefill_sampling = post_thinking.resolve(base_sampling);
         drafter.sampling = prefill_sampling;
+        if (drafter.sequence != nullptr) {
+            drafter.sequence->mrope_delta = request.mrope_delta;
+            drafter.sequence->has_multimodal = is_multimodal;
+        }
+        if (is_multimodal) {
+            for (auto& peer : drafter.peers) {
+                if (peer.sequence == nullptr) continue;
+                peer.sequence->mrope_delta = request.mrope_delta;
+                peer.sequence->has_multimodal = true;
+            }
+        }
         auto pending = std::make_unique<MtpPendingPrefill>();
         pending->external_id = external_request_id;
         pending->sequence = std::move(sequence);
+        pending->mm_payload = std::move(mm_payload);
         pending->drafter_slot = slot;
         pending->max_new_tokens = request.max_new_tokens;
         pending->restored_tokens = restored_tokens;
@@ -2330,7 +2823,7 @@ struct ServeController::Impl {
         pending->post_thinking = post_thinking;
         pending->langmix = std::move(langmix);
         pending->log.external_id = external_request_id;
-        if (state.prefix_cache_.has_value()) {
+        if (state.prefix_cache_.has_value() && !is_multimodal) {
             const uint32_t prompt_len = static_cast<uint32_t>(request.input_ids.size());
             const uint32_t page_tokens = state.config_.page_tokens;
             pending->save_interval = state.config_.prefix_cache_save_interval;
@@ -2362,15 +2855,81 @@ struct ServeController::Impl {
         return outcome;
     }
 
+    bool vision_supported() const noexcept {
+        const uint32_t tp_size = state.tp_coordinator_ != nullptr
+            ? static_cast<uint32_t>(state.tp_coordinator_->tp_size())
+            : state.config_.tp;
+        if (tp_size != 1u && tp_size != 2u && tp_size != 4u) {
+            return false;
+        }
+        if (mtp.enabled) {
+            if (config.dflash_enabled) {
+                return false;
+            }
+        } else {
+            // Non-MTP ContinuousBatcher path supports TP=1 1D-RoPE vision models
+            // (e.g. MuseGlimmer 1.5), both AR and DFlash2.
+            if (tp_size != 1u || state.vision_uses_mrope_) {
+                return false;
+            }
+        }
+        if (state.config_.vision_cpu) {
+            if (!state.vision_available_) return false;
+        } else if (state.vision_encoder_ == nullptr) {
+            return false;
+        }
+        const auto km = shelf::execution::read_kernel_mode();
+        if (!km.ok() || km.value() != shelf::execution::KernelMode::Auto) {
+            return false;
+        }
+        return true;
+    }
+
+    bool vision_gpu_active() const noexcept {
+        return vision_supported() && !state.config_.vision_cpu && state.vision_encoder_ != nullptr;
+    }
+
     shelf::Result<ServeAdmitResult> admit(const ServeRequestSpec& request,
                                            const ServePrefillHooks& hooks,
                                            std::vector<ServeEvent>& events) {
         ServeAdmitResult outcome;
+        const uint32_t vision_tp_size = state.tp_coordinator_ != nullptr
+            ? static_cast<uint32_t>(state.tp_coordinator_->tp_size())
+            : state.config_.tp;
         if (request.prefix_cache_save_hint != 0u &&
             request.prefix_cache_save_hint >= request.input_ids.size()) {
             outcome.code = "invalid_argument";
             outcome.message = "prefix_cache_save_hint must be below the input length";
             return outcome;
+        }
+        if (request.mm_payload_path.empty() && request.mrope_delta != 0) {
+            outcome.code = "invalid_argument";
+            outcome.message = "mrope_delta requires mm_payload_path";
+            return outcome;
+        }
+        if (!request.mm_payload_path.empty()) {
+            if (request.grammar) {
+                outcome.code = "invalid_argument";
+                outcome.message = "multimodal image requests do not support grammar";
+                return outcome;
+            }
+            if (!vision_supported()) {
+                outcome.code = "invalid_argument";
+                if (vision_tp_size != 1u && vision_tp_size != 2u && vision_tp_size != 4u) {
+                    outcome.message = "multimodal image requests require TP=1, TP=2, or TP=4 serve mode";
+                } else if (mtp.enabled && config.dflash_enabled) {
+                    outcome.message = "multimodal image requests are not supported with MTP+DFlash2";
+                } else if (!mtp.enabled && state.vision_uses_mrope_) {
+                    outcome.message = "M-RoPE multimodal image requests require MTP serve mode";
+                } else if (!mtp.enabled && vision_tp_size != 1u) {
+                    outcome.message = "non-MTP multimodal image requests require TP=1 serve mode";
+                } else if (state.config_.vision_cpu ? !state.vision_available_ : (state.vision_encoder_ == nullptr)) {
+                    outcome.message = "multimodal image requests require --vision and a model with vision weights";
+                } else {
+                    outcome.message = "multimodal image requests require optimized kernel dispatch";
+                }
+                return outcome;
+            }
         }
         if (mtp.enabled && !request.grammar) {
             return mtp_admit(request, hooks, events);
@@ -2403,7 +2962,7 @@ struct ServeController::Impl {
             return outcome;
         }
         const shelf::Status post_thinking_status =
-            runtime::validate_post_thinking_sampling(request.post_thinking, state.executor().model.geometry.vocab_size);
+            scheduling::validate_post_thinking_sampling(request.post_thinking, state.executor().model.geometry.vocab_size);
         if (!post_thinking_status.ok()) {
             outcome.code = "invalid_argument";
             outcome.message = post_thinking_status.message();
@@ -2434,6 +2993,56 @@ struct ServeController::Impl {
             }
         }
 
+        std::shared_ptr<runtime::MultimodalPrefillState> batch_mm;
+        if (!request.mm_payload_path.empty()) {
+            if (!state.vision_uses_mrope_ && request.mrope_delta != 0) {
+                outcome.code = "invalid_argument";
+                outcome.message = "non-M-RoPE multimodal image requests require mrope_delta=0";
+                return outcome;
+            }
+            MmPayloadExpectation expect{};
+            expect.seq_len = static_cast<uint32_t>(request.input_ids.size());
+            expect.hidden_size = state.executor().model.geometry.hidden_size;
+            expect.allow_v2 = (!state.config_.vision_cpu && state.vision_encoder_ != nullptr);
+            expect.max_mrope_section_sum =
+                std::max<uint32_t>(1u, state.executor().config.rope.rotary_dim / 2u);
+            if (state.vision_encoder_ != nullptr) {
+                expect.expected_patch_dim = state.vision_encoder_->patch_dim();
+                expect.expected_spatial_merge_size = state.vision_encoder_->spatial_merge_size();
+                expect.expected_out_hidden_size = state.vision_encoder_->out_hidden_size();
+            }
+            MmPayloadHostData hpl;
+            std::string mm_err;
+            if (!load_mm_payload_host(request.mm_payload_path, expect, hpl, mm_err)) {
+                outcome.code = "invalid_argument";
+                outcome.message = mm_err;
+                return outcome;
+            }
+            const auto& positions = hpl.pos_3d;
+            const int64_t next_position = static_cast<int64_t>(*std::max_element(
+                positions.begin(), positions.end())) + 1;
+            if (next_position != static_cast<int64_t>(request.input_ids.size()) + request.mrope_delta) {
+                outcome.code = "invalid_argument";
+                outcome.message = "mrope_delta does not match mm_payload positions";
+                return outcome;
+            }
+            batch_mm = std::make_shared<runtime::MultimodalPrefillState>();
+            batch_mm->embed_positions = std::move(hpl.embed_positions);
+            batch_mm->embeds_bf16 = std::move(hpl.embeds_bf16);
+            batch_mm->grid_thw = std::move(hpl.grid_thw);
+            batch_mm->pixel_values_bf16 = std::move(hpl.pixel_values_bf16);
+            batch_mm->num_embeds = hpl.num_embeds;
+            batch_mm->hidden_size = hpl.hidden_size;
+            batch_mm->num_images = hpl.num_images;
+            batch_mm->num_patches = hpl.num_patches;
+            batch_mm->patch_dim = hpl.patch_dim;
+            batch_mm->needs_gpu_encode = hpl.needs_gpu_encode;
+            batch_mm->uses_mrope = state.vision_uses_mrope_;
+            batch_mm->mrope_section[0] = hpl.mrope_section[0];
+            batch_mm->mrope_section[1] = hpl.mrope_section[1];
+            batch_mm->mrope_section[2] = hpl.mrope_section[2];
+        }
+
         shelf::Result<uint64_t> submit_result = request.grammar
             ? (config.dflash_enabled
                    ? session.submit_structured_dflash(request.input_ids,
@@ -2452,6 +3061,17 @@ struct ServeController::Impl {
             return outcome;
         }
         generation.internal_request_id = submit_result.release();
+        if (batch_mm != nullptr) {
+            const shelf::Status mm_status = session.set_multimodal_prefill(
+                generation.internal_request_id, std::move(batch_mm), request.mrope_delta);
+            if (!mm_status.ok()) {
+                (void)session.cancel(generation.internal_request_id);
+                (void)session.retire(generation.internal_request_id);
+                outcome.code = "internal";
+                outcome.message = mm_status.message();
+                return outcome;
+            }
+        }
         if (request.ignore_eos) {
             const shelf::Status ignore_eos_status =
                 session.set_ignore_eos(generation.internal_request_id, true);
@@ -2537,13 +3157,16 @@ struct ServeController::Impl {
 ServeController::~ServeController() {
     if (impl_ == nullptr) return;
     Impl& self = *impl_;
-    const auto stopped = self.state.executor().release_resident_decode();
+    const auto paused = self.mtp.batch.pause_batch();
+    const auto released = self.state.executor().release_resident_decode();
+    const auto& stopped = paused.ok() ? released : paused;
     if (!stopped.ok()) {
         std::fprintf(stderr, "resident decode shutdown failed: %s\n", stopped.message().c_str());
         (void)impl_.release();
         return;
     }
-    if (!self.mtp.quarantined.empty()) self.mtp.active = std::move(self.mtp.quarantined);
+    for (auto& req : self.mtp.quarantined) self.mtp.active.push_back(std::move(req));
+    self.mtp.quarantined.clear();
     if (!self.inflight.empty()) {
         const auto st = self.session.cancel_all();
         if (!st.ok()) std::fprintf(stderr, "cancel_all failed: %s\n", st.message().c_str());
@@ -2630,10 +3253,15 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
 
     const auto* tp_rank0_model =
         tp != nullptr && tp->tp_size() > 0 ? tp->rank(0).rank_model() : nullptr;
+    const bool lm_head_has_partition =
+        tp_rank0_model != nullptr && tp_rank0_model->lm_head() != nullptr &&
+        tp_rank0_model->lm_head()->partition.has_value();
+    const bool lm_head_replicated =
+        tp_rank0_model != nullptr &&
+        tp_rank0_model->replicated_lm_head() != nullptr &&
+        tp_rank0_model->replicated_embed_tokens() != nullptr;
     const bool target_lm_head_sharded =
-        self.state.config_.tp > 1 ||
-        (tp_rank0_model != nullptr && tp_rank0_model->lm_head() != nullptr &&
-         tp_rank0_model->lm_head()->partition.has_value());
+        lm_head_has_partition || (self.state.config_.tp > 1 && !lm_head_replicated);
     const shelf::weights::MatrixWeight* private_lm_head = nullptr;
     const shelf::weights::MatrixWeight* private_embed = nullptr;
     if (target_lm_head_sharded && tp != nullptr && tp->tp_size() > 0) {
@@ -2667,7 +3295,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
         if (!weights_result.ok()) return weights_result.status();
         self.dflash_weights = weights_result.release();
 
-        const auto& text_config = self.state.model().hybrid_config();
+        const auto& rt_info = self.state.model().runtime_info();
         const uint32_t batch_max_rows = runtime::dflash2_batch_max_rows(
             config.dflash_config.block_size, config.dflash_drafts,
             self.state.config_.dflash2_sessions(),
@@ -2702,12 +3330,9 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
                 proposal_config.top_k = static_cast<uint32_t>(config.dflash_config.selector_top_k);
                 proposal_config.hidden_stride =
                     static_cast<uint32_t>(config.dflash_config.hidden_size);
-                const char* df_coarse_tp = std::getenv("SHELF_DFLASH2_COARSE_HEAD");
                 proposal_config.max_rows = std::max<uint32_t>(
                     static_cast<uint32_t>(config.dflash_config.block_size), batch_max_rows);
-                proposal_config.enable_coarse_head =
-                    !self.state.config_.require_exact_logits &&
-                    (df_coarse_tp == nullptr || std::strcmp(df_coarse_tp, "0") != 0);
+                proposal_config.enable_coarse_head = !self.state.config_.require_exact_logits;
                 auto proposal_result =
                     runtime::dflash2::DFlash2TpProposal::create(proposal_config);
                 if (!proposal_result.ok()) return proposal_result.status();
@@ -2755,9 +3380,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             }
         }
         runtime::dflash2::DFlash2ExecutorConfig draft_config;
-        const char* df_coarse = std::getenv("SHELF_DFLASH2_COARSE_HEAD");
-        if (!self.state.config_.require_exact_logits && !target_lm_head_sharded &&
-            (df_coarse == nullptr || std::strcmp(df_coarse, "0") != 0)) {
+        if (!self.state.config_.require_exact_logits && !target_lm_head_sharded) {
             draft_config.coarse_head_bytes = self.state.config_.dflash2_coarse_bytes;
             const auto& target_exec = self.state.executor();
             if (target_exec.head_screen_source != nullptr &&
@@ -2797,6 +3420,10 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
                 : (target_lm_head_sharded ? private_lm_head
                                           : &self.state.model().lm_head());
         draft_config.target_embed_tokens = draft_embed;
+        draft_config.target_output_multiplier =
+            self.state.model().capabilities().output_multiplier;
+        draft_config.target_final_logit_softcapping =
+            self.state.model().capabilities().final_logit_softcapping;
         auto draft_result = runtime::dflash2::create_dflash2_executor(
             config.dflash_config, self.dflash_weights, self.state.arena(), draft_config);
         if (!draft_result.ok()) return draft_result.status();
@@ -2827,7 +3454,7 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             runtime::DFlash2SpecDecoderConfig session_config;
             session_config.num_drafts = config.dflash_drafts;
             session_config.tree_budget = self.state.config_.dflash2_tree_budget;
-            session_config.eos_tokens = text_config.stop_tokens;
+            session_config.eos_tokens = rt_info.stop_tokens;
             auto sessions_result = runtime::DFlash2SessionPool::create(
                 self.state.executor(), &self.dflash_executor, self.state.gdn_pool(),
                 self.state.arena(), session_config, self.state.config_.dflash2_sessions(),
@@ -2873,10 +3500,12 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
                        ? (self.state.config_.resolved.mtp_drafts == 0u
                               ? 4u : self.state.config_.resolved.mtp_drafts)
                        : self.state.config_.mtp_drafts);
+        self.mtp.c1_auto_candidate =
+            config.mtp_drafts == 0u && self.state.config_.mtp_c1_auto_candidate();
         shelf::runtime::mtp::MtpDrafterConfig mtp_config;
         mtp_config.require_exact_logits = self.state.config_.require_exact_logits;
         mtp_config.num_drafts = self.mtp.drafts;
-        mtp_config.copy_drafts = self.state.config_.hybrid_copy_drafts();
+        mtp_config.copy_drafts = self.state.config_.mtp_verify_extra_drafts();
         mtp_config.window_tokens = static_cast<uint32_t>(self.state.config_.mtp_window);
         mtp_config.sink_tokens = static_cast<uint32_t>(self.state.config_.mtp_sink);
         mtp_config.max_seq_len = self.state.config_.max_seq_len;
@@ -2957,9 +3586,8 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
         }
         const uint32_t executor_verify_budget = self.state.executor().verify_batch_row_budget();
         const bool serial_verify = self.mtp.batch.drafters.front()->serial_verify;
-        self.mtp.wide_verify =
-            self.state.config_.tp == 1u && self.state.config_.expert_parallel == 1u &&
-            self.state.config_.pipeline_parallel == 1u && !serial_verify &&
+        const bool wide_verify =
+            self.state.config_.tp == 1u && !serial_verify &&
             executor_verify_budget >= 64u;
         self.mtp.spec_verify_budget = config.spec_verify_budget != 0u
             ? config.spec_verify_budget
@@ -2973,21 +3601,14 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
             budget_hook != nullptr && !self.state.executor().cpu_moe &&
             self.state.executor().value_trace == nullptr;
         const uint32_t model_verify_budget =
-            self.mtp.wide_verify
+            wide_verify
                 ? executor_verify_budget
                 : (budget_hook_eligible
                        ? budget_hook(self.state.executor().host_model_state.kv_dtype)
                        : 0u);
         self.mtp.auto_verify_budget = runtime::default_mtp_auto_verify_budget(
-            model_verify_budget, self.state.config_.tp, self.state.config_.expert_parallel,
-            self.state.config_.pipeline_parallel, serial_verify);
+            model_verify_budget, self.state.config_.tp, serial_verify);
         self.mtp.batch.verify_row_budget = self.mtp_effective_verify_budget();
-        self.mtp.multi_rank_async =
-            !self.mtp.wide_verify && !self.mtp.batch.drafters.front()->serial_verify &&
-            self.mtp.batch.rank_workers != nullptr;
-        self.mtp.async_verify = drafter_input.async_verify;
-        self.mtp.world_size = static_cast<uint32_t>(
-            std::max<std::size_t>(1u, self.state.config_.devices.size()));
         for (uint32_t i = 0u; i < max_slots; ++i) {
             self.mtp.free_slots.push_back(max_slots - 1u - i);
         }
@@ -3001,7 +3622,29 @@ Result<std::unique_ptr<ServeController>> ServeController::create(
 }
 
 bool ServeController::mtp_enabled() const noexcept { return impl_->mtp.enabled; }
+uint32_t ServeController::mtp_drafts() const noexcept {
+    return impl_->mtp.enabled ? impl_->mtp.drafts : 0u;
+}
+uint32_t ServeController::mtp_c1_auto_drafts() const noexcept {
+    if (!impl_->mtp.enabled || !impl_->mtp.c1_auto_candidate ||
+        impl_->state.executor().mcu_mtp_runtime == nullptr) {
+        return 0u;
+    }
+    const uint32_t eff_budget = impl_->mtp_effective_verify_budget();
+    const auto policy = shelf::runtime::gpu_mcu::resolve_mcu_mtp_c1_auto_policy(
+        impl_->mtp.drafts, false, serve_mcu_mtp_mode(),
+        shelf::runtime::gpu_mcu::read_mcu_mtp_dyn_k_env(), eff_budget);
+    return policy.dyn_k ? policy.drafts : 0u;
+}
+bool ServeController::mtp_c1_dyn_k_active() const noexcept {
+    return mtp_c1_auto_drafts() > 0u;
+}
 bool ServeController::dflash_enabled() const noexcept { return impl_->config.dflash_enabled; }
+uint32_t ServeController::dflash_drafts() const noexcept {
+    return impl_->config.dflash_enabled ? impl_->config.dflash_drafts : 0u;
+}
+bool ServeController::vision_supported() const noexcept { return impl_->vision_supported(); }
+bool ServeController::vision_gpu_active() const noexcept { return impl_->vision_gpu_active(); }
 bool ServeController::has_inflight() const noexcept { return !impl_->inflight.empty(); }
 bool ServeController::has_mtp_active() const noexcept {
     return !impl_->mtp.active.empty() || !impl_->mtp.pending_prefill.empty();
@@ -3030,7 +3673,7 @@ bool ServeController::is_recent_terminal(int64_t request_id) const noexcept {
 bool ServeController::exit_requested() const noexcept { return impl_->exit_requested; }
 uint32_t ServeController::max_inflight() const noexcept { return impl_->max_inflight; }
 uint32_t ServeController::vocab_size() const noexcept {
-    return static_cast<uint32_t>(impl_->state.model().hybrid_config().vocab_size);
+    return impl_->state.model().runtime_info().vocab_size;
 }
 
 Result<ServeAdmitResult> ServeController::admit(const ServeRequestSpec& request,
@@ -3058,6 +3701,7 @@ Result<ServeAdmitResult> ServeController::admit(const ServeRequestSpec& request,
             return Status::invalid_state("MCU MTP shutdown failed", __FILE__, __LINE__);
         }
     }
+    if (const auto st = impl_->mtp.batch.pause_batch(); !impl_->check_mcu_stop(st, events)) return st;
     return impl_->admit(request, hooks, events);
 }
 
@@ -3091,6 +3735,7 @@ bool ServeController::cancel(int64_t external_request_id,
     if (impl_->mtp.enabled) {
         for (std::size_t i = 0u; i < impl_->mtp.active.size(); ++i) {
             if (impl_->mtp.active[i]->external_id != external_request_id) continue;
+            if (!impl_->check_mcu_stop(impl_->mtp.batch.pause_batch(), events)) return true;
             if (impl_->mtp.active.size() == 1u && !impl_->stop_mcu_mtp(events)) return true;
             impl_->mtp_emit_done(events, *impl_->mtp.active[i], "cancelled");
             impl_->mtp_release(impl_->mtp, i);
@@ -3245,7 +3890,7 @@ ServeStats ServeController::stats() const {
         out.evictions = prefix_stats.entries_evicted;
         out.pruned = prefix_stats.entries_pruned;
     }
-    const runtime::KVCapacitySnapshot snapshot = impl_->session.kv_capacity_snapshot();
+    const scheduling::KVCapacitySnapshot snapshot = impl_->session.kv_capacity_snapshot();
     out.total_pages = snapshot.total_pages;
     out.used_pages = snapshot.physical_used_pages;
     out.free_pages = snapshot.physical_free_pages;
@@ -3269,6 +3914,9 @@ ServeSpecStats ServeController::spec_stats() const noexcept {
         out.serve_mcu_mtp_rounds = impl_->mtp.mcu_auto_rounds;
         out.serve_mcu_mtp_tokens = impl_->mtp.mcu_auto_tokens;
         out.serve_mcu_mtp_verify_rounds = impl_->mtp.mcu_verify_rounds;
+        out.serve_mcu_ngram_replace_hits = impl_->mtp.mcu_ngram_replace_hits;
+        out.serve_mcu_ngram_extend_hits = impl_->mtp.mcu_ngram_extend_hits;
+        out.serve_mcu_ngram_full_skip_hits = impl_->mtp.mcu_ngram_full_skip_hits;
         return out;
     }
     if (impl_->config.dflash_enabled) {
@@ -3289,18 +3937,18 @@ void ServeController::write_final_stats() {
          impl_->mtp.mcu_auto_rounds > 0u || impl_->mtp.mcu_verify_rounds > 0u)) {
         fprintf(stderr,
                 "SERVE_MCU_MTP serve_mcu_mtp_rounds=%llu serve_mcu_mtp_tokens=%llu "
-                "serve_mcu_mtp_verify_rounds=%llu\n",
+                "serve_mcu_mtp_verify_rounds=%llu serve_mcu_ngram_replace=%llu "
+                "serve_mcu_ngram_extend=%llu serve_mcu_ngram_full_skip=%llu\n",
                 static_cast<unsigned long long>(impl_->mtp.mcu_auto_rounds),
                 static_cast<unsigned long long>(impl_->mtp.mcu_auto_tokens),
-                static_cast<unsigned long long>(impl_->mtp.mcu_verify_rounds));
+                static_cast<unsigned long long>(impl_->mtp.mcu_verify_rounds),
+                static_cast<unsigned long long>(impl_->mtp.mcu_ngram_replace_hits),
+                static_cast<unsigned long long>(impl_->mtp.mcu_ngram_extend_hits),
+                static_cast<unsigned long long>(impl_->mtp.mcu_ngram_full_skip_hits));
         fflush(stderr);
     }
-    const char* serve_stats_env = std::getenv("SHELF_DFLASH2_SERVE_STATS");
     const bool show_ngram =
-        impl_->state.config_.ngram.enabled &&
-        (impl_->state.config_.ngram.stats ||
-         (serve_stats_env != nullptr && serve_stats_env[0] != '\0' &&
-          serve_stats_env[0] != '0'));
+        impl_->state.config_.ngram.enabled && impl_->state.config_.ngram.stats;
     if (show_ngram) {
         runtime::OnlineNgramStats ng = impl_->mtp.enabled
             ? impl_->mtp.completed_ngram_stats
@@ -3325,10 +3973,7 @@ void ServeController::write_final_stats() {
         fprintf(stderr, "NGRAM_CPU_US_PER_ROUND=%.3f\n", ng.cpu_us_per_round());
         fflush(stderr);
     }
-    if (!impl_->config.dflash_enabled ||
-        !(impl_->config.dflash_adaptive ||
-          (serve_stats_env != nullptr && serve_stats_env[0] != '\0' &&
-           serve_stats_env[0] != '0'))) {
+    if (!impl_->config.dflash_enabled || !impl_->config.dflash_adaptive) {
         return;
     }
     const auto& t = impl_->dflash_stats;

@@ -105,6 +105,9 @@ void test_pair_moe() {
     a.own = a.plain_out = own;
     a.my_recv = recv;
     a.peer_recv = send;
+    auto* abort_flag = alloc<uint32_t>(1u);
+    check(hipMemset(abort_flag, 0, sizeof(uint32_t)) == hipSuccess, "PairIntra clear abort");
+    a.aborted = abort_flag;
     a.my_flags = my_flags;
     a.peer_flags = peer_flags;
     a.moe_include_experts = true;
@@ -150,8 +153,146 @@ void test_pair_moe() {
     a.plain_out = own;
     a.moe_expert_rows = 0u;
     check(launch_tp2_intra_ar_bf16(a, nullptr) == hipErrorInvalidValue, "PairIntra missing expert rows");
-    for (void* p : std::vector<void*>{own, recv, send, my_flags, peer_flags, e, s, g, w, slots})
+    for (void* p : std::vector<void*>{own, recv, send, my_flags, peer_flags, abort_flag, e, s, g, w, slots})
         check(hipFree(p) == hipSuccess, "PairIntra free");
+}
+
+void test_pair_moe_wide_topk(uint32_t top_k) {
+    using namespace shelf::kernel;
+    constexpr uint32_t rows = 130u, width = 64u, stride = 64u, erows = 96u;
+    constexpr uint32_t flags = 6u * kTp4TwoShotMaxTiles * kTp4TwoShotFlagStride;
+    std::vector<shelf::bf16_t> local(rows * stride, to_bf16(0.f));
+    std::vector<shelf::bf16_t> expert(erows * stride), shared(rows * stride);
+    std::vector<shelf::bf16_t> remote(rows * width, to_bf16(0.25f));
+    std::vector<int32_t> map(rows * top_k, -1);
+    std::vector<float> weights(rows * top_k, 0.f), gates(rows, 0.f);
+    for (uint32_t r = 0; r < erows; ++r) {
+        for (uint32_t c = 0; c < width; ++c) {
+            expert[r * stride + c] =
+                to_bf16(static_cast<float>(static_cast<int>((r * 7u + c * 3u) % 29u) - 14) / 32.f);
+        }
+    }
+    for (uint32_t row = 0; row < rows; ++row) {
+        gates[row] = 0.f;
+        const float gate_s = 1.0f / (1.0f + std::exp(-gates[row]));
+        std::vector<std::pair<int32_t, float>> pairs;
+        for (uint32_t k = 0; k < top_k; ++k) {
+            int32_t er = -1;
+            if (k == 0u) er = -1;
+            else if (k + 1u == top_k) er = static_cast<int32_t>(erows + 2u);
+            else er = static_cast<int32_t>((row * 11u + k * 13u) % erows);
+            const float wt = static_cast<float>(k + 1u) / 16.f;
+            map[row * top_k + k] = er;
+            weights[row * top_k + k] = wt;
+            pairs.push_back({er, wt});
+        }
+        for (uint32_t i = 1u; i < top_k; ++i) {
+            const auto key = pairs[i];
+            int32_t j = static_cast<int32_t>(i) - 1;
+            while (j >= 0 && pairs[j].first > key.first) {
+                pairs[j + 1] = pairs[j];
+                --j;
+            }
+            pairs[j + 1] = key;
+        }
+        for (uint32_t c = 0; c < width; ++c) {
+            const float sv = static_cast<float>(static_cast<int>((row + c * 5u) % 19u) - 9) / 16.f;
+            shared[row * stride + c] = to_bf16(sv);
+            float acc = 0.f;
+            for (const auto& [er, wt] : pairs) {
+                if (er >= 0 && static_cast<uint32_t>(er) < erows) {
+                    acc = std::fma(wt, from_bf16(expert[static_cast<uint32_t>(er) * stride + c]), acc);
+                }
+            }
+            acc = std::fma(gate_s, from_bf16(shared[row * stride + c]), acc);
+            local[row * stride + c] = to_bf16(acc);
+        }
+    }
+    auto* own = alloc<shelf::bf16_t>(local.size());
+    auto* recv = alloc<shelf::bf16_t>(remote.size());
+    auto* send = alloc<shelf::bf16_t>(remote.size());
+    auto* my_flags = alloc<uint32_t>(flags);
+    auto* peer_flags = alloc<uint32_t>(flags);
+    auto* e = alloc<shelf::bf16_t>(expert.size());
+    auto* s = alloc<shelf::bf16_t>(shared.size());
+    auto* g = alloc<float>(rows);
+    auto* w = alloc<float>(weights.size());
+    auto* slots = alloc<int32_t>(map.size());
+    upload(recv, remote);
+    upload(e, expert);
+    upload(s, shared);
+    upload(g, gates);
+    upload(w, weights);
+    upload(slots, map);
+    Tp2IntraArArgs a{};
+    a.rows = rows;
+    a.hidden = width;
+    a.own_stride = stride;
+    a.own = a.plain_out = own;
+    a.my_recv = recv;
+    a.peer_recv = send;
+    auto* abort_flag = alloc<uint32_t>(1u);
+    check(hipMemset(abort_flag, 0, sizeof(uint32_t)) == hipSuccess, "PairIntra clear abort");
+    a.aborted = abort_flag;
+    a.my_flags = my_flags;
+    a.peer_flags = peer_flags;
+    a.has_moe_combine = true;
+    a.moe_include_experts = true;
+    a.moe_gate_sigmoid = true;
+    a.moe_top_k = top_k;
+    a.moe_expert_rows = erows;
+    a.moe_shared_row_stride = a.moe_expert_row_stride = stride;
+    a.moe_shared_gate_row_stride = 1u;
+    a.moe_expert_output = e;
+    a.moe_shared_output = s;
+    a.moe_shared_gate_weight = g;
+    a.moe_sel_weight = w;
+    a.moe_slot_row_of = slots;
+    a.self_rank = 0u;
+    a.parity = 0u;
+    a.seq = 1u;
+    upload(my_flags, std::vector<uint32_t>(flags, a.seq));
+    upload(own, std::vector<shelf::bf16_t>(local.size(), to_bf16(-8.f)));
+    upload(send, std::vector<shelf::bf16_t>(remote.size(), to_bf16(-8.f)));
+    a.moe_top_k = 0u;
+    check(launch_tp2_intra_ar_bf16(a, nullptr) == hipErrorInvalidValue, "PairIntra rejects zero top_k");
+    a.moe_top_k = top_k;
+    a.moe_expert_output = e + 1;
+    check(launch_tp2_intra_ar_bf16(a, nullptr) == hipErrorInvalidValue, "PairIntra rejects unaligned expert");
+    a.moe_expert_output = e;
+    a.moe_shared_row_stride = stride + 1u;
+    check(launch_tp2_intra_ar_bf16(a, nullptr) == hipErrorInvalidValue, "PairIntra rejects unaligned stride");
+    a.moe_shared_row_stride = stride;
+    check(launch_tp2_intra_ar_bf16(a, nullptr) == hipSuccess, "PairIntra wide top_k launch");
+    std::vector<shelf::bf16_t> got(local.size()), tx(remote.size());
+    download(got.data(), own, got.size());
+    download(tx.data(), send, tx.size());
+    bool ok = true;
+    for (uint32_t i = 0; i < local.size(); ++i) {
+        ok &= tx[i].data == local[i].data;
+        ok &= got[i].data == to_bf16(from_bf16(local[i]) + 0.25f).data;
+    }
+    check(ok, "PairIntra wide top_k loads and tail match reference bit for bit");
+    for (uint32_t r = 0; r < erows; ++r) {
+        expert[r * stride].data = 0x7fc0u;
+        expert[r * stride + 1u].data = 0x7f80u;
+        expert[r * stride + 2u].data = 0xff80u;
+    }
+    upload(e, expert);
+    ++a.seq;
+    upload(my_flags, std::vector<uint32_t>(flags, a.seq));
+    check(launch_tp2_intra_ar_bf16(a, nullptr) == hipSuccess, "PairIntra nonfinite launch");
+    download(got.data(), own, got.size());
+    download(tx.data(), send, tx.size());
+    for (uint32_t r = 0; r < rows; ++r) {
+        const auto i = r * stride;
+        for (const auto* p : {tx.data(), got.data()}) {
+            check(std::isnan(from_bf16(p[i])) && p[i + 1u].data == 0x7f80u &&
+                      p[i + 2u].data == 0xff80u, "PairIntra preserves NaN and signed infinities");
+        }
+    }
+    for (void* p : std::vector<void*>{own, recv, send, my_flags, peer_flags, abort_flag, e, s, g, w, slots})
+        check(hipFree(p) == hipSuccess, "PairIntra wide top_k free");
 }
 
 void test_pair_intra_hyper_apply_rmsnorm_bit_exact(uint32_t kRows, uint32_t kHidden) {
@@ -185,6 +326,8 @@ void test_pair_intra_hyper_apply_rmsnorm_bit_exact(uint32_t kRows, uint32_t kHid
     auto* d_norm_pair = alloc<shelf::bf16_t>(raw_h.size());
     auto* d_out_intra = alloc<shelf::bf16_t>(raw_h.size());
     auto* d_norm_intra = alloc<shelf::bf16_t>(raw_h.size());
+    auto* d_abort = alloc<uint32_t>(1u);
+    check(hipMemset(d_abort, 0, sizeof(uint32_t)) == hipSuccess, "PairIntra clear abort");
     auto* d_my_flags = alloc<uint32_t>(kFlags);
     auto* d_peer_flags = alloc<uint32_t>(kFlags);
     void** d_peers = alloc<void*>(1u);
@@ -237,6 +380,7 @@ void test_pair_intra_hyper_apply_rmsnorm_bit_exact(uint32_t kRows, uint32_t kHid
         ia.own = d_own;
         ia.my_recv = d_peer;
         ia.peer_recv = d_send;
+        ia.aborted = d_abort;
         ia.my_flags = d_my_flags;
         ia.peer_flags = d_peer_flags;
         ia.raw = d_raw;
@@ -275,7 +419,7 @@ void test_pair_intra_hyper_apply_rmsnorm_bit_exact(uint32_t kRows, uint32_t kHid
     }
     for (void* p : std::vector<void*>{d_own, d_peer, d_send, d_raw, d_inj, d_w, d_out_pair,
                                       d_norm_pair, d_out_intra, d_norm_intra, d_my_flags,
-                                      d_peer_flags, d_peers})
+                                      d_peer_flags, d_peers, d_abort})
         check(hipFree(p) == hipSuccess, "PairIntra HyperApplyRmsNorm free");
 }
 
@@ -800,6 +944,11 @@ void test_tp4_oneshot(std::uint32_t kRanks, std::uint32_t kRows) {
     args.moe_slot_row_of = d_slot_row;
     args.moe_shared_output = d_shared;
     args.moe_shared_gate_weight = d_gate;
+    check(shelf::kernel::launch_tp4_oneshot_ar_bf16(args, nullptr) == hipErrorInvalidValue,
+          "oneshot rejects missing abort watch");
+    auto* d_abort = alloc<uint32_t>(1u);
+    check(hipMemset(d_abort, 0, sizeof(uint32_t)) == hipSuccess, "oneshot clear abort");
+    args.aborted = d_abort;
     auto oversized = args;
     oversized.rows = 65u;
     check(shelf::kernel::launch_tp4_oneshot_ar_bf16(oversized, nullptr) == hipErrorInvalidValue,
@@ -915,6 +1064,7 @@ void test_tp4_oneshot(std::uint32_t kRanks, std::uint32_t kRows) {
     (void)hipFree(d_peer_inbox);
     (void)hipFree(d_my_flags);
     (void)hipFree(d_peer_flags);
+    (void)hipFree(d_abort);
     (void)hipFree(d_seq);
     (void)hipFree(d_expert);
     (void)hipFree(d_sel_w);
@@ -1085,6 +1235,7 @@ void test_quad_combine(std::uint32_t kRows, std::uint32_t kHidden) {
 
 int main() {
     test_pair_moe();
+    for (uint32_t top_k : {8u, 9u, 10u, 11u, 16u}) test_pair_moe_wide_topk(top_k);
     for (auto width : {8u, 512u, 1032u, 2560u, 4088u, 4096u, 4104u, 5120u})
         test_pair_intra_hyper_apply_rmsnorm_bit_exact(width == 2560u ? 129u : 16u, width);
     test_residual();

@@ -11,6 +11,9 @@ from ....util import cuda_sync_active
 from ....util.tensor import save_tensor_image
 from functools import lru_cache
 import threading
+from .cholesky_fp64 import block_ldl_fp64, damped_cholesky_fp64, solver_guard, synchronize_after_error
+from .scale_refit import refit_svh_from_regularized
+from .twosided import ldlq_twosided, prepare_twosided_output_factor
 
 # Constant
 had_k, had_n = 128, 128
@@ -104,6 +107,8 @@ def quantize_tiles(tiles, quant_args: dict):
     tiles = tiles.contiguous()
     assert tiles.shape[1] in (256, 160, 128)
     assert tiles.dtype == torch.float
+    if tiles.shape[0] == 0:
+        return torch.empty_like(tiles), torch.empty_like(tiles, dtype=torch.short)
 
     K = quant_args["K"]
     mcg = "mcg" in quant_args
@@ -200,6 +205,11 @@ def get_pinned(num_tiles: int):
     return pinned_tiles[:num_tiles, :], pinned_q_tiles[:num_tiles, :], pinned_q_idx[:num_tiles, :]
 
 
+def _drain_failed_devices(devices, error):
+    for device in devices:
+        synchronize_after_error(device, error)
+
+
 def quantize_tiles_multigpu(tiles, quant_args: dict):
     """
     Quantize tiles across multiple GPUs using pinned host memory for asynchronous fan-out/fan-in.
@@ -209,8 +219,18 @@ def quantize_tiles_multigpu(tiles, quant_args: dict):
     on the first device.
     """
     devices = quant_args["devices"]
+    if not devices:
+        raise ValueError("quantize_tiles_multigpu には少なくとも1つの device が必要です")
+    if tiles.shape[0] == 0:
+        return tiles[:0].to(devices[0]), tiles[:0].to(devices[0], dtype=torch.short)
     if len(devices) == 1:
-        return quantize_tiles(tiles, quant_args)
+        try:
+            return quantize_tiles(tiles, quant_args)
+        except BaseException as error:
+            _drain_failed_devices(devices, error)
+            raise
+    if getattr(torch.version, "hip", None) is not None:
+        return quantize_tiles_multigpu_sync(tiles, quant_args)
 
     # Get pinned buffers
     pin_tiles, pin_q_tiles, pin_q_idx = get_pinned(tiles.shape[0])
@@ -348,33 +368,65 @@ def quantize_tiles_multigpu_sync(tiles, quant_args: dict):
     back to the first device. It is easier to reason about than the pinned asynchronous path but offers less overlap.
     """
     devices = quant_args["devices"]
+    if not devices:
+        raise ValueError("quantize_tiles_multigpu_sync には少なくとも1つの device が必要です")
     if len(devices) == 1:
-        return quantize_tiles(tiles, quant_args)
+        try:
+            return quantize_tiles(tiles, quant_args)
+        except BaseException as error:
+            _drain_failed_devices(devices, error)
+            raise
+    if tiles.shape[0] == 0:
+        return tiles[:0].to(devices[0]), tiles[:0].to(devices[0], dtype=torch.short)
 
-    tiles = tiles.contiguous()
+    try:
+        tiles = tiles.contiguous()
+        ratios = quant_args.get("device_ratios")
+        if ratios is None:
+            ratios = [1] * len(devices)
+        if len(ratios) != len(devices) or any(not math.isfinite(r) or r < 0 for r in ratios):
+            raise ValueError("デバイスごとに非負の有限な重みが必要です")
+        total = sum(ratios)
+        if total <= 0 or not math.isfinite(total):
+            raise ValueError("デバイスの重みの合計が不正です")
+        boundaries = [0]
+        cumulative = 0
+        for ratio in ratios[:-1]:
+            cumulative += ratio
+            boundaries.append(round(tiles.shape[0] * (cumulative / total)))
+        boundaries.append(tiles.shape[0])
+        split_sizes = [end - start for start, end in zip(boundaries, boundaries[1:])]
+        split_tiles = torch.split(tiles, split_sizes)
+        tiles_per_device = [
+            (chunk.to(device) if chunk.shape[0] > 0 else None)
+            for chunk, device in zip(split_tiles, devices)
+        ]
+        for device in devices:
+            torch.cuda.synchronize(device)
 
-    split_sizes = [tiles.shape[0] // len(devices)] * len(devices)
-    split_sizes[-1] += tiles.shape[0] - sum(split_sizes)
-    split_tiles = torch.split(tiles, split_sizes)
-    tiles_per_device = [chunk.to(device) for chunk, device in zip(split_tiles, devices)]
-    torch.cuda.synchronize()
+        q_tiles_per_device = []
+        q_idx_per_device = []
+        for dev_tiles, device in zip(tiles_per_device, devices):
+            if dev_tiles is None:
+                continue
+            with torch.cuda.device(device), torch.cuda.stream(get_quant_stream(device)):
+                dev_q_tiles, dev_q_idx = quantize_tiles(dev_tiles, quant_args)
+                q_tiles_per_device.append(dev_q_tiles)
+                q_idx_per_device.append(dev_q_idx)
 
-    q_tiles_per_device = []
-    q_idx_per_device = []
-    for dev_tiles, device in zip(tiles_per_device, devices):
-        with torch.cuda.stream(get_quant_stream(device)):
-            dev_q_tiles, dev_q_idx = quantize_tiles(dev_tiles, quant_args)
-            q_tiles_per_device.append(dev_q_tiles)
-            q_idx_per_device.append(dev_q_idx)
+        for device in devices:
+            torch.cuda.synchronize(device)
 
-    for device in devices:
-        torch.cuda.synchronize(device)
-
-    q_tiles_per_device = [x.to(devices[0]) for x in q_tiles_per_device]
-    q_idx_per_device = [x.to(devices[0]) for x in q_idx_per_device]
-    quantized_tiles = torch.cat(q_tiles_per_device, dim = 0)
-    quantized_idx = torch.cat(q_idx_per_device, dim = 0)
-    return quantized_tiles, quantized_idx
+        q_tiles_per_device = [x.to(devices[0]) for x in q_tiles_per_device]
+        q_idx_per_device = [x.to(devices[0]) for x in q_idx_per_device]
+        if not q_tiles_per_device:
+            raise RuntimeError("マルチ GPU 量子化で空の出力スライスしか生成されませんでした")
+        quantized_tiles = torch.cat(q_tiles_per_device, dim = 0)
+        quantized_idx = torch.cat(q_idx_per_device, dim = 0)
+        return quantized_tiles, quantized_idx
+    except BaseException as error:
+        _drain_failed_devices(devices, error)
+        raise
 
 
 def preapply_had_l(x: torch.Tensor, had_dim):
@@ -450,12 +502,31 @@ def save_failed_cholesky(H: torch.Tensor, quant_args: dict, debug_info: dict | N
 
 def damped_cholesky(H, quant_args, debug_info):
     sigma = quant_args.get("sigma_reg", 0.025)
+    if quant_args.get("fp64_cholesky", True):
+        L64, H64, _ = damped_cholesky_fp64(
+            H,
+            sigma_reg=sigma,
+            max_retries=10,
+            max_cond_sqrt=quant_args.get("cholesky_max_cond_sqrt", 1e7),
+            already_damped=True,
+            on_first_failure=lambda _h: save_failed_cholesky(H, quant_args, debug_info),
+        )
+        H.copy_(H64.to(dtype=H.dtype))
+        return L64.to(dtype=H.dtype)
+    if not torch.isfinite(torch.stack(torch.aminmax(H))).all().item():
+        raise torch.linalg.LinAlgError("Hessian 行列に非有限値が含まれています")
     for attempt in range(11):
         try:
-            return torch.linalg.cholesky(H)
+            with solver_guard(H):
+                factor = torch.linalg.cholesky(H)
+            if not torch.isfinite(factor).all().item():
+                raise torch.linalg.LinAlgError("Cholesky 因子に非有限値が含まれています")
+            return factor
         except torch.linalg.LinAlgError:
             if attempt == 0:
                 mean = H.diagonal().mean() / (1 + sigma)
+                if mean <= 0:
+                    mean = max(abs(float(H.amin())), float(H.amax()), 1.0)
                 save_failed_cholesky(H, quant_args, debug_info)
             if attempt == 10:
                 raise
@@ -470,6 +541,41 @@ def block_ldl(H: torch.Tensor, b: int, quant_args: dict, verbose: bool, debug_in
     n, _ = H.shape
     assert (n % b == 0)
     m = n // b
+
+    if quant_args.get("fp64_cholesky", True):
+        sigma = quant_args.get("sigma_reg", 0.025)
+        max_cond_sqrt = quant_args.get("cholesky_max_cond_sqrt", 1e7)
+        try:
+            L, H_damped, _ = block_ldl_fp64(
+                H,
+                b=b,
+                sigma_reg=sigma,
+                max_retries=10,
+                max_cond_sqrt=max_cond_sqrt,
+                already_damped=True,
+                on_first_failure=lambda _h: save_failed_cholesky(H, quant_args, debug_info),
+            )
+            H_cpu = H_damped.cpu()
+            del H_damped
+        except RuntimeError as e:
+            if not isinstance(e, torch.OutOfMemoryError) and "out of memory" not in str(e).lower():
+                raise
+            print(f" !! Out of memory on {H.device}, trying CPU fallback")
+            free_mem()
+            H_in_cpu = H.cpu()
+            L_cpu, H_cpu, _ = block_ldl_fp64(
+                H_in_cpu,
+                b=b,
+                sigma_reg=sigma,
+                max_retries=10,
+                max_cond_sqrt=max_cond_sqrt,
+                already_damped=True,
+                on_first_failure=lambda _h: save_failed_cholesky(H_in_cpu, quant_args, debug_info),
+            )
+            H.copy_(L_cpu)
+            return H, H_cpu
+        H.copy_(L)
+        return H, H_cpu
 
     try:
         L = damped_cholesky(H, quant_args, debug_info)
@@ -492,7 +598,10 @@ def block_ldl(H: torch.Tensor, b: int, quant_args: dict, verbose: bool, debug_in
     # D = DL @ DL.transpose(1, 2)
 
     # Invert each diagonal block
-    DL = torch.linalg.inv(DL)
+    with solver_guard(DL):
+        DL = torch.linalg.inv(DL)
+    if not torch.isfinite(DL).all().item():
+        raise torch.linalg.LinAlgError("対角ブロックの逆行列に非有限値が含まれています")
 
     # Multiply each block's column with its inverse
     L = L.view(n, m, b)
@@ -864,6 +973,15 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
         if input_seed is None and "seed" in quant_args:
             input_seed = (quant_args["seed"] ^ 0x9E3779B97F4A7C15) % (1 << 64)
 
+        if H_data.get("finalized"):
+            return (
+                H_data["q_fallback"],
+                None if H_data["q_fallback"] else H_data.get("H"),
+                H_data.get("L"),
+                H_data["su"],
+                H_data["diag"],
+            )
+
         if H_data["H"].is_meta:
             H_data["L"] = None
             H_data["finalized"] = True
@@ -883,8 +1001,6 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
             del H_data["H_swap_device"]
 
         H = H_data["H"]
-        if H_data["finalized"]:
-            return H_data["q_fallback"], H, H_data["L"], H_data["su"], H_data["diag"]
 
         # Mean of samples summed up during forward pass
         # Switch to uncalibrated fallback if no input activations or diagonal is too small (few activations)
@@ -943,11 +1059,10 @@ def finalize_capture_H(H_data: dict, quant_args: dict, verbose: bool):
             dr = torch.arange(k)
             L[dr, dr] = 0
 
-        H_data["L"] = L.cpu() if L is not None else None
-
-        # H is no longer needed except to compute proxy error so move to CPU
-        H = H.cpu()
-        H_data["H"] = H
+        ephemeral = H_data.get("_ephemeral", False)
+        H = None if ephemeral and q_fallback else H.cpu()
+        H_data["H"] = None if ephemeral else H
+        H_data["L"] = None if ephemeral or L is None else L.cpu()
 
         H_data["finalized"] = True
         H_data["diag"] = diag
@@ -1326,6 +1441,17 @@ def regularize(
         if mse_scale is not None: print(f"     - sample mse: {mse_scale.item():.6f}")
         print(f"     - apply_out_scales: {str(apply_out_scales)}")
 
+    if not (torch.isfinite(weight).all().item() and torch.isfinite(su).all().item() and torch.isfinite(sv).all().item()):
+        _w_fin = bool(torch.isfinite(weight).all().item())
+        _su_fin = bool(torch.isfinite(su).all().item())
+        _sv_fin = bool(torch.isfinite(sv).all().item())
+        _ocs_fin = bool(torch.isfinite(out_channel_scales).all().item())
+        raise RuntimeError(
+            f"Non-finite tensor detected in regularize() key={quant_args.get('key')} dev={weight.device} shape={tuple(weight.shape)} "
+            f"out(w={_w_fin},su={_su_fin},sv={_sv_fin},ocs={_ocs_fin}) "
+            f"mean={mean} apply_out={apply_out_scales} shared_su={shared_su is not None} "
+            f"zeros={quant_args.get('zeros')} g_scale={g_scale}"
+        )
     return apply_out_scales, weight, g_scale, su, sv
 
 
@@ -1393,6 +1519,7 @@ def quantize_exl3(
         if H is not None and H.is_cuda:
             H = to_device(H, device)
         su = to_device(su, device)
+        sigma_u = su
         if H_diag is not None:
             H_diag = to_device(H_diag, device)
         sv = rotation_signs(n, device, quant_args.get("seed")).unsqueeze(0)
@@ -1446,12 +1573,40 @@ def quantize_exl3(
             weight_r = weight_r.cpu()
 
         # Quantize
+        H_out = quant_args.get("H_out")
         row_meta = {}
         if quant_args.get("rowblk_mixed") and n >= 512:
             weight_q, trellis, rates, offsets = quantize_row_blocks(weight_r, L, quant_args, device)
             row_meta = {"rowblk_rates": rates, "rowblk_word_offs": offsets}
             if q_fallback:
                 mse_err = (weight_q - weight_r).square().mean().item()
+        elif not q_fallback and H_out is not None:
+            L_out, damped_out, _ = prepare_twosided_output_factor(
+                H_out,
+                sv,
+                had_n=had_n,
+                block_size=16,
+                sigma_reg=quant_args.get("h_out_sigma_reg", quant_args.get("sigma_reg", 0.025)),
+                max_cond_sqrt=quant_args.get("cholesky_max_cond_sqrt", 1e7),
+            )
+            del damped_out
+            for dev in devices:
+                torch.cuda.synchronize(dev)
+            main_stream = get_quant_stream(devices[0])
+            with torch.cuda.stream(main_stream):
+                weight_q, encoded_q = ldlq_twosided(
+                    weight_r,
+                    L,
+                    L_out.to(device=L.device),
+                    lambda tiles: quantize_tiles_multigpu(tiles, quant_args),
+                    block_size=16,
+                    perm=tensor_core_perm(device),
+                    perm_i=tensor_core_perm_i(device),
+                    pb=pb,
+                )
+            for dev in devices:
+                torch.cuda.synchronize(dev)
+            del L, L_out
         elif not q_fallback:
             weight_q, encoded_q = ldlq(weight_r, L, quant_args, pb)  #zxc
             del L
@@ -1460,12 +1615,34 @@ def quantize_exl3(
 
         pb.update(tiles_k)
 
+        if apply_out_scales and quant_args.get("svh_refit", True) and not quant_args.get("zeros", False):
+            refit_dev = weight_r.device
+            try:
+                sv, refit_stats = refit_svh_from_regularized(
+                    weight_r,
+                    weight_q,
+                    su.to(refit_dev),
+                    sv.to(refit_dev),
+                    None if q_fallback else H.to(refit_dev),
+                    None if q_fallback else sigma_u.to(refit_dev),
+                    H_out=H_out.to(refit_dev) if H_out is not None else None,
+                    had_k=had_k,
+                    had_n=had_n,
+                    fp16_round=True,
+                )
+                sv = sv.to(device)
+                quant_args["svh_refit_stats"] = refit_stats
+            except torch.OutOfMemoryError:
+                print(" !! メモリ不足のため出力スケールの再適合を省略します")
+                sv = sv.to(device)
+
         # Metrics
         if not q_fallback:
             try:
                 E = weight_r - weight_q  # may run on CPU
                 W = weight_r
                 Hd = H.to(device)
+                H = None
                 weight_r = None
                 E = E.to(device)
                 num = block_trace(E, Hd)
@@ -1501,6 +1678,8 @@ def quantize_exl3(
         # Compile packed tensor
         suh = su.flatten().contiguous().to(dtype = torch.half, copy = True)
         svh = sv.flatten().contiguous().to(dtype = torch.half, copy = True)
+        if not (torch.isfinite(suh).all().item() and torch.isfinite(svh).all().item()):
+            raise RuntimeError(f"Non-finite suh/svh before pack for {quant_args.get('key')}")
         if not row_meta:
             trellis = pack_trellis(encoded_q.to(device), quant_args)
 
@@ -1570,14 +1749,15 @@ class _WeightStager:
 
     def __init__(self, device: torch.device):
         self.device = device
-        self.copy_stream = torch.cuda.Stream(device = device)
+        use_side_stream = (device.type == "cuda" and getattr(torch.version, "hip", None) is None)
+        self.copy_stream = torch.cuda.Stream(device = device) if use_side_stream else None
         self.slot = 0
         self.pending = {}
 
     def prefetch(self, t: int, w: torch.Tensor):
         if t in self.pending:
             return
-        if w.is_cuda:
+        if self.copy_stream is None or w.is_cuda:
             self.pending[t] = (w if w.device == self.device else w.to(self.device), None)
             return
         nbytes = w.numel() * w.element_size()
@@ -1604,7 +1784,7 @@ class _WeightStager:
             # The block belongs to the copy stream's pool; mark its use on the consuming stream
             # so its eventual free isn't recycled under a later async upload
             dev_w.record_stream(torch.cuda.current_stream(self.device))
-        return dev_w.float() if dev_w.dtype != torch.float else dev_w
+        return dev_w.clone() if dev_w is w and w.dtype == torch.float else dev_w.float()
 
 
 def quantize_exl3_batch(
@@ -1655,8 +1835,9 @@ def quantize_exl3_batch(
             if q_fallback:
                 finalized.append(None)
             else:
-                finalized.append((H, L, su, H_diag))
+                finalized.append([H, L, su, H_diag])
                 batch_idx.append(t)
+            del H, L
 
         for t in range(n_t):
             if finalized[t] is None:
@@ -1673,7 +1854,7 @@ def quantize_exl3_batch(
         regs = {}
         for bi, t in enumerate(batch_idx):
             qa = quant_args_list[t]
-            H, L, su, H_diag = finalized[t]
+            su, H_diag = finalized[t][2:]
             weight = stager.get(t, weights[t])
             if bi + 1 < len(batch_idx):
                 stager.prefetch(batch_idx[bi + 1], weights[batch_idx[bi + 1]])
@@ -1684,9 +1865,21 @@ def quantize_exl3_batch(
             shared_state = None
             if qa.get("share_input_su"):
                 shared_state = H_datas[t].get("shared_su_state")
-            apply_out_scales, weight_r, _, su, sv = regularize(
-                weight, su, sv, qa, verbose, H_diag, None, skip_g_scale = True,
-                shared_su = shared_state)
+            for _attempt in range(3):
+                try:
+                    apply_out_scales, weight_r, _, su, sv = regularize(
+                        weight, su, sv, qa, verbose, H_diag, None, skip_g_scale = True,
+                        shared_su = shared_state)
+                    break
+                except RuntimeError as _reg_err:
+                    if _attempt >= 2 or "Non-finite tensor detected in regularize()" not in str(_reg_err):
+                        raise
+                    print(f" !! Transient regularize() non-finite on attempt {_attempt + 1}, syncing GPU and retrying: {_reg_err}", flush = True)
+                    torch.cuda.synchronize(device)
+                    torch.cuda.empty_cache()
+                    weight = weights[t].to(device = device, dtype = torch.float, copy = True)
+                    su = to_device(finalized[t][2], device)
+                    sv = rotation_signs(weight.shape[1], device, qa.get("seed")).unsqueeze(0)
             if qa.get("share_input_su") and "shared_su_state" not in H_datas[t]:
                 H_datas[t]["shared_su_state"] = {"su": su.clone()}
             regs[t] = [weight_r, su, sv, apply_out_scales]
@@ -1739,6 +1932,8 @@ def quantize_exl3_batch(
             encodeds = list(torch.split(encoded_cat, [w // 16 for w in widths], dim = 1))
         else:
             Ls = torch.stack([finalized[t][1].to(device) for t in batch_idx])
+            for t in batch_idx:
+                finalized[t][1] = None
             weight_r_stack = torch.stack([regs[t][0] for t in batch_idx])
             for t in batch_idx:
                 regs[t][0] = None
@@ -1755,6 +1950,7 @@ def quantize_exl3_batch(
         for bi, t in enumerate(batch_idx):
             qa = quant_args_list[t]
             _, su, sv, apply_out_scales = regs[t]
+            regs[t] = None
             if shared_H:
                 if Hd is None:
                     Hd = dev_cache.get(("H", device.index))
@@ -1763,6 +1959,24 @@ def quantize_exl3_batch(
                         dev_cache[("H", device.index)] = Hd
             else:
                 Hd = finalized[t][0].to(device)
+                finalized[t] = None
+            if apply_out_scales and qa.get("svh_refit", True) and not qa.get("zeros", False):
+                try:
+                    sv, refit_stats = refit_svh_from_regularized(
+                        weight_rs[bi],
+                        weight_qs[bi],
+                        su,
+                        sv,
+                        Hd,
+                        to_device(H_datas[t]["su"], device),
+                        H_out=None,
+                        had_k=had_k,
+                        had_n=had_n,
+                        fp16_round=True,
+                    )
+                    qa["svh_refit_stats"] = refit_stats
+                except torch.OutOfMemoryError:
+                    print(" !! メモリ不足のため出力スケールの再適合を省略します")
             try:
                 E = weight_rs[bi] - weight_qs[bi]
                 num = block_trace(E, Hd)
@@ -1772,11 +1986,15 @@ def quantize_exl3_batch(
             except torch.OutOfMemoryError:
                 E = None
                 proxy_err = -1.0
+            if not shared_H:
+                Hd = None
             weight_rs[bi] = None
             weight_qs[bi] = None
 
             suh = su.flatten().contiguous().to(dtype = torch.half, copy = True)
             svh = sv.flatten().contiguous().to(dtype = torch.half, copy = True)
+            if not (torch.isfinite(suh).all().item() and torch.isfinite(svh).all().item()):
+                raise RuntimeError(f"Non-finite suh/svh before pack for {qa.get('key')}")
             trellis = pack_trellis(encodeds[bi].contiguous(), qa)
             encodeds[bi] = None
 

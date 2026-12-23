@@ -1,29 +1,32 @@
 #include "support/qwen4_config_fixture.h"
 #include "support/temp_dir.h"
 #include <shelf/core/memory/types.h>
+#include <shelf/core/memory/arena.h>
 #include <shelf/inference/execution/selectors/paged_attention_selector.h>
 #include <shelf/inference/scheduling/scheduled_batch.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
 #include <shelf/io/safetensors_writer.h>
-#include <shelf/models/common/qwen_hybrid/config.h>
+#include <shelf/models/common/model_identity.h>
+#include <shelf/models/qwen4/model/tensor_parallel_context.h>
+#include <shelf/models/qwen4/weights/tp_plan.h>
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/model_policy.h>
-#include <shelf/models/model_weights_factory.h>
-#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/model_classification.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
+#include <shelf/models/qwen4/moe/expert_residency.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/ple_geometry.h>
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
 #include <shelf/models/qwen4/exp/model.h>
 #include <shelf/models/qwen4/model/executor_footprint.h>
-#include <shelf/models/common/qwen_backbone/ple/input.h>
-#include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/models/qwen4/ple/input.h>
+#include <shelf/models/qwen4/ple/table.h>
 #include <shelf/quantization/codec/e4m3.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
 #include <shelf/quantization/manifest/quantized_manifest.h>
 #include <shelf/quantization/ngram/ngram.h>
-#include <shelf/runtime/graph/primitive_graph.h>
 
 #include <bit>
 #include <cstdint>
@@ -91,25 +94,11 @@ shelf::qwen4::Qwen4HyperConnectionWeights make_hyper(std::uint32_t hc, std::uint
 }
 
 void test_config_and_policy(const fs::path& root) {
-    const fs::path other = root / "backbone_policy";
-    fs::create_directories(other);
-    for (const char* identity : {"plamo3", "hunyuan_v1_dense", "hy_v4_flash", "inkling2_loop",
-                                 "qwen3_5", "qwen3_5_moe"}) {
-        const nlohmann::json config = {{"model_type", identity},
-                                       {"num_experts", std::string(identity) == "qwen3_5_moe" ? 8 : 0}};
-        std::ofstream(other / "config.json") << config.dump();
-        check(shelf::models::validate_backbone_tp(other.string(), 0u).ok(), identity);
-        for (unsigned degree : {1u, 2u}) {
-            const auto st = shelf::models::validate_backbone_tp(other.string(), degree);
-            check(st.code() == shelf::Status::Code::unsupported &&
-                  st.message().find("--backbone-tp") != std::string::npos, identity);
-        }
-    }
     const fs::path model_dir = root / "qwen4_35b_config";
     fs::create_directories(model_dir);
     std::ofstream(model_dir / "config.json") << make_qwen4_35b_config_json();
 
-    auto id_status = shelf::qwen_hybrid::check_config_identity(model_dir.string());
+    auto id_status = shelf::models::check_config_identity(model_dir.string());
     check(id_status.ok(), "check_config_identity accepts qwen4_moe");
 
     auto probed = shelf::models::probe_model_dir(model_dir.string());
@@ -158,9 +147,6 @@ void test_config_and_policy(const fs::path& root) {
               "validate_model_runtime_options accepts 1M + MTP");
         check(resolved.value().mtp_drafts == 2u,
               "Qwen4-35B-A3B 1-layer MTP auto-defaults mtp_drafts to 2");
-        check(shelf::models::pipeline_hidden_width(model_dir.string(),
-                                                   resolved.value().model_class) == 8192u,
-              "pipeline_hidden_width == 4 * 2048 == 8192");
     }
     {
         auto req_explicit = req;
@@ -219,6 +205,34 @@ void test_config_and_policy(const fs::path& root) {
         auto p = shelf::models::probe_model_dir(fp8_dir.string());
         check(p.ok() && p.value() == shelf::models::ModelFamily::Qwen4Moe,
               "HF block FP8 qwen4_moe routes to Qwen4Moe");
+        auto cfg = shelf::qwen4::read_qwen4_text_config(fp8_dir.string());
+        check(cfg.ok(), "read block FP8 config");
+        if (cfg.ok()) {
+            for (std::uint32_t rank = 0; rank < 4; ++rank) {
+                shelf::qwen4::Qwen4TpPlanRequest request;
+                request.tp_size = 4;
+                request.tp_rank = rank;
+                request.shard_mtp = true;
+                request.shard_shared_expert = true;
+                auto plan = shelf::qwen4::build_qwen4_tp_plan(cfg.value(), request);
+                auto ctx = shelf::qwen4::make_qwen4_tensor_parallel_context(
+                    cfg.value(), 4, rank, false);
+                check(ctx.ok() && ctx.value().local_attention_heads == 4 &&
+                          ctx.value().local_key_value_heads == 1, "FP8 TP4 local Q/KV heads");
+                check(plan.ok(), "FP8 TP4 plan");
+                if (!plan.ok()) continue;
+                for (const auto* prefix : {"model.language_model.layers.3.", "mtp.layers.0."}) {
+                    for (const auto* suffix : {"self_attn.k_proj.weight", "self_attn.v_proj.weight"}) {
+                        const auto& ranges = plan.value().tensors.at(std::string(prefix) + suffix).ranges;
+                        check(ranges.size() == 1 && ranges.front().global_offset == (rank / 2) * 256 &&
+                                  ranges.front().extent == 256, "FP8 TP4 replicated K/V range");
+                    }
+                }
+            }
+            cfg.value().num_key_value_heads = 3;
+            check(!shelf::qwen4::make_qwen4_tensor_parallel_context(
+                      cfg.value(), 4, 0, false).ok(), "reject non-divisible KV replication");
+        }
         shelf::models::ModelRuntimeRequest fp8_req;
         fp8_req.model_dir = fp8_dir.string();
         fp8_req.max_seq_len = 1048576u;
@@ -279,8 +293,6 @@ void test_config_and_policy(const fs::path& root) {
               {"logical_shape", {512, 2048}},
               {"k_padded", 2048}}}};
         std::ofstream(bundle_fp8 / "shelf_quantization.json") << mf.dump();
-        check(!shelf::models::validate_backbone_tp(bundle_fp8.string(), 1u).ok(),
-              "explicit backbone TP rejects the FP8 Qwen4Moe checkpoint");
         auto p = shelf::models::probe_model_dir(bundle_fp8.string());
         check(p.ok() && p.value() == shelf::models::ModelFamily::Qwen4Moe,
               "bundle FP8 qwen4_moe routes to Qwen4Moe");
@@ -293,8 +305,6 @@ void test_config_and_policy(const fs::path& root) {
         mf["tensors"]["model.language_model.layers.0.mlp.experts.0.gate_proj.weight"]["layout"] =
             "exl3_trellis_v1";
         std::ofstream(bundle_exl3 / "shelf_quantization.json") << mf.dump();
-        check(shelf::models::validate_backbone_tp(bundle_exl3.string(), 2u).ok(),
-              "explicit backbone TP accepts the EXL3 Qwen4Exp checkpoint");
         auto p2 = shelf::models::probe_model_dir(bundle_exl3.string());
         check(p2.ok() && p2.value() == shelf::models::ModelFamily::Qwen4Exp,
               "bundle EXL3 qwen4_moe routes to Qwen4Exp");
@@ -429,7 +439,7 @@ void test_ple_128_ngram_and_fp8_shards(const fs::path& root) {
         const auto& table = *model_res.value().ple_table();
         check(table.row_width() == 128u && table.head_count() == 16u,
               "PleTable row_width == 128, head_count == 16");
-        auto rt_ple = shelf::qwen_backbone::PleInputRuntime::create(model_res.value().ple_table(), 2048u);
+        auto rt_ple = shelf::qwen4::PleInputRuntime::create(model_res.value().ple_table(), 2048u);
         const std::vector<std::int32_t> tokens = {10, 20};
         shelf::state::PagedSequenceState seq{};
         seq.slot = 0u;
@@ -494,7 +504,7 @@ void test_ple_128_ngram_and_fp8_shards(const fs::path& root) {
 
     const auto fp8_geometry = shelf::qwen4::make_qwen4_ple_geometry(config);
     check(fp8_geometry.ok(), "make_qwen4_ple_geometry");
-    auto fp8_table = shelf::qwen_backbone::PleTable::load(fp8_dir.string(),
+    auto fp8_table = shelf::qwen4::PleTable::load(fp8_dir.string(),
                                                           fp8_geometry.value());
     check(fp8_table.ok(), "PleTable::load loads row_width=128 FP8 shards");
     if (fp8_table.ok()) {
@@ -582,7 +592,7 @@ void test_qwen4_35b_full_lowering_and_mtp() {
         f.gate_experts = make_experts(512u, H, 256u);
         f.up_experts = make_experts(512u, H, 256u);
         f.down_experts = make_experts(H, 512u, 256u);
-        f.experts = {256u, 256u, 0u};
+        f.num_experts = 256u;
         f.gate_experts_host = make_empty_host(512u, H);
         f.up_experts_host = make_empty_host(512u, H);
         f.down_experts_host = make_empty_host(H, 512u);
@@ -608,23 +618,116 @@ void test_qwen4_35b_full_lowering_and_mtp() {
     weights.mtp.layer.attention.index_qk_proj = make_matrix(5u * 128u, H);
     weights.mtp_ffn = weights.ffn[3];
 
-    shelf::qwen4::Qwen4LowerOptions opts;
+    shelf::qwen4::Qwen4DirectOptions opts;
     opts.max_context_tokens = 1048576u;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(config, weights, opts);
-    check(lowered.ok(), "lower 40-layer Qwen4-35B-A3B trunk at 1M context");
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(config, weights, opts);
+    check(lowered.ok(), "build 40-layer Qwen4-35B-A3B direct forward at 1M context");
     if (lowered.ok()) {
-        check(rt::validate_primitive_graph(lowered.value().graph).ok(),
-              "40-layer Qwen4-35B-A3B primitive graph validates");
-        check(lowered.value().graph.external_inputs.size() == 2u,
+        check(lowered.value().hooks.active(), "40-layer direct hooks active");
+        check(lowered.value().hooks.plan_spec.external_input_count == 2u,
               "trunk has 2 external inputs (tokens + PLE rows)");
+        check(lowered.value().hooks.plan_spec.external_output_count == 4u,
+              "trunk has 4 external outputs");
     }
 
-    auto mtp_lowered = shelf::qwen4::lower_qwen4_mtp_to_primitives(config, weights, opts);
-    check(mtp_lowered.ok(), "lower Qwen4-35B-A3B MTP head");
+    auto mtp_lowered = shelf::qwen4::build_qwen4_mtp_direct_forward(config, weights, opts);
+    check(mtp_lowered.ok(), "build Qwen4-35B-A3B MTP direct forward");
     if (mtp_lowered.ok()) {
-        check(rt::validate_primitive_graph(mtp_lowered.value().graph).ok(),
-              "MTP primitive graph validates");
+        check(mtp_lowered.value().hooks.active(), "MTP direct hooks active");
+        check(mtp_lowered.value().hooks.plan_spec.external_input_count == 3u,
+              "MTP takes 3 external inputs");
+        check(mtp_lowered.value().hooks.plan_spec.external_output_count == 5u,
+              "MTP produces 5 external outputs");
     }
+
+    auto offloaded = weights;
+    offloaded.host_experts = 2u;
+    offloaded.vram_experts = config.ffn.num_experts - 2u;
+    std::vector<std::uint8_t> host_codes(64u, 0u);
+    std::vector<std::uint16_t> host_meta(64u, 0u);
+    const auto make_host_plane = [&](auto& vram, auto& host, std::uint32_t rows,
+                                     std::uint32_t cols) {
+        vram.experts = offloaded.vram_experts;
+        host = make_experts(rows, cols, 2u);
+        host.host_resident = true;
+        host.host_codes = host_codes.data();
+        host.host_exl3_suh = host_meta.data();
+        host.host_exl3_svh = host_meta.data();
+        host.host_exl3_marker = host_meta.data();
+    };
+    make_host_plane(offloaded.mtp_ffn.gate_experts, offloaded.mtp_ffn.gate_experts_host,
+                    offloaded.mtp_ffn.gate_experts.rows, offloaded.mtp_ffn.gate_experts.cols);
+    make_host_plane(offloaded.mtp_ffn.up_experts, offloaded.mtp_ffn.up_experts_host,
+                    offloaded.mtp_ffn.up_experts.rows, offloaded.mtp_ffn.up_experts.cols);
+    make_host_plane(offloaded.mtp_ffn.down_experts, offloaded.mtp_ffn.down_experts_host,
+                    offloaded.mtp_ffn.down_experts.rows, offloaded.mtp_ffn.down_experts.cols);
+
+    const auto check_offloaded = [&](bool mtp_only, std::size_t rows) {
+        auto w = offloaded;
+        w.mtp_only = mtp_only;
+        const std::size_t experts = config.ffn.num_experts;
+        std::vector<std::int32_t> slots(rows * experts, 0);
+        std::vector<std::int32_t> freq(rows * experts, 0);
+        for (std::size_t row = 0; row < rows; ++row) {
+            for (std::size_t expert = 0; expert < experts; ++expert) {
+                slots[row * experts + expert] = expert < w.vram_experts
+                    ? static_cast<std::int32_t>(expert)
+                    : -1 - static_cast<std::int32_t>(expert - w.vram_experts);
+            }
+        }
+        auto slot_view = shelf::gpu::GpuArena::make_view(
+            slots.data(), slots.size() * sizeof(slots[0]), -1);
+        auto freq_view = shelf::gpu::GpuArena::make_view(
+            freq.data(), freq.size() * sizeof(freq[0]), -1);
+        auto slot_tensor = shelf::gpu::Tensor::create<std::int32_t>(
+            slot_view, {rows, experts}, {experts, 1u});
+        auto freq_tensor = shelf::gpu::Tensor::create<std::int32_t>(
+            freq_view, {rows, experts}, {experts, 1u});
+        check(slot_tensor.ok() && freq_tensor.ok(), "CPU host tensor fixtures");
+        if (!slot_tensor.ok() || !freq_tensor.ok()) return;
+        w.expert_slot_map = slot_tensor.release();
+        w.expert_route_freq = freq_tensor.release();
+        auto built_offloaded = shelf::qwen4::build_qwen4_mtp_direct_forward(
+            config, w, opts);
+        check(built_offloaded.ok(), "MTP host expert direct build");
+        if (!built_offloaded.ok()) return;
+        const auto& parameters = built_offloaded.value().parameters;
+        const std::size_t map_row = mtp_only ? 0u : config.num_hidden_layers;
+        const void* expected_slots =
+            w.expert_slot_map.data<std::int32_t>() + map_row * experts;
+        const void* expected_freq =
+            w.expert_route_freq.data<std::int32_t>() + map_row * experts;
+        bool has_slot_param = false;
+        bool has_freq_param = false;
+        for (const auto& p : parameters) {
+            if (p.device_ptr == expected_slots && p.elements == experts &&
+                p.dtype == rt::ValueDType::I32) {
+                has_slot_param = true;
+            }
+            if (p.device_ptr == expected_freq && p.elements == experts &&
+                p.dtype == rt::ValueDType::I32) {
+                has_freq_param = true;
+            }
+        }
+        const bool router_binding = has_slot_param && has_freq_param;
+        std::size_t host_projections = 0u;
+        for (const auto& ws : built_offloaded.value().weights) {
+            if (ws.payload.exl3.codes == host_codes.data() ||
+                ws.payload.bf16.data == host_codes.data()) {
+                ++host_projections;
+            }
+        }
+        check(host_projections == 3u, "MTP gate/up/down host planes are bound");
+        check(router_binding, "MTP slot map and route frequency use the dedicated row");
+        check(built_offloaded.value().hooks.active(), "MTP host expert direct hooks active");
+        const auto residency = shelf::qwen4::expert_residency(w);
+        check(residency.layers.size() == rows, "MTP residency rows match the slot map");
+        check(!residency.layers.empty() &&
+                  residency.layers.back().planes[0].vram == &w.mtp_ffn.gate_experts,
+              "MTP residency includes the draft expert planes");
+    };
+    check_offloaded(false, config.num_hidden_layers + 1u);
+    check_offloaded(true, 1u);
 
     // Check R9700 32 GB VRAM memory plan: 4.0 bpw full 256E weights + rotg4 KV up to 1M + states
     constexpr std::uint64_t kR9700Vram = 32ull * 1024ull * 1024ull * 1024ull;
@@ -710,12 +813,16 @@ void test_qwen4_35b_full_lowering_and_mtp() {
     {
         auto i8_lm_head_weights = weights;
         i8_lm_head_weights.lm_head.encoding = shelf::weights::MatrixEncoding::Int8W32;
+        const char* master_key = "SHELF_MCU";
+        const char* prior_master = std::getenv(master_key);
+        const std::string saved_master = prior_master ? prior_master : "";
         const char* key = "SHELF_MCU_BATCH_DECODE";
         const char* prior = std::getenv(key);
         const std::string saved = prior ? prior : "";
+        setenv(master_key, "0", 1);
         unsetenv(key);
         check(!shelf::qwen4::qwen4_35b_megakernel_capable(config, i8_lm_head_weights),
-              "Int8W32 lm_head default path");
+              "Int8W32 lm_head off when SHELF_MCU=0");
         setenv(key, "0", 1);
         check(!shelf::qwen4::qwen4_35b_megakernel_capable(config, i8_lm_head_weights),
               "Int8W32 lm_head explicit off");
@@ -724,6 +831,8 @@ void test_qwen4_35b_full_lowering_and_mtp() {
               "Int8W32 lm_head opt-in");
         if (prior) setenv(key, saved.c_str(), 1);
         else unsetenv(key);
+        if (prior_master) setenv(master_key, saved_master.c_str(), 1);
+        else unsetenv(master_key);
     }
     {
         auto fp8_weights = weights;
@@ -772,7 +881,7 @@ void test_qwen4_35b_full_lowering_and_mtp() {
         fn_w.layers.resize(48u);
         fn_w.ffn.resize(48u);
         for (auto& f : fn_w.ffn) {
-            f.experts.global_experts = 512u;
+            f.num_experts = 512u;
             f.router.encoding = shelf::weights::MatrixEncoding::Bf16;
             f.gate_experts.encoding = shelf::weights::MatrixEncoding::Exl3;
             f.up_experts.encoding = shelf::weights::MatrixEncoding::Exl3;

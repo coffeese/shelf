@@ -1,6 +1,6 @@
 #include <shelf/models/plamo3/model/megakernel_dispatch.h>
 #include <shelf/kernels/fused/exl3/producer_rotate.h>
-#include <shelf/kernels/fused/plamo3/megakernel.h>
+#include <shelf/models/plamo3/kernels/megakernel.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
 #include <shelf/kernels/optimized/attention/rope.h>
 #include <shelf/kernels/optimized/elementwise.h>
@@ -21,7 +21,7 @@ namespace {
 using namespace shelf;
 using namespace shelf::kernel;
 constexpr uint32_t H = 2560, Q = 3072, K = 512, I = 10240;
-constexpr uint32_t P = 16, Pages = 128, Layers = 8, Bytes = kPlamo3MegakernelWorkspaceBytes;
+constexpr uint32_t P = 16, Pages = 128, Layers = 8, Bytes = kPlamo3MegakernelWorkspaceBytes2b;
 constexpr uint32_t Widths[] = {Q, K, K, H, I, I, H};
 constexpr uint32_t InWidths[] = {H, H, H, Q, H, H, I};
 constexpr uint32_t NormWidths[] = {H, 128, 128, H, H, H};
@@ -218,6 +218,8 @@ int main() {
             runtime::WeightSlot weight{};
             weight.rows = Widths[j];
             weight.cols = InWidths[j];
+            weight.k_padded = weight.cols;
+            weight.exl3_layout_flags = runtime::kExl3LayoutLinearDense2b;
             std::vector<uint16_t> trellis(size_t(weight.rows) * weight.cols * bits / 16u);
             std::generate(trellis.begin(), trellis.end(), [&] { return uint16_t(rng()); });
             std::vector<uint16_t> suh(weight.cols), svh(weight.rows);
@@ -225,6 +227,7 @@ int main() {
             std::generate(svh.begin(), svh.end(), [&] { return 0x2200u + rng() % 1024u; });
             weight.format = quantization::WeightFormat::Exl3Mul24;
             weight.compute = quantization::ComputePolicy::Int8AccumI32;
+            weight.payload.exl3.ka = bits;
             weight.payload.exl3.codes = d.upload(trellis);
             weight.payload.exl3.suh = d.upload(suh);
             weight.payload.exl3.svh = d.upload(svh);
@@ -259,6 +262,7 @@ int main() {
     a.positions = pos_dev;
     a.slots = slot_dev;
     a.workspace = d.alloc<uint8_t>(Bytes);
+    a.workspace_bytes = Bytes;
     a.table = {d.upload(table), 2, Pages};
     a.kv = {d.upload(history), d.upload(history), P, Pages, Layers, 4, 128, K, P * K, Pages * P * K};
     a.error_word = err;
@@ -312,10 +316,26 @@ int main() {
     execution::HostExecutionContext ctx{};
     ctx.actual_rows = ctx.num_requests = ctx.num_decode_requests = 1u;
     ctx.spec.max_visible_tokens = kPlamo3MaxVisible;
-    check(setenv("SHELF_PLAMO3_MEGAKERNEL", "0", 1) == 0, "disable candidate");
-    check(!plamo3::plamo3_megakernel_eligible(ctx), "disabled fallback");
-    check(setenv("SHELF_PLAMO3_MEGAKERNEL", "1", 1) == 0, "enable candidate");
+    {
+        execution::ScopedKernelModeOverride guard(execution::KernelMode::Correctness);
+        check(!plamo3::plamo3_megakernel_eligible(ctx), "correctness mode fallback");
+    }
     check(plamo3::plamo3_megakernel_eligible(ctx), "BF16 at window boundary");
+    ctx.tp_size = 2;
+    check(!plamo3::plamo3_megakernel_eligible(ctx), "tensor parallel fallback");
+    ctx.tp_size = 0;
+    ctx.prefix_capture_count = 1;
+    check(!plamo3::plamo3_megakernel_eligible(ctx), "prefix capture fallback");
+    ctx.prefix_capture_count = 0;
+    ctx.mrope_pos_3d = reinterpret_cast<const uint32_t*>(1);
+    check(!plamo3::plamo3_megakernel_eligible(ctx), "multimodal RoPE fallback");
+    ctx.mrope_pos_3d = nullptr;
+    ctx.mm_embed_count = 1;
+    check(!plamo3::plamo3_megakernel_eligible(ctx), "multimodal embedding fallback");
+    ctx.mm_embed_count = 0;
+    ctx.spec.qsa_replay.rows = 1;
+    check(!plamo3::plamo3_megakernel_eligible(ctx), "speculative replay fallback");
+    ctx.spec.qsa_replay.rows = 0;
     ctx.num_prefill_requests = 1;
     check(!plamo3::plamo3_megakernel_eligible(ctx), "prefill fallback");
     ctx.num_prefill_requests = 0;

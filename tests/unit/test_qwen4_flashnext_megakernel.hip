@@ -4,16 +4,16 @@
 #include <shelf/core/memory/tensor.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/inference/state/gdn_state_pool.h>
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/paged_sequence_state.h>
 #include <shelf/inference/state/sequence_slot_pool.h>
-#include <shelf/kernels/fused/qwen4_flashnext/megakernel.h>
-#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
+#include <shelf/models/qwen4/kernels/qwen4_flashnext/megakernel.h>
+#include <shelf/models/qwen4/model/gdn_state_layout.h>
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/qwen4/model/config.h>
-#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
 #include <shelf/quantization/exl3/exl3.h>
@@ -21,10 +21,14 @@
 #include <shelf/quantization/quantization_types.h>
 #include <shelf/runtime/dflash2/dflash2_tree.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/program/device_program.h>
-#include <shelf/runtime/gdn_spec_history.h>
-#include <shelf/runtime/scheduling_types.h>
-#include <shelf/runtime/spec_verify_options.h>
+#include <shelf/runtime/execution/dispatch_view.h>
+#include <shelf/runtime/spec/gdn_spec_history.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
+#include <shelf/runtime/spec/spec_verify_options.h>
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -372,9 +376,7 @@ void build_synthetic_flashnext_weights(shelf::gpu::GpuArena& arena,
         }
 
         auto& ffn = weights.ffn[li];
-        ffn.experts.global_experts = kExperts;
-        ffn.experts.local_experts = kExperts;
-        ffn.experts.expert_begin = 0u;
+        ffn.num_experts = kExperts;
         ffn.router = router;
         ffn.shared_gate = sh_gate;
         ffn.shared_gate_proj = sh_gate_p;
@@ -448,9 +450,6 @@ void test_eligibility_and_fallbacks() {
     ctx.num_requests = 16u;
     ctx.num_decode_requests = 16u;
     check(shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "M=16 BatchDecode eligible");
-    setenv("SHELF_FLASHNEXT_BATCH_MEGAKERNEL", "0", 1);
-    check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "BATCH=0 disables M=16");
-    unsetenv("SHELF_FLASHNEXT_BATCH_MEGAKERNEL");
 
     ctx.actual_rows = 17u;
     ctx.num_requests = 17u;
@@ -551,9 +550,6 @@ void test_eligibility_and_fallbacks() {
     setenv("SHELF_FLASHNEXT_MEGAKERNEL", "0", 1);
     check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "TP4 Verify disabled");
     unsetenv("SHELF_FLASHNEXT_MEGAKERNEL");
-    setenv("SHELF_FLASHNEXT_VERIFY_MEGAKERNEL", "0", 1);
-    check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "Verify switch");
-    unsetenv("SHELF_FLASHNEXT_VERIFY_MEGAKERNEL");
     ctx.value_trace = reinterpret_cast<rt::ValueTraceSink*>(0x1);
     check(!shelf::qwen4::qwen4_flashnext_megakernel_eligible(ctx), "Verify trace fallback");
     ctx.value_trace = nullptr;
@@ -583,13 +579,15 @@ void test_e2e_parity_suite(hipStream_t stream) {
     std::mt19937 rng(28501u);
     build_synthetic_flashnext_weights(weights_arena, cfg, weights, rng);
 
-    shelf::qwen4::Qwen4LowerOptions lopts;
-    lopts.max_context_tokens = kMaxSeq;
-    auto lowered = shelf::qwen4::lower_qwen4_to_primitives(cfg, weights, lopts);
-    check(lowered.ok(), "e2e lower_qwen4_to_primitives");
+    shelf::qwen4::Qwen4DirectOptions dopts;
+    dopts.max_context_tokens = kMaxSeq;
+    dopts.max_batch_rows = 32u;
+    dopts.max_output_rows = 32u;
+    auto lowered = shelf::qwen4::build_qwen4_direct_forward(cfg, weights, dopts);
+    check(lowered.ok(), "e2e build_qwen4_direct_forward");
     if (!lowered.ok()) return;
 
-    const auto gdn_layout = shelf::qwen_hybrid::make_gdn_state_layout_local(cfg, 36u, 16u, 48u);
+    const auto gdn_layout = shelf::qwen4::make_gdn_state_layout_local(cfg, 36u, 16u, 48u);
     const auto kv_dtype = shelf::kernel::KVCacheDType::ROTG4;
     const shelf::kernel::RotG4KVCacheFormat rot_fmt{4u, 4u, 16u};
 
@@ -625,7 +623,6 @@ void test_e2e_parity_suite(hipStream_t stream) {
             input.model.geometry.vocab_size = cfg.vocab_size;
             input.model.geometry.num_layers = 48u;
             input.model.embed_tokens = &weights.embed_tokens;
-            input.lowered = lowered.value();
             input.uses_qsa_state = true;
             input.qsa_layers = 12u;
             input.qsa_head_dim = 128u;
@@ -637,6 +634,9 @@ void test_e2e_parity_suite(hipStream_t stream) {
 
             rt::ExecutorConfig ec;
             apply_flashnext_config(ec, cfg, weights);
+            input.lowered.weights = lowered.value().weights;
+            input.lowered.parameters = lowered.value().parameters;
+            ec.direct_forward = lowered.value().hooks;
             ec.max_batch_rows = 16u;
             ec.max_scheduled_requests = 1u;
             ec.max_scheduled_output_rows = 1u;
@@ -714,7 +714,6 @@ void test_e2e_parity_suite(hipStream_t stream) {
             input.model.geometry.vocab_size = cfg.vocab_size;
             input.model.geometry.num_layers = 48u;
             input.model.embed_tokens = &weights.embed_tokens;
-            input.lowered = lowered.value();
             input.uses_qsa_state = true;
             input.qsa_layers = 12u;
             input.qsa_head_dim = 128u;
@@ -726,6 +725,9 @@ void test_e2e_parity_suite(hipStream_t stream) {
 
             rt::ExecutorConfig ec;
             apply_flashnext_config(ec, cfg, weights);
+            input.lowered.weights = lowered.value().weights;
+            input.lowered.parameters = lowered.value().parameters;
+            ec.direct_forward = lowered.value().hooks;
             ec.max_batch_rows = 16u;
             ec.max_scheduled_requests = kReqs;
             ec.max_scheduled_output_rows = kReqs;
@@ -838,7 +840,6 @@ void test_e2e_parity_suite(hipStream_t stream) {
             input.model.geometry.vocab_size = cfg.vocab_size;
             input.model.geometry.num_layers = 48u;
             input.model.embed_tokens = &weights.embed_tokens;
-            input.lowered = lowered.value();
             input.uses_qsa_state = true;
             input.qsa_layers = 12u;
             input.qsa_head_dim = 128u;
@@ -850,6 +851,9 @@ void test_e2e_parity_suite(hipStream_t stream) {
 
             rt::ExecutorConfig ec;
             apply_flashnext_config(ec, cfg, weights);
+            input.lowered.weights = lowered.value().weights;
+            input.lowered.parameters = lowered.value().parameters;
+            ec.direct_forward = lowered.value().hooks;
             ec.max_batch_rows = 32u;
             ec.max_scheduled_requests = 1u;
             ec.max_scheduled_output_rows = 32u;

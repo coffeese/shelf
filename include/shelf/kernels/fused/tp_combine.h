@@ -203,6 +203,23 @@ struct Tp4OneShotArgs {
 
 hipError_t launch_tp4_oneshot_ar_bf16(const Tp4OneShotArgs& args, hipStream_t stream);
 
+struct Tp2WideArArgs {
+    uint32_t self_rank = 0u;
+    uint32_t rows = 0u;
+    uint32_t hidden = 0u;
+    uint32_t stride = 0u;
+    uint32_t max_rows = 0u;
+    void* my_inbox = nullptr;
+    void* peer_inbox = nullptr;
+    uint32_t* my_flags = nullptr;
+    uint32_t* peer_flags = nullptr;
+    uint32_t* my_seq = nullptr;
+    const uint32_t* aborted = nullptr;
+    void* data = nullptr;
+};
+
+hipError_t launch_tp2_wide_ar_bf16(const Tp2WideArArgs& args, hipStream_t stream);
+
 constexpr uint32_t kTpTi8GroupElems = 32u;
 constexpr uint32_t kTpTi8GroupBytes = 48u;
 constexpr uint32_t kTp4TwoShotMaxTiles = 64u;
@@ -273,6 +290,7 @@ struct Tp2IntraArArgs {
     bool peer_written = false;
     Tp4OneShotMode mode = Tp4OneShotMode::Plain;
     uint32_t rows = 0u;
+    uint32_t rs_split_row = 0u;
     uint32_t hidden = 0u;
     uint32_t hc = 0u;
     uint32_t own_stride = 0u;
@@ -314,9 +332,26 @@ struct Tp2IntraArArgs {
     const void* moe_shared_gate_weight = nullptr;
 };
 
+struct Tp2AllGatherArgs {
+    uint32_t self_rank = 0u;
+    uint32_t rows = 0u;
+    uint32_t split_row = 0u;
+    uint32_t features = 0u;
+    uint32_t row_stride = 0u;
+    uint32_t seq = 0u;
+    uint32_t parity = 0u;
+    void* my_buf = nullptr;
+    void* peer_buf = nullptr;
+    uint32_t* my_flags = nullptr;
+    uint32_t* peer_flags = nullptr;
+    uint32_t* aborted = nullptr;
+};
+
 hipError_t launch_tp4_twoshot_ti8_ar_bf16(const Tp4TwoShotTi8Args& args, hipStream_t stream);
 
 hipError_t launch_tp2_intra_ar_bf16(const Tp2IntraArArgs& args, hipStream_t stream);
+
+hipError_t launch_tp2_sp_allgather_bf16(const Tp2AllGatherArgs& args, hipStream_t stream);
 
 hipError_t launch_tp_ti8_roundtrip_bf16(const void* src, void* wire, void* dst,
                                         uint64_t num_elements, hipStream_t stream);

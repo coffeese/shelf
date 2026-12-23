@@ -5,19 +5,32 @@
 #include "inkling2.h"
 
 #include <shelf/core/memory/arena.h>
+#include <shelf/core/runtime_tuning.h>
+#include <shelf/core/memory/auto_arena_budget.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/runtime/execution/row_bucket.h>
+#include <shelf/models/inkling2/checkpoint.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/qwen4/exp/model.h>
 #include <shelf/models/tp_rank_model.h>
-#include <shelf/models/model_weights_factory.h>
+#include <shelf/models/model_classification.h>
 #include <shelf/runtime/decode_backend.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/scheduling_types.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <shelf/models/qwen35/weights/tp_rank_model.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/kernels/types/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/core/status.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <hip/hip_runtime.h>
@@ -54,74 +67,26 @@ void print_usage(FILE* out) {
         "Usage: shelf-bench pp [options]\n"
         "  --prompt-tokens N            (default 128)\n"
         "  --prefill-chunk N            (default 0 = up to 8192 tokens per batch)\n"
-        "  --ple-prefetch 0|1         prefetch the next PLE rows during prefill (default 1)\n"
-
-        "  --gap-keepalive US           (default 0 = off; keep the CP awake)\n"
-        "  --gap-keepalive-flags N      (default hipEventDisableSystemFence;\n"
-        "                                -1 = hipEventCreate)\n"
         "  --mode forward|greedy        (default forward)\n"
         "  --device LIST                comma separated GPUs, one per --tensor-parallel rank\n"
         "                                (default 0; e.g. --device 0,2)\n"
-        "  --tensor-parallel N          tensor parallel degree 1 | 2 | 4 (default 1)\n"
+        "  --tensor-parallel N          tensor parallel degree: a power of two (1, 2, 4, 8, ...) (default 1)\n"
         "  --model-dir PATH             (required)\n"
         "  --page-tokens N              (default 16)\n"
         "  --kv-cache-dtype bf16|fp8|rotg4[:FORMAT]  (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4)\n"
         "  --kv-vram-tokens N         cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0)\n"
-        "  --kv-vram-sink-tokens N    leading sink tokens kept resident in VRAM (default 512)\n"
         "  --kv-l2-cache-mb MODE      far VRAM 8-way LRU cache: auto | 0 | N (default auto)\n"
         "  --rope-factor auto | 1 | 2 | 4  (default auto)\n"
-        "  --arena-gib N                (default auto = free VRAM minus 0.8 GiB)\n"
+        "  --arena-gib N                (default auto = free VRAM minus 1.125 GiB)\n"
         "  --moe-cpu                    use AVX2 cold experts (single GPU, EXL3)\n"
         "  --moe-host-experts N       routed experts per layer kept in host memory (default 0)\n"
-        "  --moe-cache-swap-budget N  expert cache swap budget (default 96)\n"
-        "  --moe-cache-min-gain N     minimum frequency gain to swap (default 150)\n"
-        "  --moe-cache-rebalance-steps N  rebalance interval in steps (default 4)\n"
-        "  --moe-cache-rebalance-routes N  rebalance interval in routes (0 = auto)\n"
-        "  --moe-cache-decay N        halve expert frequency at this count (default 4096)\n"
-        "  --moe-cache-log-interval N  expert cache hit-rate log interval (default 64)\n"
-        "  --moe-cache-oracle 0|1     log cache oracle decisions (default 0)\n"
-        "  --ple-hot-cache-gib N      pinned host block cache for PLE (default 0)\n"
-        "  --ple-prefault 0|1         prefault mmap PLE table on load when RAM allows (default 1)\n"
-        "  --lm-head-int8 0|1         quantize the BF16 lm head to INT8 W32 on load (default 1)\n"
-        "  --pcie-frac F              share of PCIe the runtime may use (default 0.25)\n"
-        "  --pcie-gbps F              assumed PCIe bandwidth in GB/s (default 25)\n"
-
         "  --runs N                     (default 3)\n"
         "  --warmup N                   (default 0)\n"
         "  --tokens-file PATH           PSKLDTOK corpus file used as the prompt\n"
-        "  --tokens-offset N            corpus position to start the prompt (default 0)\n"
         "  --perf-stats-output PATH     (default none; per-kernel dispatch counters JSON,\n"
         "                                needs SHELF_QWEN35_PERF_STATS=1)\n"
-        "  --decode-backend TYPE        hip (default)\n"
 
         "  --output PATH                (default none)\n");
-}
-
-static bool apply_env_u32(const std::string& raw, const char* name) {
-    char* end = nullptr;
-    const unsigned long value = std::strtoul(raw.c_str(), &end, 10);
-    if (end == raw.c_str() || *end != '\0') {
-        fprintf(stderr, "invalid value for %s\n", name);
-        return false;
-    }
-    setenv(name, raw.c_str(), 1);
-    return true;
-}
-
-static bool apply_env_double(const std::string& raw, const char* name) {
-    char* end = nullptr;
-    const double value = std::strtod(raw.c_str(), &end);
-    if (end == raw.c_str() || *end != '\0' || value <= 0.0) {
-        fprintf(stderr, "invalid value for %s\n", name);
-        return false;
-    }
-    setenv(name, raw.c_str(), 1);
-    return true;
-}
-
-static bool apply_env_string(const std::string& raw, const char* name) {
-    setenv(name, raw.c_str(), 1);
-    return true;
 }
 
 bool parse_int(const std::string& value, int& out) {
@@ -191,16 +156,7 @@ bool parse_args(int argc, char** argv, PpOptions& opts) {
                 fprintf(stderr, "invalid --prefill-chunk\n");
                 return false;
             }
-        } else if (key == "--gap-keepalive") {
-            if (!parse_int(need_value(), opts.gap_keepalive) || opts.gap_keepalive < 0) {
-                fprintf(stderr, "invalid --gap-keepalive\n");
-                return false;
-            }
-        } else if (key == "--gap-keepalive-flags") {
-            if (!parse_int(need_value(), opts.gap_keepalive_flags)) {
-                fprintf(stderr, "invalid --gap-keepalive-flags\n");
-                return false;
-            }
+
         } else if (key == "--mode") {
             opts.mode = need_value();
         } else if (key == "--device") {
@@ -209,9 +165,9 @@ bool parse_args(int argc, char** argv, PpOptions& opts) {
                 return false;
             }
         } else if (key == "--tensor-parallel") {
-            if (!parse_int(need_value(), opts.tp) ||
-                (opts.tp != 1 && opts.tp != 2 && opts.tp != 4)) {
-                fprintf(stderr, "--tensor-parallel must be 1, 2 or 4\n");
+            if (!parse_int(need_value(), opts.tp) || opts.tp < 1 ||
+                !shelf::runtime::is_power_of_two_degree(static_cast<std::uint32_t>(opts.tp))) {
+                fprintf(stderr, "--tensor-parallel must be a power of two (1, 2, 4, 8, ...)\n");
                 return false;
             }
         } else if (key == "--model-dir") {
@@ -231,14 +187,7 @@ bool parse_args(int argc, char** argv, PpOptions& opts) {
                 return false;
             }
             opts.kv_vram_tokens = static_cast<uint32_t>(val);
-        } else if (key == "--kv-vram-sink-tokens") {
-            int val = 0;
-            if (!parse_int(need_value(), val) || val < 0 ||
-                static_cast<uint32_t>(val) >= shelf::state::kDefaultVramSinkTokens) {
-                fprintf(stderr, "invalid --kv-vram-sink-tokens\n");
-                return false;
-            }
-            opts.kv_vram_sink_tokens = static_cast<uint32_t>(val);
+
         } else if (key == "--kv-l2-cache-mb") {
             const std::string raw = need_value();
             if (!shelf::state::parse_kv_l2_cache_mb(raw.c_str(), opts.kv_l2_cache)) {
@@ -255,12 +204,6 @@ bool parse_args(int argc, char** argv, PpOptions& opts) {
         } else if (key == "--page-tokens") {
             if (!parse_int(need_value(), opts.page_tokens) || opts.page_tokens < 1) {
                 fprintf(stderr, "invalid --page-tokens\n");
-                return false;
-            }
-        } else if (key == "--decode-backend") {
-            if (!shelf::runtime::parse_decode_backend(
-                    need_value().c_str(), &opts.decode_backend)) {
-                fprintf(stderr, "invalid --decode-backend\n");
                 return false;
             }
         } else if (key == "--arena-gib") {
@@ -285,56 +228,20 @@ bool parse_args(int argc, char** argv, PpOptions& opts) {
             }
         } else if (key == "--tokens-file") {
             opts.tokens_file = need_value();
-        } else if (key == "--tokens-offset") {
-            if (!parse_int(need_value(), opts.tokens_offset) || opts.tokens_offset < 0) {
-                fprintf(stderr, "invalid --tokens-offset\n");
-                return false;
-            }
+
         } else if (key == "--output") {
             opts.output = need_value();
         } else if (key == "--perf-stats-output") {
             opts.perf_stats_output = need_value();
         } else if (key == "--moe-cpu") {
-            if (!apply_env_u32("1", "SHELF_MOE_CPU")) return false;
+            shelf::core::mutable_process_runtime_tuning().moe_cpu = true;
         } else if (key == "--moe-host-experts") {
-            if (!apply_env_u32(need_value(), "SHELF_MOE_HOST_EXPERTS")) return false;
-        } else if (key == "--moe-cache-swap-budget") {
-            if (!apply_env_u32(need_value(), "SHELF_MOE_CACHE_SWAP_BUDGET")) return false;
-        } else if (key == "--moe-cache-min-gain") {
-            if (!apply_env_u32(need_value(), "SHELF_MOE_CACHE_MIN_GAIN")) return false;
-        } else if (key == "--moe-cache-rebalance-steps") {
-            if (!apply_env_u32(need_value(), "SHELF_MOE_CACHE_REBALANCE_STEPS")) return false;
-        } else if (key == "--moe-cache-rebalance-routes") {
-            if (!apply_env_u32(need_value(), "SHELF_MOE_CACHE_REBALANCE_ROUTES")) return false;
-        } else if (key == "--moe-cache-oracle") {
-            const std::string v = need_value();
-            if (v != "0" && v != "1") {
-                fprintf(stderr, "invalid --moe-cache-oracle (expected 0 or 1)\n");
+            int val = 0;
+            if (!parse_int(need_value(), val) || val < 0) {
+                fprintf(stderr, "invalid --moe-host-experts\n");
                 return false;
             }
-            if (!apply_env_string(v, "SHELF_MOE_CACHE_ORACLE")) return false;
-        } else if (key == "--moe-cache-decay") {
-            if (!apply_env_u32(need_value(), "SHELF_MOE_CACHE_DECAY")) return false;
-        } else if (key == "--moe-cache-log-interval") {
-            if (!apply_env_u32(need_value(), "SHELF_MOE_CACHE_LOG_INTERVAL")) return false;
-        } else if (key == "--ple-hot-cache-gib") {
-            if (!apply_env_u32(need_value(), "SHELF_PLE_HOT_CACHE_GIB")) return false;
-        } else if (key == "--ple-prefault") {
-            const std::string v = need_value();
-            if (v != "0" && v != "1") {
-                fprintf(stderr, "invalid --ple-prefault (expected 0 or 1)\n");
-                return false;
-            }
-            if (!apply_env_string(v, "SHELF_PLE_PREFAULT")) return false;
-        } else if (key == "--lm-head-int8") {
-            if (!apply_env_u32(need_value(), "SHELF_LM_HEAD_INT8")) return false;
-        } else if (key == "--pcie-frac") {
-            if (!apply_env_double(need_value(), "SHELF_PCIE_FRAC")) return false;
-        } else if (key == "--pcie-gbps") {
-            if (!apply_env_double(need_value(), "SHELF_PCIE_GBPS")) return false;
-        } else if (key == "--ple-prefetch") {
-            const std::string v = need_value();
-            if (!apply_env_u32(v, "SHELF_PLE_PREFETCH")) return false;
+            shelf::core::mutable_process_runtime_tuning().moe_host_experts = static_cast<std::uint32_t>(val);
         } else if (key == "--help" || key == "-h") {
             print_usage(stdout);
             exit(0);
@@ -390,10 +297,6 @@ uint32_t ceil_div(uint32_t a, uint32_t b) {
     return a / b + (a % b != 0u);
 }
 
-uint32_t count_attention_layers(const shelf::qwen_hybrid::QwenHybridConfig& tc) {
-    return static_cast<uint32_t>(
-        shelf::qwen_hybrid::count_layer_topology(tc).attention_layers);
-}
 
 std::vector<int32_t> read_token_corpus(const std::string& path) {
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -426,7 +329,7 @@ struct PreparedPpPlan {
 };
 
 int prepare_pp_plan(const PpOptions& opts, PreparedPpPlan& plan) {
-    if (::shelf::runtime::semantic_timing_enabled() &&
+    if (::shelf::execution::semantic_timing_enabled() &&
         (opts.tp != 1 || opts.perf_stats_output.empty())) {
         fprintf(stderr, "pp semantic timing requires TP=1 and --perf-stats-output\n");
         return 2;
@@ -469,7 +372,7 @@ int prepare_pp_plan(const PpOptions& opts, PreparedPpPlan& plan) {
 int run_pp_with_runtime(const PpOptions& opts,
                         const PreparedPpPlan& plan,
                         std::size_t vocab_size,
-                        const shelf::qwen_backbone::PleTable* ple_table,
+                        const shelf::qwen4::PleTable* ple_table,
                         shelf::state::SequenceSlotPool& seq_pool,
                         shelf::state::GdnStatePool& rec_pool,
                         shelf::state::PagedKVPool& kv_pool,
@@ -523,7 +426,7 @@ int run_pp_with_runtime(const PpOptions& opts,
     }
 
     struct PlePrefetchWorker {
-        const shelf::qwen_backbone::PleTable* table = nullptr;
+        const shelf::qwen4::PleTable* table = nullptr;
         std::thread worker;
         std::mutex mutex;
         std::condition_variable cv;
@@ -535,7 +438,7 @@ int run_pp_with_runtime(const PpOptions& opts,
         std::optional<Job> job;
         bool stop = false;
 
-        explicit PlePrefetchWorker(const shelf::qwen_backbone::PleTable* t) : table(t) {
+        explicit PlePrefetchWorker(const shelf::qwen4::PleTable* t) : table(t) {
             worker = std::thread([this] {
                 while (true) {
                     Job local;
@@ -578,10 +481,7 @@ int run_pp_with_runtime(const PpOptions& opts,
         }
     };
 
-    const char* ple_prefetch_env = std::getenv("SHELF_PLE_PREFETCH");
-    const bool ple_prefetch_on = opts.ple_prefetch.has_value()
-        ? *opts.ple_prefetch
-        : (ple_prefetch_env != nullptr && ple_prefetch_env[0] != '0');
+    const bool ple_prefetch_on = opts.ple_prefetch.value_or(false);
     std::optional<PlePrefetchWorker> ple_worker;
     if (ple_prefetch_on) {
         if (executor.external_input_row_ids_device != nullptr) {
@@ -622,9 +522,7 @@ int run_pp_with_runtime(const PpOptions& opts,
     gpu_times_ms.reserve(static_cast<size_t>(opts.runs));
     wall_times_ms.reserve(static_cast<size_t>(opts.runs));
 
-    const bool host_timing = std::getenv("SHELF_PP_HOST_TIMING") != nullptr;
     auto run_once = [&](int run, bool measured) -> int {
-        const auto setup_start = host_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto seq_result = shelf::state::create_paged_sequence_state(
             seq_pool, rec_pool, kv_pool, plan.required_seq_len, stream);
         if (!seq_result.ok()) {
@@ -672,9 +570,6 @@ int run_pp_with_runtime(const PpOptions& opts,
             return 1;
         }
 
-        if (host_timing && measured)
-            fprintf(stderr, "PP_HOST run=%d setup_ms=%.3f\n", run,
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - setup_start).count());
         roctx_resume();
 
         auto wall_start = std::chrono::high_resolution_clock::now();
@@ -713,7 +608,7 @@ int run_pp_with_runtime(const PpOptions& opts,
                         ple_worker->submit(std::move(prefix_tail), std::move(tokens));
                 }
             }
-            ::shelf::runtime::ScheduledRequest req;
+            ::shelf::scheduling::ScheduledRequest req;
             req.sequence = &seq; req.handle = seq.request_handle();
             req.execution_class = shelf::runtime::ExecutionClass::PREFILL;
             req.token_begin = 0;
@@ -721,8 +616,8 @@ int run_pp_with_runtime(const PpOptions& opts,
             req.prefix_tokens = seq.position;
             req.compute_logits = last;
             req.sample = last && opts.mode == "greedy";
-            std::vector<::shelf::runtime::ScheduledRequest> reqs = {req};
-            ::shelf::runtime::ScheduledBatch batch;
+            std::vector<::shelf::scheduling::ScheduledRequest> reqs = {req};
+            ::shelf::scheduling::ScheduledBatch batch;
             batch.sampled_ids_only = tp_coordinator != nullptr && req.sample;
             batch.token_ids = prompt_tokens_host + processed;
             batch.requests = reqs;
@@ -731,7 +626,6 @@ int run_pp_with_runtime(const PpOptions& opts,
             batch.num_decode_requests = 0;
             batch.num_verify_requests = 0;
             batch.num_prefill_requests = 1;
-            const auto submit_start = host_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             ::shelf::runtime::ExecuteBatchOptions single_options;
             std::vector<::shelf::runtime::ExecuteBatchOptions> per_rank_options;
             if (ple_worker.has_value()) {
@@ -751,9 +645,6 @@ int run_pp_with_runtime(const PpOptions& opts,
                 return ::shelf::runtime::execute_batch(executor, batch, stream,
                                                        single_options);
             }();
-            if (host_timing && measured)
-                fprintf(stderr, "PP_HOST run=%d begin=%u rows=%u execute_ms=%.3f\n", run, processed, chunk_len,
-                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submit_start).count());
             if (!st.ok()) {
                 fprintf(stderr, "execute_batch failed at %u: %s\n", processed,
                         st.status().message().c_str());
@@ -773,7 +664,6 @@ int run_pp_with_runtime(const PpOptions& opts,
             (void)cleanup_seq();
             return 1;
         }
-        const auto wait_start = host_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         hip_err = hipEventSynchronize(stop_event);
         if (hip_err != hipSuccess) {
             fprintf(stderr, "hipEventSynchronize failed: %s\n", hipGetErrorString(hip_err));
@@ -783,9 +673,6 @@ int run_pp_with_runtime(const PpOptions& opts,
         }
 
         auto wall_stop = std::chrono::high_resolution_clock::now();
-        if (host_timing && measured)
-            fprintf(stderr, "PP_HOST run=%d final_wait_ms=%.3f\n", run,
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wait_start).count());
 
         roctx_pause();
 
@@ -807,78 +694,30 @@ int run_pp_with_runtime(const PpOptions& opts,
         return cleanup_seq();
     };
 
-    std::atomic<bool> keepalive_stop{false};
-    hipStream_t keepalive_stream = nullptr;
-    hipEvent_t keepalive_event = nullptr;
-    std::thread keepalive_thread;
-    auto stop_keepalive = [&]() {
-        if (keepalive_thread.joinable()) {
-            keepalive_stop.store(true, std::memory_order_relaxed);
-            keepalive_thread.join();
-        }
-        if (keepalive_stream != nullptr) {
-            (void)hipStreamSynchronize(keepalive_stream);
-        }
-        if (keepalive_event != nullptr) {
-            (void)hipEventDestroy(keepalive_event);
-            keepalive_event = nullptr;
-        }
-        if (keepalive_stream != nullptr) {
-            (void)hipStreamDestroy(keepalive_stream);
-            keepalive_stream = nullptr;
-        }
-    };
-    if (opts.gap_keepalive > 0) {
-        if (hipStreamCreate(&keepalive_stream) != hipSuccess) {
-            fprintf(stderr, "keepalive hipStreamCreate failed\n");
-            return 1;
-        }
-        const hipError_t ev_err = (opts.gap_keepalive_flags >= 0)
-            ? hipEventCreateWithFlags(&keepalive_event,
-                                      static_cast<unsigned>(opts.gap_keepalive_flags))
-            : hipEventCreate(&keepalive_event);
-        if (ev_err != hipSuccess) {
-            stop_keepalive();
-            fprintf(stderr, "keepalive event create failed: %s\n", hipGetErrorString(ev_err));
-            return 1;
-        }
-        const int interval = opts.gap_keepalive;
-        keepalive_thread = std::thread([&] {
-            while (!keepalive_stop.load(std::memory_order_relaxed)) {
-                const hipError_t ka_err = hipEventRecord(keepalive_event, keepalive_stream);
-                (void)ka_err;
-                std::this_thread::sleep_for(std::chrono::microseconds(interval));
-            }
-        });
-    }
-
     for (int run = 0; run < opts.warmup; ++run) {
         if (run_once(run, false) != 0) {
-            stop_keepalive();
             return 1;
         }
     }
 
-    ::shelf::runtime::perf_stats_reset();
-    if (::shelf::runtime::semantic_timing_enabled())
-        ::shelf::runtime::semantic_timing_begin(stream, 65536);
+    ::shelf::execution::perf_stats_reset();
+    if (::shelf::execution::semantic_timing_enabled())
+        ::shelf::execution::semantic_timing_begin(stream, 65536);
     for (int run = 0; run < opts.runs; ++run) {
         if (run_once(run, true) != 0) {
-            stop_keepalive();
             return 1;
         }
     }
     if (!opts.perf_stats_output.empty()) {
-        ::shelf::runtime::perf_stats_dump(opts.perf_stats_output.c_str(), 0u);
-        if (::shelf::runtime::semantic_timing_enabled()) {
+        ::shelf::execution::perf_stats_dump(opts.perf_stats_output.c_str(), 0u);
+        if (::shelf::execution::semantic_timing_enabled()) {
             const auto slash = opts.perf_stats_output.find_last_of('/');
             const std::string path = (slash == std::string::npos ? std::string() :
                 opts.perf_stats_output.substr(0, slash + 1)) + "semantic_timing.csv";
-            ::shelf::runtime::semantic_timing_end(stream, path.c_str());
+            ::shelf::execution::semantic_timing_end(stream, path.c_str());
         }
     }
 
-    stop_keepalive();
 
     if (gpu_times_ms.empty()) {
         fprintf(stderr, "no valid measurements collected\n");
@@ -1072,10 +911,10 @@ int run_pp_loaded(const PpOptions& opts,
 
     roctx_pause();
 
-    const auto& cfg = model.hybrid_config();
-    const uint32_t kv_heads = static_cast<uint32_t>(cfg.num_key_value_heads);
-    const uint32_t head_dim = static_cast<uint32_t>(cfg.attention_head_dim);
-    const uint32_t num_attn_layers = count_attention_layers(cfg);
+    const auto& cfg = model.runtime_info();
+    const uint32_t kv_heads = cfg.num_kv_heads;
+    const uint32_t head_dim = cfg.head_dim;
+    const uint32_t num_attn_layers = cfg.num_full_attention_layers;
 
     auto seq_pool_result =
         shelf::state::SequenceSlotPool::create(arena, 1, plan.num_pages);
@@ -1087,7 +926,7 @@ int run_pp_loaded(const PpOptions& opts,
     auto seq_pool = std::make_unique<shelf::state::SequenceSlotPool>(seq_pool_result.release());
 
     auto rec_pool_result = shelf::state::GdnStatePool::create(
-        arena, 1, shelf::qwen35::make_qwen35_gdn_state_layout(cfg));
+        arena, 1, model.gdn_state_layout());
     if (!rec_pool_result.ok()) {
         fprintf(stderr, "GdnStatePool::create failed: %s\n",
                 rec_pool_result.status().message().c_str());
@@ -1118,7 +957,7 @@ int run_pp_loaded(const PpOptions& opts,
     auto executor = std::make_unique<::shelf::runtime::Executor>(exec_result.release());
 
     const auto* q4 = model.qwen4exp_model();
-    const shelf::qwen_backbone::PleTable* ple_table =
+    const shelf::qwen4::PleTable* ple_table =
         (q4 != nullptr && q4->ple_table() != nullptr) ? q4->ple_table().get() : nullptr;
 
     const int rc = run_pp_with_runtime(
@@ -1153,10 +992,10 @@ int run_pp_loaded_tp(const PpOptions& opts,
     if (prep_rc != 0) return prep_rc;
     hipStream_t stream = tp_coordinator.rank(0).stream();
     const std::size_t vocab_size =
-        shelf::models::rank_hybrid_config(tp_coordinator.rank(0).rank_model())->vocab_size;
+        shelf::models::rank_runtime_info(tp_coordinator.rank(0).rank_model())->vocab_size;
     const auto* rank_model = shelf::models::as_model_tp_rank(tp_coordinator.rank(0).rank_model());
     const auto* q4 = rank_model ? rank_model->qwen4exp_model() : nullptr;
-    const shelf::qwen_backbone::PleTable* ple_table =
+    const shelf::qwen4::PleTable* ple_table =
         (q4 != nullptr && q4->ple_table() != nullptr) ? q4->ple_table().get() : nullptr;
     return run_pp_with_runtime(
         opts, plan, vocab_size, ple_table,
@@ -1197,7 +1036,7 @@ int run_pp(int argc, char** argv) {
             .offset = static_cast<std::size_t>(opts.tokens_offset), .dump = {}, .compare = {}}, *inkling.value());
     }
 
-    if (::shelf::runtime::semantic_timing_enabled() &&
+    if (::shelf::execution::semantic_timing_enabled() &&
         (opts.tp != 1 || opts.perf_stats_output.empty())) {
         fprintf(stderr, "pp semantic timing requires TP=1 and --perf-stats-output\n");
         return 2;
@@ -1233,12 +1072,12 @@ int run_pp(int argc, char** argv) {
             fprintf(stderr, "hipMemGetInfo failed: %s\n", hipGetErrorString(arena_err));
             return 1;
         }
-        const std::size_t margin = 820ull * 1024ull * 1024ull;
-        arena_bytes = free_bytes > margin ? free_bytes - margin : free_bytes / 2u;
-        if (arena_bytes == 0) {
-            fprintf(stderr, "no VRAM available for the arena\n");
+        auto cap = shelf::gpu::compute_auto_arena_capacity(free_bytes);
+        if (!cap.ok()) {
+            fprintf(stderr, "%s\n", cap.status().message().c_str());
             return 1;
         }
+        arena_bytes = cap.value();
         fprintf(stderr, "pp arena auto: free=%zu capacity=%zu\n", free_bytes, arena_bytes);
     } else {
         arena_bytes = static_cast<std::size_t>(opts.arena_gib * 1024.0 * 1024.0 * 1024.0);
@@ -1337,10 +1176,10 @@ int run_pp(int argc, char** argv) {
     auto tp_coordinator = tp_result.release();
     hipStream_t stream = tp_coordinator->rank(0).stream();
     const std::size_t vocab_size =
-        shelf::models::rank_hybrid_config(tp_coordinator->rank(0).rank_model())->vocab_size;
+        shelf::models::rank_runtime_info(tp_coordinator->rank(0).rank_model())->vocab_size;
     const auto* rank_model = shelf::models::as_model_tp_rank(tp_coordinator->rank(0).rank_model());
     const auto* q4 = rank_model ? rank_model->qwen4exp_model() : nullptr;
-    const shelf::qwen_backbone::PleTable* ple_table =
+    const shelf::qwen4::PleTable* ple_table =
         (q4 != nullptr && q4->ple_table() != nullptr) ? q4->ple_table().get() : nullptr;
 
     const int rc = run_pp_with_runtime(

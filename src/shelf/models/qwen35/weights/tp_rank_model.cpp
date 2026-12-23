@@ -1,7 +1,7 @@
 #include <shelf/models/qwen35/weights/tp_rank_model.h>
 #include <shelf/models/tp_rank_model.h>
 
-#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
+#include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/models/qwen35/model/tensor_parallel_context.h>
 #include <shelf/models/qwen35/model/executor_definition.h>
@@ -16,19 +16,18 @@ namespace {
 
 class Qwen35TpRankModel final : public shelf::models::TpRankModel {
 public:
-    Qwen35TpRankModel(Qwen35Model&& model, Qwen35TensorParallelContext&& context,
-                      const ::shelf::runtime::PipelineStage& stage)
+    Qwen35TpRankModel(Qwen35Model&& model, Qwen35TensorParallelContext&& context)
         : model_(std::move(model)), context_(context) {
         const auto& tc = model_.text_config();
         geometry_.hidden_size = tc.hidden_size;
         geometry_.vocab_size = tc.vocab_size;
         geometry_.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
         kv_geometry_.num_attention_layers =
-            shelf::qwen_hybrid::stage_attention_layers(tc, stage);
+            static_cast<std::uint32_t>(count_layer_topology(tc).attention_layers);
         kv_geometry_.kv_heads = context_.local_key_value_heads;
         kv_geometry_.head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
-        gdn_layout_ = ::shelf::qwen_hybrid::make_gdn_state_layout_local(
-            tc, shelf::qwen_hybrid::stage_gdn_layers(tc, stage),
+        gdn_layout_ = make_qwen35_gdn_state_layout_local(
+            tc, static_cast<std::uint32_t>(count_layer_topology(tc).gdn_layers),
             context_.local_gdn_key_heads, context_.local_gdn_value_heads);
     }
 
@@ -110,7 +109,6 @@ private:
 Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_tp_rank_model(
     const TpRankRuntimeConfig& config, gpu::GpuArena& arena, hipStream_t stream) {
     Qwen35LoadOptions load_options(config.load_options);
-    load_options.stage = config.pipeline_stage;
     auto model_result = Qwen35Model::load_tensor_parallel_from_safetensors(
         config.model_dir, config.tp_size, config.tp_rank, arena, stream, load_options);
     if (!model_result.ok()) return model_result.status();
@@ -121,7 +119,7 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_tp_rank_model(
     if (!context_result.ok()) return context_result.status();
 
     return std::unique_ptr<::shelf::runtime::TpRankModel>(std::make_unique<Qwen35TpRankModel>(
-        model_result.release(), context_result.release(), config.pipeline_stage));
+        model_result.release(), context_result.release()));
 }
 
 }  // namespace qwen35

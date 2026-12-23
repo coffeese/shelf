@@ -110,6 +110,11 @@ class ReplicaRouter:
                        for s in self._states]
             clef_lexs = [getattr(s.client.capabilities, "clef_max_lex_tokens", None)
                          for s in self._states]
+
+            def common_capability(name: str):
+                values = [getattr(state.client.capabilities, name, None) for state in self._states]
+                return values[0] if values and all(v == values[0] for v in values) else None
+
             self.capabilities = ComputeCapabilities(
                 prefix_cache=all(
                     bool(getattr(state.client.capabilities, "prefix_cache", False))
@@ -120,9 +125,41 @@ class ReplicaRouter:
                 prefix_cache_policy=getattr(first_caps, "prefix_cache_policy", None),
                 prefix_cache_host_bytes=sum(host_bytes) if None not in host_bytes else None,
                 max_seq_len=min((n for n in max_seq_lens if n is not None), default=None),
+                max_seq_len_auto=common_capability("max_seq_len_auto"),
+                kv_cache_dtype=common_capability("kv_cache_dtype"),
+                mtp_kv_cache_dtype=common_capability("mtp_kv_cache_dtype"),
+                kv_cache_dtype_auto=common_capability("kv_cache_dtype_auto"),
+                kv_tier=common_capability("kv_tier"),
+                mtp_enabled=common_capability("mtp_enabled"),
+                mtp_auto=common_capability("mtp_auto"),
+                mtp_drafts=common_capability("mtp_drafts"),
+                mtp_c1_auto_drafts=common_capability("mtp_c1_auto_drafts"),
+                mtp_c1_dyn_k=common_capability("mtp_c1_dyn_k"),
+                spec_mode=common_capability("spec_mode"),
+                spec_drafts=common_capability("spec_drafts"),
+                spec_adaptive=common_capability("spec_adaptive"),
+                spec_verify_budget=common_capability("spec_verify_budget"),
+                spec_budget_policy=common_capability("spec_budget_policy"),
+                ngram_enabled=common_capability("ngram_enabled"),
                 systemone=all(
                     bool(getattr(state.client.capabilities, "systemone", False))
                     for state in self._states
+                ),
+                vision_supported=all(
+                    bool(getattr(state.client.capabilities, "vision_supported", False))
+                    for state in self._states
+                ),
+                vision_gpu=all(
+                    bool(getattr(state.client.capabilities, "vision_gpu", False))
+                    for state in self._states
+                ),
+                vision_payload_format=(
+                    getattr(first_caps, "vision_payload_format", "none")
+                    if all(
+                        bool(getattr(state.client.capabilities, "vision_supported", False))
+                        for state in self._states
+                    )
+                    else "none"
                 ),
                 clef_max_prompt_tokens=min((n for n in clef_prompts if n is not None), default=None),
                 clef_max_questions=min((n for n in clef_qs if n is not None), default=None),
@@ -135,8 +172,22 @@ class ReplicaRouter:
         finally:
             self._close_shared_ple_fd()
 
+    @staticmethod
+    def _replica_alive(client: Any) -> bool:
+        return getattr(client, "fatal_error", None) is None and client.is_alive()
+
     def is_alive(self) -> bool:
-        return any(state.ready and state.client.is_alive() for state in self._states)
+        return any(state.ready and self._replica_alive(state.client) for state in self._states)
+
+    @property
+    def fatal_error(self) -> Optional[BaseException]:
+        if self.is_alive():
+            return None
+        for state in self._states:
+            error = getattr(state.client, "fatal_error", None)
+            if error is not None:
+                return error
+        return None
 
     @property
     def replica_count(self) -> int:
@@ -157,7 +208,7 @@ class ReplicaRouter:
     def health_summary(self) -> list[dict[str, Any]]:
         summary: list[dict[str, Any]] = []
         for state in self._states:
-            alive = bool(state.client.is_alive())
+            alive = bool(self._replica_alive(state.client))
             summary.append(
                 {
                     "replica_id": state.replica_id,
@@ -175,10 +226,10 @@ class ReplicaRouter:
         return summary
 
     def healthy_replica_count(self) -> int:
-        return sum(1 for state in self._states if state.ready and state.client.is_alive())
+        return sum(1 for state in self._states if state.ready and self._replica_alive(state.client))
 
     async def kv_stats(self, timeout: float = 5.0) -> Optional[ComputeKVStats]:
-        healthy = [state for state in self._states if state.ready and state.client.is_alive()]
+        healthy = [state for state in self._states if state.ready and self._replica_alive(state.client)]
         if not healthy:
             return None
         results = await asyncio.gather(
@@ -259,7 +310,7 @@ class ReplicaRouter:
                 self._prefix_lru.popitem(last=False)
 
     def _select_replica(self, prompt_ids: list[int]) -> tuple[_ReplicaState, list[bytes], bool]:
-        healthy = [state for state in self._states if state.ready and state.client.is_alive()]
+        healthy = [state for state in self._states if state.ready and self._replica_alive(state.client)]
         if not healthy:
             raise ComputeUnavailableError("no healthy compute replicas available")
         healthy_by_id = {state.replica_id: state for state in healthy}
@@ -333,6 +384,8 @@ class ReplicaRouter:
         presence_penalty: float = 0.0,
         reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
         prefix_cache_save_hint: int = 0,
+        mm_payload_path: Optional[str] = None,
+        mrope_delta: int = 0,
     ) -> dict:
         async with aclosing(
             self.generate_stream(
@@ -353,6 +406,8 @@ class ReplicaRouter:
                 presence_penalty=presence_penalty,
                 reasoning_soft_close_tokens=reasoning_soft_close_tokens,
                 prefix_cache_save_hint=prefix_cache_save_hint,
+                mm_payload_path=mm_payload_path,
+                mrope_delta=mrope_delta,
             )
         ) as stream:
             async for event in stream:
@@ -382,6 +437,8 @@ class ReplicaRouter:
         presence_penalty: float = 0.0,
         reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
         prefix_cache_save_hint: int = 0,
+        mm_payload_path: Optional[str] = None,
+        mrope_delta: int = 0,
     ) -> AsyncIterator[dict]:
         state, hashes, prefix_hit = self._select_replica(input_ids)
         prompt_tokens = len(input_ids)
@@ -394,6 +451,9 @@ class ReplicaRouter:
             extra_kwargs: dict[str, Any] = {}
             if prefix_cache_save_hint != 0:
                 extra_kwargs["prefix_cache_save_hint"] = prefix_cache_save_hint
+            if mm_payload_path:
+                extra_kwargs["mm_payload_path"] = mm_payload_path
+                extra_kwargs["mrope_delta"] = mrope_delta
             stream = state.client.generate_stream(
                 input_ids,
                 max_new_tokens,
@@ -424,7 +484,8 @@ class ReplicaRouter:
                         yield event
             if terminal is not None:
                 done = terminal["done"]
-                if hashes and isinstance(done, dict) and done.get("finish_reason") in ("stop", "length"):
+                if (not mm_payload_path and hashes and isinstance(done, dict)
+                        and done.get("finish_reason") in ("stop", "length")):
                     self._record_prefix(hashes, state.replica_id)
                 yield terminal
         finally:

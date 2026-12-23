@@ -1,4 +1,5 @@
 #include <shelf/kernels/fused/tp_combine.h>
+#include <shelf/components/gpu_mcu/generated/verified_sync_ops.h>
 #include <shelf/kernels/optimized/detail/rmsnorm_device.h>
 
 #include <hip/hip_fp16.h>
@@ -115,7 +116,7 @@ __device__ __forceinline__ void sum8(const uint16_t* own,
 
 __global__ __launch_bounds__(kThreads) void tp_sum_residual_bf16_kernel(
     TpSumResidualArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     const bool vectorized = ((
         reinterpret_cast<uintptr_t>(args.own) |
@@ -166,7 +167,7 @@ __global__ __launch_bounds__(kThreads) void tp_sum_residual_bf16_kernel(
 
 __global__ __launch_bounds__(kThreads) void tp_sum_hyper_apply_bf16_kernel(
     TpSumHyperApplyArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     const bool vectorized = ((
         reinterpret_cast<uintptr_t>(args.own) |
@@ -267,7 +268,7 @@ __device__ __forceinline__ void store_norm_chunk4(
 
 __global__ __launch_bounds__(256u) void tp_sum_hyper_apply_rmsnorm_single_kernel(
     TpSumHyperApplyRmsNormArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t row = blockIdx.x;
     if (row >= args.rows) return;
     const uint32_t tid = threadIdx.x;
@@ -327,7 +328,7 @@ __global__ __launch_bounds__(256u) void tp_sum_hyper_apply_rmsnorm_single_kernel
 
 __global__ __launch_bounds__(kThreads) void tp_split_residual_bf16_kernel(
     TpSplitResidualArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     if (args.src_is_f32) {
         const bool vectorized =
@@ -423,7 +424,7 @@ __global__ __launch_bounds__(kThreads) void tp_split_residual_bf16_kernel(
 template <bool kWithRmsNorm, bool kSrcF32>
 __global__ __launch_bounds__(256u) void tp_split_hyper_apply_single_kernel(
     TpSplitHyperApplyArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t row = blockIdx.x;
     if (row >= args.rows) return;
     const uint32_t tid = threadIdx.x;
@@ -502,7 +503,7 @@ __device__ __forceinline__ uint32_t tp_quad_index(uint64_t row, const uint64_t (
 
 __global__ __launch_bounds__(kThreads) void tp_quad_residual_bf16_kernel(
     TpQuadResidualArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     const uintptr_t src_bits = reinterpret_cast<uintptr_t>(args.src_q[0]) |
                                reinterpret_cast<uintptr_t>(args.src_q[1]) |
@@ -593,7 +594,7 @@ __global__ __launch_bounds__(kThreads) void tp_quad_residual_bf16_kernel(
 template <bool kWithRmsNorm, bool kSrcF32>
 __global__ __launch_bounds__(256u) void tp_quad_hyper_apply_single_kernel(
     TpQuadHyperApplyArgs args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t row = blockIdx.x;
     if (row >= args.rows) return;
     const uint32_t tid = threadIdx.x;
@@ -690,7 +691,7 @@ __device__ float tp_apply_sum(const TpSplitHyperApplyArgs& args, uint64_t row, u
 
 template <bool WithNorm, typename Args>
 __global__ __launch_bounds__(kThreads) void tp_hyper_apply_general_kernel(Args args) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t row = blockIdx.x;
     const auto* raw = static_cast<const uint16_t*>(args.raw) + row * args.raw_stride;
     const auto* injection = static_cast<const uint16_t*>(args.injection) + row * args.injection_stride;
@@ -1102,11 +1103,16 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
     __shared__ uint32_t s_rescale[kHc];
     __shared__ float s_scale;
 
+    if (tid == 0u) {
+        s_aborted = shelf::runtime::gpu_mcu::verified::sync::load_u32_acquire_system(args.aborted) != 0u;
+    }
+    __syncthreads();
+    if (s_aborted != 0u) return;
+
     for (uint32_t row = blockIdx.x; row < args.rows; row += gridDim.x) {
         if (row != blockIdx.x) __syncthreads();
         if (tid == 0u) {
             s_seq = args.my_seq[row] + 1u;
-            s_aborted = 0u;
         }
         if constexpr (kHasMoe) {
             if (tid < args.moe_top_k) {
@@ -1203,15 +1209,14 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
             }
         }
 
-        __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        __syncthreads();
+        shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys();
         if (tid == 0u) {
             const uint64_t flag_idx =
                 ((static_cast<uint64_t>(row) * 4u + slot) * kRanks + args.self_rank) * 16u;
 #pragma unroll
             for (uint32_t p = 0u; p < kPeers; ++p) {
-                __hip_atomic_store(args.peer_flags[p] + flag_idx, seq,
-                                   __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+                    args.peer_flags[p] + flag_idx, seq);
             }
         }
 
@@ -1250,9 +1255,9 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
             for (uint32_t rk = 0u; rk < kRanks; ++rk) {
                 if (rk == args.self_rank) continue;
                 uint32_t* fptr = args.my_flags + (row_slot_base + rk) * 16u;
-                while (__hip_atomic_load(fptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
-                    if ((++spin & 63u) == 0u && args.aborted != nullptr &&
-                        __hip_atomic_load(args.aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+                while (shelf::runtime::gpu_mcu::verified::sync::p2p_observe_epoch32_sys(fptr) != seq) {
+                    if ((++spin & 63u) == 0u &&
+                        shelf::runtime::gpu_mcu::verified::sync::load_u32_acquire_system(args.aborted) != 0u) {
                         s_aborted = 1u;
                         break;
                     }
@@ -1260,13 +1265,16 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
                 }
                 if (s_aborted != 0u) break;
             }
+            if (shelf::runtime::gpu_mcu::verified::sync::load_u32_acquire_system(args.aborted) != 0u) {
+                s_aborted = 1u;
+            }
             if (s_aborted == 0u) {
                 args.my_seq[row] = seq;
             }
         }
         __syncthreads();
         if (s_aborted != 0u) return;
-        __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
 
         float yv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         if (active) {
@@ -1396,13 +1404,94 @@ __global__ __launch_bounds__(512u) void tp4_oneshot_ar_bf16_kernel(Tp4OneShotArg
     }
 }
 
+__global__ __launch_bounds__(256u) void tp4_oneshot_ar_bf16_kernel_wide(Tp2WideArArgs args) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t vec8 = args.hidden >> 3u;
+    const uint64_t row_stride_u4 = vec8;
+    const uint64_t slot_stride_u4 = static_cast<uint64_t>(args.max_rows) * row_stride_u4;
+
+    __shared__ uint32_t s_seq;
+    __shared__ uint32_t s_aborted;
+
+    if (tid == 0u) {
+        s_aborted =
+            shelf::runtime::gpu_mcu::verified::sync::load_u32_acquire_system(args.aborted) != 0u;
+    }
+    __syncthreads();
+    if (s_aborted != 0u) return;
+
+    for (uint32_t row = blockIdx.x; row < args.rows; row += gridDim.x) {
+        if (row != blockIdx.x) __syncthreads();
+        if (tid == 0u) {
+            s_seq = args.my_seq[row] + 1u;
+        }
+        __syncthreads();
+        const uint32_t seq = s_seq;
+        const uint32_t slot = seq & 3u;
+        const uint16_t* own_row =
+            static_cast<const uint16_t*>(args.data) + static_cast<size_t>(row) * args.stride;
+        const uint64_t slot_base_u4 =
+            static_cast<uint64_t>(slot) * slot_stride_u4 +
+            static_cast<uint64_t>(row) * row_stride_u4;
+        uint4* peer_dst = reinterpret_cast<uint4*>(args.peer_inbox) + slot_base_u4;
+        for (uint32_t v = tid; v < vec8; v += blockDim.x) {
+            peer_dst[v] = *reinterpret_cast<const uint4*>(own_row + (v << 3u));
+        }
+
+        shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys();
+        if (tid == 0u) {
+            const uint64_t flag_idx = (static_cast<uint64_t>(row) * 4u + slot) * 16u;
+            shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+                args.peer_flags + flag_idx, seq);
+            uint32_t spin = 0u;
+            uint32_t* fptr = args.my_flags + flag_idx;
+            while (shelf::runtime::gpu_mcu::verified::sync::p2p_observe_epoch32_sys(fptr) != seq) {
+                if ((++spin & 63u) == 0u &&
+                    shelf::runtime::gpu_mcu::verified::sync::load_u32_acquire_system(args.aborted) != 0u) {
+                    s_aborted = 1u;
+                    break;
+                }
+                __builtin_amdgcn_s_sleep(1);
+            }
+            if (shelf::runtime::gpu_mcu::verified::sync::load_u32_acquire_system(args.aborted) != 0u) {
+                s_aborted = 1u;
+            }
+            if (s_aborted == 0u) {
+                args.my_seq[row] = seq;
+            }
+        }
+        __syncthreads();
+        if (s_aborted != 0u) return;
+        shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
+
+        uint16_t* dst_row =
+            static_cast<uint16_t*>(args.data) + static_cast<size_t>(row) * args.stride;
+        const volatile uint32_t* my_inbox32 =
+            reinterpret_cast<const volatile uint32_t*>(args.my_inbox);
+        for (uint32_t v = tid; v < vec8; v += blockDim.x) {
+            float yv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            const uint4 own_v = *reinterpret_cast<const uint4*>(dst_row + (v << 3u));
+            const uint64_t off32 = (slot_base_u4 + v) * 4u;
+            uint4 pv;
+            pv.x = my_inbox32[off32 + 0u];
+            pv.y = my_inbox32[off32 + 1u];
+            pv.z = my_inbox32[off32 + 2u];
+            pv.w = my_inbox32[off32 + 3u];
+            add_u4_bf16x8(own_v, yv);
+            add_u4_bf16x8(pv, yv);
+            *reinterpret_cast<uint4*>(dst_row + (v << 3u)) = pack_u4_bf16x8(yv);
+        }
+    }
+}
+
 }
 
 hipError_t launch_tp4_oneshot_ar_bf16(const Tp4OneShotArgs& args, hipStream_t stream) {
     if ((args.rank_count != 2u && args.rank_count != 4u) ||
         args.self_rank >= args.rank_count || args.rows == 0u || args.rows > 64u ||
         args.hidden == 0u || args.hidden > 4096u || (args.hidden & 7u) != 0u ||
-        args.my_inbox == nullptr || args.my_flags == nullptr || args.my_seq == nullptr) {
+        args.aborted == nullptr || args.my_inbox == nullptr || args.my_flags == nullptr ||
+        args.my_seq == nullptr) {
         return hipErrorInvalidValue;
     }
     const uint32_t peers = args.rank_count - 1u;
@@ -1442,6 +1531,19 @@ hipError_t launch_tp4_oneshot_ar_bf16(const Tp4OneShotArgs& args, hipStream_t st
     }
     return args.has_moe_combine ? dispatch_mode.template operator()<true, 4u>()
                                 : dispatch_mode.template operator()<false, 4u>();
+}
+
+hipError_t launch_tp2_wide_ar_bf16(const Tp2WideArArgs& args, hipStream_t stream) {
+    if (args.self_rank >= 2u || args.rows == 0u || args.rows > args.max_rows ||
+        args.hidden == 0u || (args.hidden & 7u) != 0u || args.stride < args.hidden ||
+        args.my_inbox == nullptr || args.peer_inbox == nullptr ||
+        args.my_flags == nullptr || args.peer_flags == nullptr ||
+        args.my_seq == nullptr || args.aborted == nullptr || args.data == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t grid = args.rows <= 32u ? args.rows : 32u;
+    tp4_oneshot_ar_bf16_kernel_wide<<<grid, 256u, 0, stream>>>(args);
+    return hipGetLastError();
 }
 
 namespace {
@@ -1611,29 +1713,30 @@ __device__ __forceinline__ bool ti8_wait_flag(uint32_t* my_flag, uint32_t seq, u
                                               uint32_t& s_aborted) {
     if (threadIdx.x == 0u) {
         uint32_t spin = 0u;
-        if (aborted && __hip_atomic_load(aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM))
+        if (shelf::runtime::gpu_mcu::verified::sync::p2p_abort_observed_sys(aborted))
             s_aborted = 1u;
-        while (!s_aborted && __hip_atomic_load(my_flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != seq) {
+        while (!s_aborted &&
+               shelf::runtime::gpu_mcu::verified::sync::p2p_observe_epoch32_sys(my_flag) != seq) {
             ++spin;
-            if ((spin & 63u) == 0u && aborted != nullptr &&
-                __hip_atomic_load(aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+            if ((spin & 63u) == 0u &&
+                shelf::runtime::gpu_mcu::verified::sync::p2p_abort_observed_sys(aborted)) {
                 s_aborted = 1u;
                 break;
             }
             if (spin >= kTwoShotMaxSpin) {
-                if (aborted != nullptr) {
-                    __hip_atomic_store(aborted, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-                }
+                shelf::runtime::gpu_mcu::verified::sync::p2p_publish_abort_sys(aborted);
                 s_aborted = 1u;
                 break;
             }
             __builtin_amdgcn_s_sleep(1);
         }
-        if (!s_aborted) __hip_atomic_store(my_flag, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        if (!s_aborted) {
+            shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(my_flag, 0u);
+        }
     }
     __syncthreads();
     if (s_aborted != 0u) return false;
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
     return true;
 }
 
@@ -2108,11 +2211,10 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
             }
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-    __syncthreads();
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys();
     if (tid == 0u) {
-        __hip_atomic_store(s_args.intra_flags + ti8_flag_offset(s_args.parity, 0u, b), s_args.seq,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+            s_args.intra_flags + ti8_flag_offset(s_args.parity, 0u, b), s_args.seq);
     }
     if (!ti8_wait_flag(s_args.my_flags + ti8_flag_offset(s_args.parity, 0u, b), s_args.seq,
                        s_args.aborted, s_aborted)) {
@@ -2171,11 +2273,10 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
             }
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-    __syncthreads();
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys();
     if (tid == 0u) {
-        __hip_atomic_store(s_args.cross_flags + ti8_flag_offset(s_args.parity, 1u, b), s_args.seq,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+            s_args.cross_flags + ti8_flag_offset(s_args.parity, 1u, b), s_args.seq);
     }
     if (!ti8_wait_flag(s_args.my_flags + ti8_flag_offset(s_args.parity, 1u, b), s_args.seq,
                        s_args.aborted, s_aborted)) {
@@ -2199,11 +2300,10 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
             }
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-    __syncthreads();
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys();
     if (tid == 0u) {
-        __hip_atomic_store(s_args.intra_flags + ti8_flag_offset(s_args.parity, 2u, b), s_args.seq,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+            s_args.intra_flags + ti8_flag_offset(s_args.parity, 2u, b), s_args.seq);
     }
 
     const uint64_t vec8_per_row = s_args.hidden >> 3u;
@@ -2224,12 +2324,13 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp4_twoshot_ti8_ar_bf16_kerne
     __syncthreads();
     if (tid == 0u && s_args.my_done_counter != nullptr && s_args.done_slot != nullptr) {
         uint32_t* cnt = s_args.my_done_counter + static_cast<uint64_t>(s_args.parity) * 16u;
-        const uint32_t prev = __hip_atomic_fetch_add(cnt, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        const uint32_t prev =
+            shelf::runtime::gpu_mcu::verified::sync::fetch_add_u32_acqrel_device(cnt, 1u);
         if (prev + 1u == tiles) {
-            __hip_atomic_store(cnt, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            __threadfence_system();
-            __hip_atomic_store(s_args.done_slot + s_args.self_rank, s_args.done_epoch,
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            shelf::runtime::gpu_mcu::verified::sync::publish_u32_relaxed_device(cnt, 0u);
+            shelf::runtime::gpu_mcu::verified::sync::fence_release_system();
+            shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+                s_args.done_slot + s_args.self_rank, s_args.done_epoch);
         }
     }
 }
@@ -2284,11 +2385,10 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_intra_ar_bf16_kernel(
             }
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-    __syncthreads();
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys();
     if (tid == 0u) {
-        __hip_atomic_store(args.peer_flags + ti8_flag_offset(args.parity, 0u, b), args.seq,
-                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+            args.peer_flags + ti8_flag_offset(args.parity, 0u, b), args.seq);
     }
     if (!ti8_wait_flag(args.my_flags + ti8_flag_offset(args.parity, 0u, b), args.seq,
                        args.aborted, s_aborted)) {
@@ -2301,14 +2401,164 @@ __global__ __launch_bounds__(kTwoShotThreads) void tp2_intra_ar_bf16_kernel(
     __syncthreads();
     if (tid == 0u && args.my_done_counter != nullptr && args.done_slot != nullptr) {
         uint32_t* cnt = args.my_done_counter + static_cast<uint64_t>(args.parity) * 16u;
-        const uint32_t prev = __hip_atomic_fetch_add(cnt, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        const uint32_t prev =
+            shelf::runtime::gpu_mcu::verified::sync::fetch_add_u32_acqrel_device(cnt, 1u);
         if (prev + 1u == tiles) {
-            __hip_atomic_store(cnt, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            __threadfence_system();
-            __hip_atomic_store(args.done_slot + args.self_rank, args.done_epoch,
-                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            shelf::runtime::gpu_mcu::verified::sync::publish_u32_relaxed_device(cnt, 0u);
+            shelf::runtime::gpu_mcu::verified::sync::fence_release_system();
+            shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+                args.done_slot + args.self_rank, args.done_epoch);
         }
     }
+}
+
+__device__ __forceinline__ void tp2_store_nt_u4(uint4* dst, uint4 v) {
+    shelf::runtime::gpu_mcu::verified::sync::p2p_store_b128_nt(dst, v.x, v.y, v.z, v.w);
+}
+
+template <Tp4OneShotMode kMode, bool kHasMoe>
+__global__ __launch_bounds__(kTwoShotThreads) void tp2_intra_rs_bf16_kernel(
+    Tp2IntraArArgs args) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t b = blockIdx.x;
+    const uint32_t tiles = gridDim.x;
+
+    __shared__ uint32_t s_aborted;
+    __shared__ float wave_sums[8];
+    __shared__ float s_inv;
+    __shared__ uint32_t s_rescale;
+    __shared__ float s_scale;
+    __shared__ int32_t s_row[16];
+    __shared__ float s_weight[16];
+    __shared__ float s_gate;
+    if (tid == 0u) s_aborted = 0u;
+    __syncthreads();
+
+    const uint32_t split = args.rs_split_row;
+    const uint32_t my_base = args.self_rank == 0u ? 0u : split;
+    const uint32_t my_rows = args.self_rank == 0u ? split : (args.rows - split);
+    const uint32_t peer_base = args.self_rank == 0u ? split : 0u;
+    const uint32_t peer_rows = args.self_rank == 0u ? (args.rows - split) : split;
+    const uint32_t pr0 = static_cast<uint32_t>((static_cast<uint64_t>(peer_rows) * b) / tiles);
+    const uint32_t pr1 = static_cast<uint32_t>((static_cast<uint64_t>(peer_rows) * (b + 1u)) / tiles);
+    const uint32_t mr0 = static_cast<uint32_t>((static_cast<uint64_t>(my_rows) * b) / tiles);
+    const uint32_t mr1 = static_cast<uint32_t>((static_cast<uint64_t>(my_rows) * (b + 1u)) / tiles);
+    const uint32_t vec8_per_row = args.hidden >> 3u;
+    uint4* peer_dst = static_cast<uint4*>(args.peer_recv);
+
+    if constexpr (kHasMoe) {
+        for (uint32_t lr = pr0; lr < pr1; ++lr) {
+            if (lr != pr0) __syncthreads();
+            const uint32_t row = peer_base + lr;
+            ti8_prepare_moe_row(args, row, tid, s_row, s_weight, s_gate);
+            const float gate = s_gate;
+            uint4* dst = peer_dst + static_cast<uint64_t>(lr) * vec8_per_row;
+            for (uint32_t v = tid; v < vec8_per_row; v += kTwoShotThreads) {
+                tp2_store_nt_u4(dst + v, ti8_compute_moe_vec8(args, row, v << 3u, s_row, s_weight, gate));
+            }
+        }
+    } else {
+        const uint16_t* own_base = static_cast<const uint16_t*>(args.own);
+        for (uint32_t lr = pr0; lr < pr1; ++lr) {
+            const uint32_t row = peer_base + lr;
+            const uint4* src = reinterpret_cast<const uint4*>(
+                own_base + static_cast<uint64_t>(row) * args.own_stride);
+            uint4* dst = peer_dst + static_cast<uint64_t>(lr) * vec8_per_row;
+            for (uint32_t v = tid; v < vec8_per_row; v += kTwoShotThreads) {
+                tp2_store_nt_u4(dst + v, src[v]);
+            }
+        }
+    }
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys();
+    if (tid == 0u) {
+        shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+            args.peer_flags + ti8_flag_offset(args.parity, 0u, b), args.seq);
+    }
+
+    if constexpr (kHasMoe) {
+        uint16_t* own_mut = static_cast<uint16_t*>(args.plain_out);
+        for (uint32_t lr = mr0; lr < mr1; ++lr) {
+            __syncthreads();
+            const uint32_t row = my_base + lr;
+            ti8_prepare_moe_row(args, row, tid, s_row, s_weight, s_gate);
+            const float gate = s_gate;
+            uint4* own_dst = reinterpret_cast<uint4*>(
+                own_mut + static_cast<uint64_t>(row) * args.own_stride);
+            for (uint32_t v = tid; v < vec8_per_row; v += kTwoShotThreads) {
+                own_dst[v] = ti8_compute_moe_vec8(args, row, v << 3u, s_row, s_weight, gate);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!ti8_wait_flag(args.my_flags + ti8_flag_offset(args.parity, 0u, b), args.seq,
+                       args.aborted, s_aborted)) {
+        return;
+    }
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
+
+    ti8_apply_epilogue_rows<kMode>(
+        args, args.my_recv, my_base, mr0, mr1, wave_sums, s_inv, s_rescale, s_scale);
+
+    __syncthreads();
+    if (tid == 0u && args.my_done_counter != nullptr && args.done_slot != nullptr) {
+        uint32_t* cnt = args.my_done_counter + static_cast<uint64_t>(args.parity) * 16u;
+        const uint32_t prev =
+            shelf::runtime::gpu_mcu::verified::sync::fetch_add_u32_acqrel_device(cnt, 1u);
+        if (prev + 1u == tiles) {
+            shelf::runtime::gpu_mcu::verified::sync::publish_u32_relaxed_device(cnt, 0u);
+            shelf::runtime::gpu_mcu::verified::sync::fence_release_system();
+            shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+                args.done_slot + args.self_rank, args.done_epoch);
+        }
+    }
+}
+
+__global__ __launch_bounds__(kTwoShotThreads) void tp2_sp_allgather_bf16_kernel(
+    Tp2AllGatherArgs args) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t b = blockIdx.x;
+    const uint32_t tiles = gridDim.x;
+
+    __shared__ uint32_t s_aborted;
+    if (tid == 0u) s_aborted = 0u;
+    __syncthreads();
+
+    if (tid == 0u) {
+        shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+            args.peer_flags + ti8_flag_offset(args.parity, 1u, b), args.seq);
+    }
+    if (!ti8_wait_flag(args.my_flags + ti8_flag_offset(args.parity, 1u, b), args.seq,
+                       args.aborted, s_aborted)) {
+        return;
+    }
+
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
+    const uint32_t my_base = args.self_rank == 0u ? 0u : args.split_row;
+    const uint32_t my_rows = args.self_rank == 0u ? args.split_row : (args.rows - args.split_row);
+    const uint32_t r0 = static_cast<uint32_t>((static_cast<uint64_t>(my_rows) * b) / tiles);
+    const uint32_t r1 = static_cast<uint32_t>((static_cast<uint64_t>(my_rows) * (b + 1u)) / tiles);
+    const uint32_t vec8_per_row = args.features >> 3u;
+    const uint16_t* src_base = static_cast<const uint16_t*>(args.my_buf);
+    uint16_t* dst_base = static_cast<uint16_t*>(args.peer_buf);
+    for (uint32_t lr = r0; lr < r1; ++lr) {
+        const uint64_t row_off = static_cast<uint64_t>(my_base + lr) * args.row_stride;
+        const uint4* src = reinterpret_cast<const uint4*>(src_base + row_off);
+        uint4* dst = reinterpret_cast<uint4*>(dst_base + row_off);
+        for (uint32_t v = tid; v < vec8_per_row; v += kTwoShotThreads) {
+            tp2_store_nt_u4(dst + v, src[v]);
+        }
+    }
+    shelf::runtime::gpu_mcu::verified::sync::p2p_send_release_barrier_sys();
+    if (tid == 0u) {
+        shelf::runtime::gpu_mcu::verified::sync::p2p_publish_epoch32_sys(
+            args.peer_flags + ti8_flag_offset(args.parity, 2u, b), args.seq);
+    }
+    if (!ti8_wait_flag(args.my_flags + ti8_flag_offset(args.parity, 2u, b), args.seq,
+                       args.aborted, s_aborted)) {
+        return;
+    }
+    shelf::runtime::gpu_mcu::verified::sync::fence_acquire_system();
 }
 
 __global__ __launch_bounds__(kTwoShotThreads) void tp_ti8_roundtrip_bf16_kernel(
@@ -2344,7 +2594,7 @@ hipError_t launch_tp4_twoshot_ti8_ar_bf16(const Tp4TwoShotTi8Args& args, hipStre
         args.hidden == 0u || (args.hidden & 31u) != 0u || args.seq == 0u) {
         return hipErrorInvalidValue;
     }
-    if (args.my_s1_recv == nullptr || args.intra_s1_recv == nullptr ||
+    if (args.aborted == nullptr || args.my_s1_recv == nullptr || args.intra_s1_recv == nullptr ||
         args.my_s2_recv == nullptr || args.cross_s2_recv == nullptr ||
         args.my_s2_self == nullptr || args.my_s3_recv == nullptr ||
         args.intra_s3_recv == nullptr || args.my_flags == nullptr ||
@@ -2453,7 +2703,7 @@ hipError_t launch_tp2_intra_ar_bf16(const Tp2IntraArArgs& args, hipStream_t stre
         args.own_stride < args.hidden || (args.own_stride & 7u) != 0u || args.seq == 0u) {
         return hipErrorInvalidValue;
     }
-    if (args.my_recv == nullptr || args.peer_recv == nullptr ||
+    if (args.aborted == nullptr || args.my_recv == nullptr || args.peer_recv == nullptr ||
         args.my_flags == nullptr || args.peer_flags == nullptr || args.own == nullptr) {
         return hipErrorInvalidValue;
     }
@@ -2516,6 +2766,37 @@ hipError_t launch_tp2_intra_ar_bf16(const Tp2IntraArArgs& args, hipStream_t stre
             }
         }
     }
+    if (args.rs_split_row != 0u) {
+        if (args.peer_written || args.rs_split_row >= args.rows) {
+            return hipErrorInvalidValue;
+        }
+        const uint32_t other_half = args.rows - args.rs_split_row;
+        const uint32_t min_half = args.rs_split_row < other_half ? args.rs_split_row : other_half;
+        const uint32_t rs_grid = min_half < kTp4TwoShotMaxTiles ? min_half : kTp4TwoShotMaxTiles;
+        auto launch_rs = [&]<bool kHasMoe>() -> hipError_t {
+            switch (args.mode) {
+                case Tp4OneShotMode::Plain:
+                    tp2_intra_rs_bf16_kernel<Tp4OneShotMode::Plain, kHasMoe>
+                        <<<rs_grid, kTwoShotThreads, 0, stream>>>(args);
+                    return hipGetLastError();
+                case Tp4OneShotMode::ResidualAdd:
+                    tp2_intra_rs_bf16_kernel<Tp4OneShotMode::ResidualAdd, kHasMoe>
+                        <<<rs_grid, kTwoShotThreads, 0, stream>>>(args);
+                    return hipGetLastError();
+                case Tp4OneShotMode::HyperApply:
+                    tp2_intra_rs_bf16_kernel<Tp4OneShotMode::HyperApply, kHasMoe>
+                        <<<rs_grid, kTwoShotThreads, 0, stream>>>(args);
+                    return hipGetLastError();
+                case Tp4OneShotMode::HyperApplyRmsNorm:
+                    tp2_intra_rs_bf16_kernel<Tp4OneShotMode::HyperApplyRmsNorm, kHasMoe>
+                        <<<rs_grid, kTwoShotThreads, 0, stream>>>(args);
+                    return hipGetLastError();
+            }
+            return hipErrorInvalidValue;
+        };
+        return args.has_moe_combine ? launch_rs.template operator()<true>()
+                                    : launch_rs.template operator()<false>();
+    }
     const uint32_t grid = args.rows < kTp4TwoShotMaxTiles ? args.rows : kTp4TwoShotMaxTiles;
     auto launch_tp2 = [&]<bool kPeerWritten, bool kHasMoe>() -> hipError_t {
         switch (args.mode) {
@@ -2541,6 +2822,26 @@ hipError_t launch_tp2_intra_ar_bf16(const Tp2IntraArArgs& args, hipStream_t stre
     if (args.has_moe_combine) return launch_tp2.template operator()<false, true>();
     return args.peer_written ? launch_tp2.template operator()<true, false>()
                              : launch_tp2.template operator()<false, false>();
+}
+
+hipError_t launch_tp2_sp_allgather_bf16(const Tp2AllGatherArgs& args, hipStream_t stream) {
+    if (args.aborted == nullptr || args.self_rank >= 2u || args.parity > 1u || args.rows < 2u ||
+        args.split_row == 0u || args.split_row >= args.rows ||
+        args.features == 0u || (args.features & 7u) != 0u ||
+        args.row_stride < args.features || (args.row_stride & 7u) != 0u ||
+        args.seq == 0u || args.my_buf == nullptr || args.peer_buf == nullptr ||
+        args.my_flags == nullptr || args.peer_flags == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    if (((reinterpret_cast<uintptr_t>(args.my_buf) |
+          reinterpret_cast<uintptr_t>(args.peer_buf)) & 15u) != 0u) {
+        return hipErrorInvalidValue;
+    }
+    const uint32_t other_half = args.rows - args.split_row;
+    const uint32_t min_half = args.split_row < other_half ? args.split_row : other_half;
+    const uint32_t grid = min_half < 32u ? min_half : 32u;
+    tp2_sp_allgather_bf16_kernel<<<grid, kTwoShotThreads, 0, stream>>>(args);
+    return hipGetLastError();
 }
 
 hipError_t launch_tp_ti8_roundtrip_bf16(const void* src, void* wire, void* dst,

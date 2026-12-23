@@ -1,14 +1,14 @@
 #pragma once
 
-#include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/device_completion.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/fsm_worker.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/mcu_chain.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/retained_packet.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/wall_clock.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
+#include <shelf/components/gpu_mcu/execution/micro_fsm.h>
+#include <shelf/components/gpu_mcu/infrastructure/aql.h>
+#include <shelf/components/gpu_mcu/infrastructure/cu_partition.h>
+#include <shelf/components/gpu_mcu/infrastructure/device_completion.h>
+#include <shelf/components/gpu_mcu/infrastructure/fsm_worker.h>
+#include <shelf/components/gpu_mcu/infrastructure/mcu_chain.h>
+#include <shelf/components/gpu_mcu/infrastructure/retained_packet.h>
+#include <shelf/components/gpu_mcu/infrastructure/wall_clock.h>
+#include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
 
 #include <hip/hip_runtime.h>
 
@@ -299,7 +299,7 @@ struct ProbeRig {
     bool drain_queue(uint32_t timeout_ms) const {
         const auto deadline =
             std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-        while (queue.host_consumed_index() < queue.host_queued_index()) {
+        while (!mcu::aql_index_reached(queue.host_consumed_index(), queue.host_queued_index())) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 return false;
             }
@@ -350,7 +350,7 @@ struct ProbeRig {
     bool close() {
         bool ok = true;
         if (fsm.valid()) {
-            if (!fsm.shutdown().ok()) ok = false;
+            if (!fsm.shutdown(&queue).ok()) ok = false;
         }
         if (copy_stream != nullptr) {
             if (hipStreamDestroy(copy_stream) != hipSuccess) ok = false;

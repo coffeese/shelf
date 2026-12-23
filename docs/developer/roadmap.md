@@ -71,10 +71,8 @@ BF16 / FP8 構成でのカテゴリ別計測は未実施であり、`docs/perf/c
 - DFlash2 の drafter footprint を詰める。session slot の見積 0.34 GiB に対し実測
   0.094 GiB で、TP2 の KV auto-fit が約 1 GiB 過剰に確保している
   （`dflash2_footprint.cpp` の spec workspace 項）。
-- working set reserve を正確にする。既定は auto（`executor_footprint.h` の
-  `52 × Npad × hidden × 2`）だが、`create_model_executor` を plan（graph lowering +
-  `build_program_set`）と create（arena 確保）へ分けられれば program workspace の
-  実値を使える。TP2 では rank の shard 分だけ過大（見積 2.06 GiB / 実測 1.16 GiB）。
+- working set reserve を正確にする。`plan_executor` は `DirectForwardPlanSpec` の
+  `workspace_bytes` から `ExecutorPlan::arena_bytes` を算出する。
 
 ## 7. CLI / E2E
 
@@ -103,22 +101,6 @@ BF16 / FP8 構成でのカテゴリ別計測は未実施であり、`docs/perf/c
     FP8 は DRAM 起点で床の 1.05〜1.3 倍で、残りは `17408:5120` と `12288:5120` の rows ≥48。
   - router 側は decode で 1.73 ms/token（4.5%）。`moe_router` は帯域限界の 3.6 倍、
     `moe_slot_scan` は prefill で 15 倍。融合（router + top-k + slot_scan + scatter）が候補。
-
-## 9. Pipeline parallel
-
-PP の layer split・host hand-off・E2E は実装済み。以下は未対応または未検証。
-
-- DFlash2 speculative decode、prefix cache、hidden taps / `--dump-logits`、MTP block
-  との併用（現行は PP と併用できない）。
-- decode と prefill が同じ batch に混在する実行（§3 の mixed batch と同じ。
-  PP coordinator は現在 `unsupported` を返す）。
-- stage 間 overlap（現行は pinned host 経由の直列 hand-off。性能最適化は未着手）。
-- 3 stage 以上の実機検証（この環境は 2 GPU のため PP=2 のみ実測）。
-- stage 0 の KV page 数に全 stage を合わせる制約の解消
-  （非対称 layer 分割または stage ごとの page 数指定）。
-- dense checkpoint の PP=2 prefill / decode を warmup + 複数 run で測る。
-  grouped expert（Qwen3.6-35B-A3B）の PP=2 は E2E で prompt 512 / 1024 / 1943 token を
-  2 run ずつ測り `docs/perf/current.md` へ記録済み。
 
 ## 10. 階層 KV キャッシュ（`kv-tier` / L3 オフロード）
 

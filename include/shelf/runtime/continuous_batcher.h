@@ -1,23 +1,28 @@
 #pragma once
 
 #include <shelf/runtime/runtime_request.h>
-#include <shelf/runtime/scheduling_types.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <shelf/runtime/dflash2/dflash2_session_pool.h>
-#include <shelf/runtime/gdn_spec_history.h>
-#include <shelf/runtime/online_ngram.h>
+#include <shelf/runtime/spec/gdn_spec_history.h>
+#include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/runtime/token_budget_scheduler.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/ple_prefetch_worker.h>
+#include <shelf/runtime/token_prefetcher.h>
 #include <shelf/runtime/tp/tp_batch_hook.h>
 #include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/runtime/prefix_cache.h>
 #include <shelf/runtime/spec/spec_coordinator.h>
-#include <shelf/runtime/speculative_budget.h>
+#include <shelf/components/spec/speculative_budget.h>
 #include <shelf/core/status.h>
 #include <hip/hip_runtime.h>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <unordered_map>
 #include <vector>
@@ -141,7 +146,7 @@ class ContinuousBatcher {
         uint32_t max_new_tokens,
         const SamplingConfig& sampling,
         const ThinkingBudget& thinking,
-        const PostThinkingSampling& post_thinking = {});
+        const scheduling::PostThinkingSampling& post_thinking = {});
 
     Result<uint64_t> submit(
         std::vector<int32_t> input_tokens,
@@ -149,7 +154,7 @@ class ContinuousBatcher {
         const SamplingConfig& sampling,
         bool speculative_decode,
         const ThinkingBudget& thinking,
-        const PostThinkingSampling& post_thinking = {});
+        const scheduling::PostThinkingSampling& post_thinking = {});
 
     Status cancel(uint64_t id);
 
@@ -190,6 +195,23 @@ class ContinuousBatcher {
         prefix_cache_ = cache;
     }
 
+    using VisionEncodeFn = std::function<Status(
+        const bf16_t* pixel_values_host,
+        uint32_t num_patches,
+        const uint32_t* grid_thw_host,
+        uint32_t num_images,
+        bf16_t* out_embeds_dev,
+        uint32_t out_embed_rows,
+        hipStream_t stream,
+        double* encode_ms_out)>;
+
+    void set_vision_encoder(VisionEncodeFn fn) noexcept { vision_encode_ = std::move(fn); }
+
+    Status set_multimodal_prefill(
+        uint64_t id,
+        std::shared_ptr<MultimodalPrefillState> mm,
+        int32_t mrope_delta = 0);
+
     Status set_dflash2(const DFlash2BatcherBinding& binding);
     void clear_dflash2() noexcept { dflash_ = DFlash2BatcherBinding{}; }
 
@@ -212,6 +234,8 @@ class ContinuousBatcher {
 
     Status finish_request(RuntimeRequest& request, FinishReason reason, hipStream_t stream);
 
+    Status ensure_mm_embeds_device(RuntimeRequest& request);
+
     void prefix_save_prefill(RuntimeRequest& request);
 
     void prefix_begin_capture(RuntimeRequest& request);
@@ -224,6 +248,8 @@ class ContinuousBatcher {
     Status open_dflash2_context(RuntimeRequest& request);
 
     Status open_dflash2_session(RuntimeRequest& request);
+
+    Status open_dflash2_sessions_batch(std::span<RuntimeRequest*> batch_requests);
 
     Status collect_dflash2_round(std::vector<RuntimeRequest*>& active,
                                  DFlash2RoundState& state, bool& executed);
@@ -256,9 +282,12 @@ class ContinuousBatcher {
     KVCapacityManager capacity_;
     TpBatchHook* tp_batch_hook_ = nullptr;
     PrefixCache* prefix_cache_ = nullptr;
+    VisionEncodeFn vision_encode_{};
     std::array<uint64_t, 64> recent_prefill_branches_{};
     DFlash2BatcherBinding dflash_{};
     uint64_t adaptive_round_ = 0;
+    bool dflash_auto_ar_active_ = false;
+    uint32_t dflash_auto_ar_low_rounds_ = 0u;
     uint32_t prefill_chunks_since_decode_ = 0;
 
     struct NgramTreeMetadata {
@@ -290,7 +319,7 @@ class ContinuousBatcher {
     std::unique_ptr<SharedNgramCache> shared_ngram_cache_;
     OnlineNgramStats completed_ngram_stats_{};
     spec::SpecDecodeCoordinator spec_coordinator_{};
-    std::unique_ptr<PlePrefetchWorker> ple_worker_;
+    std::unique_ptr<ITokenPrefetcher> token_prefetcher_;
 
     uint64_t next_id_ = 0;
 

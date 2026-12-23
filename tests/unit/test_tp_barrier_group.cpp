@@ -70,6 +70,7 @@ static void arrive_both(TpBarrierGroup& group, const TpSumTarget& rank0,
 static void test_abort_reports_reason() {
     TpBarrierGroup group(2, {0, 1}, nullptr);
 
+    check(group.rank_count() == 2u, "pair barrier exposes two ranks");
     check(!group.aborted(), "fresh barrier group is not aborted");
     check(group.abort_status().ok(), "fresh barrier group has no abort reason");
 
@@ -137,6 +138,13 @@ static void test_collective_megakernel_choice() {
             auto result = group.agree_on_megakernel(first_rank || peer_eligible);
             check(result.ok() && result.value() == peer_eligible, "collective kernel choice");
         }
+        using Plan = shelf::runtime::TpMegakernelPlan;
+        const Plan expected{124u, 16u, true, true};
+        for (auto plan : {Plan{}, Plan{128u, 16u, true, true}, Plan{124u, 1u, true, true},
+                          Plan{124u, 16u, false, true}, Plan{124u, 16u, true, false}, expected}) {
+            auto result = group.agree_on_megakernel(true, first_rank ? expected : plan);
+            check(result.ok() && result.value() == (plan == expected), "collective MCU plan agreement");
+        }
     };
     std::thread peer(run, false);
     run(true);
@@ -145,6 +153,7 @@ static void test_collective_megakernel_choice() {
 
 static void test_collective_continuous_graph_choice() {
     TpBarrierGroup group(4, {0, 1, 2, 3}, nullptr);
+    check(group.rank_count() == 4u, "quad barrier exposes four ranks");
     auto run = [&](int r) {
         auto r1 = group.agree_on_continuous_graph(true);
         check(r1.ok() && r1.value(), "continuous graph agreement all-true");

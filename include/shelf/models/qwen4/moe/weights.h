@@ -4,7 +4,6 @@
 #include <shelf/core/status.h>
 #include <shelf/models/qwen4/model/config.h>
 #include <shelf/models/qwen4/model/weights.h>
-#include <shelf/runtime/parallel/stage_range.h>
 #include <shelf/weights/matrix_weight.h>
 #include <shelf/weights/pinned_host_arena.h>
 
@@ -17,15 +16,6 @@
 namespace shelf {
 namespace qwen4 {
 namespace moe {
-
-// One routed-expert projection of one rank is the shared rank-3 MatrixWeight form:
-// experts are contiguous global indices [expert_begin, expert_begin + experts), and the
-// encoding-specific plane (EXL3 trellis / MXFP4 native) is described by MatrixWeight.
-struct Qwen4ExpertRange {
-    std::uint32_t global_experts = 0;
-    std::uint32_t local_experts = 0;
-    std::uint32_t expert_begin = 0;
-};
 
 // The routed-expert FFN of one layer: a router, the routed planes and the shared expert.
 // This is the FFN weight view; the body view of the same layer is Qwen4LayerWeights.
@@ -44,7 +34,7 @@ struct Qwen4MoeWeights {
     shelf::weights::MatrixWeight gate_experts_host;
     shelf::weights::MatrixWeight up_experts_host;
     shelf::weights::MatrixWeight down_experts_host;
-    Qwen4ExpertRange experts;
+    std::uint32_t num_experts = 0;
 };
 
 inline void note_exl3_linear(const Qwen4MoeWeights& w,
@@ -77,6 +67,7 @@ struct Qwen4MoeRankWeights : Qwen4RankWeights {
     shelf::gpu::Tensor expert_route_freq;
     std::uint32_t vram_experts = 0;
     std::uint32_t host_experts = 0;
+    bool mtp_only = false;
 
     [[nodiscard]] std::uint64_t resident_bytes() const noexcept;
     [[nodiscard]] std::uint64_t host_expert_bytes() const noexcept {
@@ -109,17 +100,11 @@ using MtpWeights = Qwen4MtpWeights;
 struct LoadOptions {
     std::uint32_t tp_size = 1;
     std::uint32_t tp_rank = 0;
-    std::uint32_t ep_size = 1;
-    std::uint32_t ep_rank = 0;
-    bool ep_enabled = false;
-    std::uint32_t backbone_tp_size = 0;
-    std::uint32_t backbone_tp_rank = 0;
     bool verify_quantized_payload_crc = false;
     bool load_mtp = false;
     bool mtp_split = false;
     bool mtp_only = false;
     bool quantize_lm_head_int8_w32 = true;
-    shelf::runtime::PipelineStage stage;
 };
 
 // The staging-plane geometry of this rank's linears. The FFN view is added on top of the
@@ -141,18 +126,14 @@ inline shelf::weights::Exl3LinearShape mtp_exl3_linear_shape(
 // Logical checkpoint names this rank asks the HF reader for, excluding the PLE table.
 std::vector<std::string> rank_logical_names(
     const qwen4::Qwen4TextConfig& config, std::uint32_t tp_size,
-    std::uint32_t tp_rank, bool load_mtp = false, bool mtp_only = false,
-    const shelf::runtime::PipelineStage& stage = {}, std::uint32_t ep_size = 0u,
-    std::uint32_t ep_rank = 0u, bool mtp_split = false);
+    std::uint32_t tp_rank, bool load_mtp = false, bool mtp_only = false);
 
 Result<RankWeights> load_rank(const std::string& model_dir, gpu::GpuArena& arena,
                               hipStream_t stream, const LoadOptions& options = {});
 
 Status validate_rank(const RankWeights& weights,
                      const qwen4::Qwen4TextConfig& config,
-                     std::uint32_t tp_size, std::uint32_t tp_rank,
-                     std::uint32_t ep_size = 0u, std::uint32_t ep_rank = 0u,
-                     std::uint32_t expert_tp_size = 0u);
+                     std::uint32_t tp_size, std::uint32_t tp_rank);
 
 }  // namespace moe
 }  // namespace qwen4

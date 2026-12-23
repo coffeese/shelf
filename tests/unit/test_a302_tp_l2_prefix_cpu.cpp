@@ -51,7 +51,7 @@ void test_rotg4_sink_tiered_memory_plan() {
     check(d.usable_tokens >= in.requested_context_tokens, "usable_tokens covers requested context");
 }
 
-void test_qwen38_flash_next_2gpu_ep2_2mi_plan() {
+void test_qwen38_flash_next_2gpu_tp2_2mi_plan() {
     constexpr std::size_t kGiB = 1024ull * 1024ull * 1024ull;
     struct Scenario {
         uint32_t ctx_tokens;
@@ -72,14 +72,14 @@ void test_qwen38_flash_next_2gpu_ep2_2mi_plan() {
         in.kv_heads = 1u;
         in.head_dim = 256u;
         in.dtype = kn::KVCacheDType::ROTG4;
-        in.rotg4_format = kn::RotG4KVCacheFormat{4u, 4u, 0u};
+        in.rotg4_format = kn::RotG4KVCacheFormat{4u, 4u, 16u};
         in.requested_context_tokens = sc.ctx_tokens;
         in.max_concurrent_requests = sc.max_conc;
         in.kv_vram_tokens = sc.vram_cap;
 
         auto rank0 = rt::plan_memory_budget(in, rt::MemoryTopology::TensorParallel);
         auto rank1 = rt::plan_memory_budget(in, rt::MemoryTopology::TensorParallel);
-        check(rank0.ok() && rank1.ok(), "Flash-Next EP2 2Mi plan succeeds on both ranks");
+        check(rank0.ok() && rank1.ok(), "Flash-Next TP2 2Mi plan succeeds on both ranks");
         if (!rank0.ok() || !rank1.ok()) continue;
 
         const auto& d0 = rank0.value();
@@ -133,13 +133,13 @@ void test_topology_capacity_tiered_alignment() {
             make_member(4097u, 126976u, 2048u),
         };
         auto cap = rt::topology_capacity(members, 2u, 16u);
-        check(cap.ok(), "TP2/EP2 uniform tiered topology succeeds");
+        check(cap.ok(), "TP2 uniform tiered topology succeeds");
         if (cap.ok()) {
             check(cap.value().vram_pages == 4097u &&
                   cap.value().host_pages == 126976u &&
                   cap.value().far_lru_slots_per_layer == 2048u &&
                   cap.value().physical_pages == 131073u,
-                  "TP2/EP2 tiered fields preserved");
+                  "TP2 tiered fields preserved");
         }
     }
 
@@ -151,7 +151,7 @@ void test_topology_capacity_tiered_alignment() {
             make_member(4097u, 126976u, 4096u),
         };
         auto cap = rt::topology_capacity(members, 4u, 16u);
-        check(cap.ok(), "TP4/EP4 uniform tiered topology succeeds");
+        check(cap.ok(), "TP4 uniform tiered topology succeeds");
     }
 
     {
@@ -199,8 +199,8 @@ void test_capacity_limits() {
     constexpr std::size_t gib = 1ull << 30;
     rt::HostKVMemoryBudget host;
     check(!host.reserve(1u, 0u).ok(), "unknown available RAM fails closed");
-    check(host.reserve(50u * gib, 100u * gib).ok(), "first pipeline stage fits");
-    check(!host.reserve(41u * gib, 50u * gib).ok(), "cumulative PP budget preserves 10 percent");
+    check(host.reserve(50u * gib, 100u * gib).ok(), "first host KV reservation fits");
+    check(!host.reserve(41u * gib, 50u * gib).ok(), "cumulative host KV budget preserves 10 percent");
     check(host.reserve(40u * gib, 50u * gib).ok(), "exact threshold remains usable");
     check(!host.reserve(SIZE_MAX, 50u * gib).ok(), "aggregate byte overflow rejected");
     setenv(name, "1", 1);
@@ -217,7 +217,7 @@ void test_capacity_limits() {
     in.kv_heads = 1;
     in.head_dim = 256;
     in.dtype = kn::KVCacheDType::ROTG4;
-    in.rotg4_format = {4u, 4u, 0u};
+    in.rotg4_format = {4u, 4u, 16u};
     in.requested_context_tokens = 512;
     in.kv_vram_tokens = 1;
     auto tiny = rt::plan_memory_budget(in, rt::MemoryTopology::TensorParallel);
@@ -247,14 +247,14 @@ void test_bench_cli_and_suite_spec_parsing() {
         std::string err;
         auto args = std::vector<std::string>{
             "kv-tier", "--model-dir", "m", "--prompt-corpus", "p.txt", "--out", "o.json",
-            "--kv-cache-dtype", "rotg4:k4v4:s0",
-            "--kv-vram-tokens", "65536", "--kv-vram-sink-tokens", "1024",
+            "--kv-cache-dtype", "rotg4:k4v4",
+            "--kv-vram-tokens", "65536",
             "--kv-l2-cache-mb", "64"};
         auto argv = to_argv(args);
         const bool ok = shelf::bench::parse_kv_tier_cli(
             static_cast<int>(argv.size()), argv.data(), opts, help, err);
-        check(ok && !help, "kv-tier CLI accepts tiered flags including sink >= 512");
-        check(opts.kv_vram_tokens == 65536u && opts.kv_vram_sink_tokens == 1024u &&
+        check(ok && !help, "kv-tier CLI accepts tiered flags");
+        check(opts.kv_vram_tokens == 65536u &&
               opts.kv_l2_cache.mode == st::FarLruMode::FixedMb && opts.kv_l2_cache.max_mb == 64u,
               "kv-tier CLI parsed exact tiered values");
     }
@@ -265,14 +265,14 @@ void test_bench_cli_and_suite_spec_parsing() {
         std::string err;
         auto args = std::vector<std::string>{
             "multi-turn", "--model-dir", "m", "--prompt-corpus", "p.txt", "--out", "o.json",
-            "--kv-cache-dtype", "rotg4:k4v4:s0",
-            "--kv-vram-tokens", "32768", "--kv-vram-sink-tokens", "512",
+            "--kv-cache-dtype", "rotg4:k4v4",
+            "--kv-vram-tokens", "32768",
             "--kv-l2-cache-mb", "0"};
         auto argv = to_argv(args);
         const bool ok = shelf::bench::parse_multi_turn_cli(
             static_cast<int>(argv.size()), argv.data(), opts, help, err);
         check(ok && !help, "multi-turn CLI accepts tiered flags");
-        check(opts.kv_vram_tokens == 32768u && opts.kv_vram_sink_tokens == 512u &&
+        check(opts.kv_vram_tokens == 32768u &&
               opts.kv_l2_cache.mode == st::FarLruMode::Disabled,
               "multi-turn CLI parsed exact tiered values");
     }
@@ -283,12 +283,12 @@ void test_bench_cli_and_suite_spec_parsing() {
         std::string err;
         auto args = std::vector<std::string>{
             "suite", "--model-dir", "m", "--kv-vram-tokens", "65536",
-            "--kv-vram-sink-tokens", "1024", "--kv-l2-cache-mb", "128"};
+            "--kv-l2-cache-mb", "128"};
         auto argv = to_argv(args);
         const bool ok = shelf::bench::parse_suite_cli(
             static_cast<int>(argv.size()), argv.data(), opts, help, err);
         check(ok && !help, "suite CLI accepts tiered flags");
-        check(opts.kv_vram_tokens == 65536u && opts.kv_vram_sink_tokens == 1024u &&
+        check(opts.kv_vram_tokens == 65536u &&
               opts.kv_l2_cache.mode == st::FarLruMode::FixedMb && opts.kv_l2_cache.max_mb == 128u,
               "suite CLI parsed exact tiered values");
     }
@@ -297,7 +297,7 @@ void test_bench_cli_and_suite_spec_parsing() {
         shelf::bench::SuiteOptions opts{};
         std::string err;
         const std::string json =
-            R"({"model_dir":"m","kv_cache_dtype":"rotg4:k4v4:s0","kv_vram_tokens":65536,"kv_vram_sink_tokens":1024,"kv_l2_cache_mb":"64"})";
+            R"({"model_dir":"m","kv_cache_dtype":"rotg4:k4v4","kv_vram_tokens":65536,"kv_vram_sink_tokens":1024,"kv_l2_cache_mb":"64"})";
         const bool ok = shelf::bench::load_suite_spec_json(json, opts, err);
         check(ok, "suite spec JSON accepts tiered KV fields");
         check(opts.kv_vram_tokens == 65536u && opts.kv_vram_sink_tokens == 1024u &&
@@ -323,7 +323,7 @@ void test_bench_cli_and_suite_spec_parsing() {
 
 int main() {
     test_rotg4_sink_tiered_memory_plan();
-    test_qwen38_flash_next_2gpu_ep2_2mi_plan();
+    test_qwen38_flash_next_2gpu_tp2_2mi_plan();
     test_topology_capacity_tiered_alignment();
     test_capacity_limits();
     test_bench_cli_and_suite_spec_parsing();

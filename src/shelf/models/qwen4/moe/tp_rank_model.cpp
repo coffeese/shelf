@@ -1,26 +1,28 @@
+#include <shelf/models/qwen4/model/tensor_parallel_context.h>
 #include <shelf/models/qwen4/model/ple_geometry.h>
-#include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
+#include <shelf/models/qwen4/model/mtp_draft_geometry.h>
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/moe/tp_rank_model.h>
 #include <shelf/core/runtime_tuning.h>
 
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
-#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/kernels/arch/qsa/qsa.h>
 #include <shelf/models/qwen4/model/config.h>
-#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
-#include <shelf/models/common/qwen_hybrid/tensor_partition.h>
+#include <shelf/models/qwen4/model/mcu_batch_mtp.h>
+#include <shelf/models/qwen4/model/gdn_state_layout.h>
+#include <shelf/models/qwen4/weights/tp_plan.h>
 #include <shelf/runtime/executor.h>
 #include <shelf/runtime/executor_footprint.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
-#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
 #include <shelf/models/qwen4/moe/model.h>
 #include <shelf/models/qwen4/moe/executor_definition.h>
 #include <shelf/models/qwen4/model/executor_footprint.h>
 #include <shelf/models/tp_rank_model.h>
-#include <shelf/runtime/graph/grouped_row_shape.h>
+#include <shelf/kernels/types/grouped_row_shape.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
-#include <shelf/runtime/program/moe_plan_scratch.h>
+#include <shelf/runtime/execution/moe_plan_scratch.h>
 
 #include <memory>
 #include <mutex>
@@ -35,10 +37,10 @@ namespace moe {
 namespace {
 
 namespace q35r = shelf::runtime;
-namespace qhy = shelf::qwen_hybrid;
+namespace qhy = shelf::qwen4;
 
 std::mutex prefetched_ple_mutex;
-std::unordered_map<std::string, std::shared_ptr<const qwen_backbone::PleTable>> prefetched_ple;
+std::unordered_map<std::string, std::shared_ptr<const qwen4::PleTable>> prefetched_ple;
 
 using ::shelf::models::TpRankModel;
 
@@ -46,19 +48,18 @@ class Qwen4MoeTpRankModel final : public TpRankModel {
 public:
     Qwen4MoeTpRankModel(Qwen4MoeModel&& model,
                         ::shelf::runtime::TensorParallelContext&& context,
-                        std::uint32_t max_context_tokens,
-                        const ::shelf::runtime::PipelineStage& stage)
+                        std::uint32_t max_context_tokens)
         : model_(std::move(model)), context_(context),
           max_context_tokens_(max_context_tokens) {
         const auto& tc = model_.text_config();
         geometry_.hidden_size = tc.hidden_size;
         geometry_.vocab_size = tc.vocab_size;
         geometry_.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
-        kv_geometry_.num_attention_layers = qhy::stage_attention_layers(tc, stage);
+        kv_geometry_.num_attention_layers = static_cast<std::uint32_t>(qhy::count_layer_topology(tc).attention_layers);
         kv_geometry_.kv_heads = context_.local_key_value_heads;
         kv_geometry_.head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
         gdn_layout_ = qhy::make_gdn_state_layout_local(
-            tc, qhy::stage_gdn_layers(tc, stage), context_.local_gdn_key_heads,
+            tc, static_cast<std::uint32_t>(qhy::count_layer_topology(tc).gdn_layers), context_.local_gdn_key_heads,
             context_.local_gdn_value_heads);}
 
     const ::shelf::runtime::ModelGeometry& geometry() const override { return geometry_; }
@@ -194,15 +195,12 @@ public:
 
     std::size_t mtp_grouped_reserve_bytes(std::size_t rows,
                                           std::uint32_t max_context_tokens) const override {
-        const std::uint32_t experts = model_.weights().mtp_split
-            ? context_.local_num_experts
-            : context_.global_num_experts;
         return ::shelf::qwen4::mtp_grouped_executor_bytes(
-            model_.text_config(), rows, max_context_tokens, experts);
+            model_.text_config(), rows, max_context_tokens, context_.global_num_experts);
     }
 
     ::shelf::runtime::mtp::MtpDraftGeometry mtp_draft_geometry() const override {
-        return shelf::qwen_hybrid::make_mtp_draft_geometry(model_.text_config());
+        return make_mtp_draft_geometry(model_.text_config());
     }
 
     shelf::weights::Exl3LinearShape mtp_exl3_linear_shape() const override {
@@ -212,32 +210,34 @@ public:
     shelf::Result<shelf::runtime::mtp::MtpDrafterInput> mtp_drafter_input(
         const shelf::runtime::mtp::MtpDrafterConfig& options) const override {
         const auto& cfg = model_.text_config();
-        qwen4::Qwen4LowerOptions lower_options;
-        lower_options.max_context_tokens = options.max_seq_len + 1u;
+        const std::size_t rows = shelf::runtime::mtp::mtp_drafter_rows(options);
+        qwen4::Qwen4DirectOptions direct_options;
+        direct_options.max_context_tokens = options.max_seq_len + 1u;
         const bool mtp_split = model_.weights().mtp_split;
-        lower_options.tp_size = mtp_split ? context_.tp_size : 1u;
-        lower_options.tp_rank = mtp_split ? context_.tp_rank : 0u;
-        lower_options.ep_size = mtp_split ? context_.ep_size : 1u;
-        lower_options.ep_rank = mtp_split ? context_.ep_rank : 0u;
-        lower_options.ep_enabled = mtp_split && context_.ep_enabled;
-        lower_options.expert_tp_size = mtp_split ? context_.expert_tp_size : 1u;
-        lower_options.expert_tp_rank = mtp_split ? context_.expert_tp_rank : 0u;
-        lower_options.rope_attention_factor = options.rope_profile.attention_factor;
-        auto lowered = qwen4::lower_qwen4_mtp_to_primitives(
-            model_.text_config(), model_.weights(), lower_options);
-        if (!lowered.ok()) return lowered.status();
+        direct_options.tp_size = mtp_split ? context_.tp_size : 1u;
+        direct_options.tp_rank = mtp_split ? context_.tp_rank : 0u;
+        direct_options.rope_attention_factor = options.rope_profile.attention_factor;
+        direct_options.max_batch_rows = static_cast<std::uint32_t>(std::max<std::size_t>(rows, 16u));
+        direct_options.max_output_rows = static_cast<std::uint32_t>(std::max<std::size_t>(rows, 16u));
+        auto built = qwen4::build_qwen4_mtp_direct_forward(
+            model_.text_config(), model_.weights(), direct_options);
+        if (!built.ok()) return built.status();
+        auto result = built.release();
         shelf::runtime::mtp::MtpDrafterInput input;
-        input.geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(model_.text_config());
+        input.geometry = make_mtp_draft_geometry(model_.text_config());
         input.embed_tokens = &model_.weights().embed_tokens;
-        input.lowered = lowered.release();
+        input.lowered.weights = std::move(result.weights);
+        input.lowered.parameters = std::move(result.parameters);
+        input.direct_forward = std::move(result.hooks);
         input.token_row_intermediate =
             static_cast<std::size_t>(cfg.ffn.shared_expert_intermediate_size);
         input.grouped_executor_bytes = mtp_grouped_reserve_bytes(
-            shelf::runtime::mtp::mtp_drafter_rows(options), lower_options.max_context_tokens);
+            rows, direct_options.max_context_tokens);
         input.exl3_linear_shape = mtp_exl3_linear_shape();
         input.hidden_width =
             static_cast<std::uint32_t>(cfg.hc_count * cfg.hidden_size);
         input.wide_hidden = true;
+        input.batch_backend = shelf::qwen4::mcu_batch_mtp_backend();
         return input;
     }
 
@@ -302,66 +302,18 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4moe_tp_rank_mo
     auto text_config = qwen4::moe::read_qwen4_moe_text_config(config.model_dir);
     if (!text_config.ok()) return text_config.status();
     const auto& cfg = text_config.value();
-    const bool heads_divide_ep =
-        config.ep_size > 1u &&
-        (cfg.num_attention_heads % config.ep_size) == 0u &&
-        (cfg.num_key_value_heads % config.ep_size) == 0u &&
-        (cfg.linear_num_key_heads % config.ep_size) == 0u &&
-        (cfg.linear_num_value_heads % config.ep_size) == 0u;
-    const bool axes_overlap =
-        config.ep_enabled && config.tp_size == 1u && heads_divide_ep;
-    const std::uint32_t backbone_tp_size =
-        axes_overlap ? config.ep_size : config.tp_size;
-    const std::uint32_t backbone_tp_rank =
-        axes_overlap ? config.ep_rank : config.tp_rank;
     LoadOptions load_options;
     load_options.load_mtp = config.load_mtp_layers;
-    load_options.mtp_split = config.mtp_split || (axes_overlap && config.load_mtp_layers);
-    load_options.ep_size = config.ep_size;
-    load_options.ep_rank = config.ep_rank;
-    load_options.ep_enabled = config.ep_enabled;
-    load_options.backbone_tp_size = backbone_tp_size;
-    load_options.backbone_tp_rank = backbone_tp_rank;
-    const auto& tuning = shelf::core::process_runtime_tuning();
-    if (tuning.lm_head_int8.has_value()) {
-        load_options.quantize_lm_head_int8_w32 = *tuning.lm_head_int8;
-    } else if (const char* lm_head_int8 = std::getenv("SHELF_LM_HEAD_INT8")) {
-        load_options.quantize_lm_head_int8_w32 =
-            std::strtoul(lm_head_int8, nullptr, 10) != 0u;
-    }
+    load_options.mtp_split = config.mtp_split;
     auto model = Qwen4MoeModel::load_from_safetensors(
-        config.model_dir, config.tp_size, config.tp_rank, arena, stream, load_options,
-        config.ep_size, config.ep_rank);
+        config.model_dir, config.tp_size, config.tp_rank, arena, stream, load_options);
     if (!model.ok()) return model.status();
 
-    ::shelf::runtime::TensorParallelContext context;
-    context.tp_size = backbone_tp_size;
-    context.tp_rank = backbone_tp_rank;
-    context.local_attention_heads =
-        static_cast<std::uint32_t>(cfg.num_attention_heads / backbone_tp_size);
-    context.local_key_value_heads =
-        static_cast<std::uint32_t>(cfg.num_key_value_heads / backbone_tp_size);
-    context.local_gdn_key_heads =
-        static_cast<std::uint32_t>(cfg.linear_num_key_heads / backbone_tp_size);
-    context.local_gdn_value_heads =
-        static_cast<std::uint32_t>(cfg.linear_num_value_heads / backbone_tp_size);
-    context.local_vocab_size = static_cast<std::uint32_t>(cfg.vocab_size);
-    context.vocab_parallel_lm_head = false;
-    context.ep_size = config.ep_size;
-    context.ep_rank = config.ep_rank;
-    context.ep_enabled = config.ep_enabled;
-    context.axes_overlap = axes_overlap;
-    context.expert_tp_size = config.tp_size;
-    context.expert_tp_rank = config.tp_rank;
+    auto context_result = make_qwen4_tensor_parallel_context(
+        cfg, config.tp_size, config.tp_rank, false);
+    if (!context_result.ok()) return context_result.status();
+    auto context = context_result.release();
     context.global_num_experts = static_cast<std::uint32_t>(cfg.ffn.num_experts);
-    if (config.ep_size == 0u || config.ep_rank >= config.ep_size ||
-        (cfg.ffn.num_experts % config.ep_size) != 0u) {
-        return Status::unsupported("qwen4_moe experts must divide by ep_size", __FILE__,
-                                   __LINE__);
-    }
-    context.local_num_experts =
-        static_cast<std::uint32_t>(cfg.ffn.num_experts / config.ep_size);
-    context.expert_begin = config.ep_rank * context.local_num_experts;
     context.local_shared_expert_intermediate_size =
         static_cast<std::uint32_t>(cfg.ffn.shared_expert_intermediate_size);
     if ((cfg.ffn.moe_intermediate_size % config.tp_size) != 0u) {
@@ -374,8 +326,7 @@ Result<std::unique_ptr<::shelf::runtime::TpRankModel>> build_qwen4moe_tp_rank_mo
 
     return std::unique_ptr<::shelf::runtime::TpRankModel>(
         std::make_unique<Qwen4MoeTpRankModel>(model.release(), std::move(context),
-                                             config.max_seq_len + 1u,
-                                             config.pipeline_stage));
+                                             config.max_seq_len + 1u));
 }
 
 
@@ -384,7 +335,7 @@ void prefetch_ple_table(const std::string& model_dir) {
     if (!config_result.ok()) return;
     auto geometry = qwen4::make_qwen4_ple_geometry(config_result.value());
     if (!geometry.ok()) return;
-    auto table = qwen_backbone::PleTable::load_shared(model_dir, geometry.value());
+    auto table = qwen4::PleTable::load_shared(model_dir, geometry.value());
     if (!table.ok()) return;
     std::lock_guard<std::mutex> lock(prefetched_ple_mutex);
     prefetched_ple[model_dir] = table.release();

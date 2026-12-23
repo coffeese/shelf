@@ -1,14 +1,25 @@
 #pragma once
 
-#include <shelf/runtime/state_types.h>
-#include <shelf/runtime/scheduling_types.h>
-#include <shelf/runtime/dflash2_spec_decoder.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/kernels/types/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/dflash2/dflash2_adaptive_state.h>
-#include <shelf/runtime/speculative_budget.h>
-#include <shelf/runtime/ja_langmix_guard.h>
-#include <shelf/runtime/online_ngram.h>
+#include <shelf/components/spec/speculative_budget.h>
+#include <shelf/components/sampling/ja_langmix_guard.h>
+#include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/inference/scheduling/stop_tokens.h>
 #include <shelf/core/status.h>
+#include <shelf/core/memory/types.h>
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -57,6 +68,7 @@ struct DFlash2RequestSession {
     SpecSessionBudgetState budget_state{};
     int32_t pending_token = -1;
     bool ready = false;
+    bool deferred_prefill = false;
 };
 
 constexpr uint32_t kMaxReasoningSoftCloseTokens = 64u;
@@ -65,6 +77,49 @@ struct ThinkingBudget {
     uint32_t tokens = 0;
     int32_t close_token = -1;
     std::vector<int32_t> soft_close_tokens;
+};
+
+struct MultimodalPrefillState {
+    std::vector<uint32_t> embed_positions;
+    std::vector<bf16_t> embeds_bf16;
+    std::vector<uint32_t> grid_thw;
+    std::vector<bf16_t> pixel_values_bf16;
+    uint32_t num_embeds = 0u;
+    uint32_t hidden_size = 0u;
+    uint32_t num_images = 0u;
+    uint32_t num_patches = 0u;
+    uint32_t patch_dim = 0u;
+    bool needs_gpu_encode = false;
+    bool uses_mrope = false;
+    std::vector<uint32_t> pos_3d;
+    uint32_t mrope_section[3] = {1u, 0u, 0u};
+
+    bf16_t* embeds_dev = nullptr;
+    std::size_t embeds_dev_bytes = 0u;
+
+    void release_device() noexcept {
+        if (embeds_dev != nullptr) {
+            (void)hipFree(embeds_dev);
+            embeds_dev = nullptr;
+            embeds_dev_bytes = 0u;
+        }
+    }
+
+    void release_all() noexcept {
+        release_device();
+        std::vector<uint32_t>().swap(embed_positions);
+        std::vector<bf16_t>().swap(embeds_bf16);
+        std::vector<uint32_t>().swap(grid_thw);
+        std::vector<bf16_t>().swap(pixel_values_bf16);
+        std::vector<uint32_t>().swap(pos_3d);
+        num_embeds = 0u;
+        needs_gpu_encode = false;
+    }
+
+    ~MultimodalPrefillState() noexcept { release_device(); }
+    MultimodalPrefillState() = default;
+    MultimodalPrefillState(const MultimodalPrefillState&) = delete;
+    MultimodalPrefillState& operator=(const MultimodalPrefillState&) = delete;
 };
 
 struct RuntimeRequest {
@@ -136,7 +191,8 @@ struct RuntimeRequest {
     JaLangMixRequestState langmix{};
 
     std::string error_message;
-    PostThinkingSamplingState post_thinking{};
+    scheduling::PostThinkingSamplingState post_thinking{};
+    std::shared_ptr<MultimodalPrefillState> mm_prefill;
 };
 
 Status admit_request(

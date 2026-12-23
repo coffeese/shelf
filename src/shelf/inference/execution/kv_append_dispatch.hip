@@ -1,10 +1,9 @@
 #include <shelf/inference/execution/kv_append_dispatch.h>
 #include <shelf/kernels/fused/kv_append_rotg4.h>
-#include <shelf/inference/execution/program_executor.h>
+#include <shelf/inference/execution/execution_context.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/inference/execution/physical_launch.h>
 #include <shelf/inference/execution/decode_perf_stats.h>
-#include <shelf/runtime/graph/primitive_graph.h>
 #include <shelf/inference/execution/selectors/elementwise_selector.h>
 #include <shelf/inference/execution/selectors/embedding_selector.h>
 #include <shelf/inference/execution/selectors/gdn_conv_selector.h>
@@ -31,51 +30,21 @@ using ::shelf::state::PagedKVPoolFP8View;
 using ::shelf::state::PagedKVPoolRotG4View;
 using ::shelf::runtime::KernelId;
 
-const ::shelf::runtime::StateBinding* find_state_binding_for_descriptor(
-    const ::shelf::runtime::Program& program, uint32_t descriptor_slot) {
-    if (descriptor_slot == 0u) return nullptr;
-    for (const auto& s : program.states) {
-        if (s.slot + 1u == descriptor_slot) return &s;
-    }
-    return nullptr;
-}
-
 }  // namespace
 
-Result<KvAppendResolvedArgs> resolve_kv_append_args(
-    const ::shelf::runtime::Program& program, size_t dispatch_index,
+Result<KvAppendResolvedArgs> resolve_kv_append_args_direct(
+    uint32_t layer,
+    const bf16_t* k_input,
+    uint32_t k_row_stride,
+    const bf16_t* v_input,
+    uint32_t v_row_stride,
+    uint32_t features,
+    uint32_t expected_head_dim,
     const HostExecutionContext& ctx) {
-    if (dispatch_index >= program.dispatches.size())
-        return Status::invalid_state("kv-append: dispatch_index out of range", __FILE__, __LINE__);
-    const auto& b = program.dispatches[dispatch_index];
-    if (b.kernel_id != KernelId::KV_APPEND)
-        return Status::invalid_state("kv-append: kernel_id != KV_APPEND", __FILE__, __LINE__);
-    if (b.input_count != 2 || b.output_count != 0)
-        return Status::invalid_state("kv-append: io count != 2/0", __FILE__, __LINE__);
-
-    const auto* sb = find_state_binding_for_descriptor(program, b.descriptor_slot);
-    if (sb == nullptr || sb->kind != ::shelf::runtime::PrimitiveStateKind::KV_CACHE)
-        return Status::invalid_state("kv-append: KV_CACHE state not found", __FILE__, __LINE__);
-    const uint32_t layer = sb->state_index;
-
-    auto k_res = resolve_host_value(program, ::shelf::runtime::ValueId{b.input_slots[0]}, ctx);
-    if (!k_res.ok()) return k_res.status();
-    const HostResolvedValue k_in = k_res.value();
-    auto v_res = resolve_host_value(program, ::shelf::runtime::ValueId{b.input_slots[1]}, ctx);
-    if (!v_res.ok()) return v_res.status();
-    const HostResolvedValue v_in = v_res.value();
-
-    if (k_in.dtype != ::shelf::runtime::ValueDType::BF16 || v_in.dtype != ::shelf::runtime::ValueDType::BF16)
-        return Status::invalid_state("kv-append: input dtype != BF16", __FILE__, __LINE__);
-    if (k_in.row_domain != ::shelf::runtime::ValueRowDomain::TOKEN_ROWS ||
-        v_in.row_domain != ::shelf::runtime::ValueRowDomain::TOKEN_ROWS)
-        return Status::invalid_state("kv-append: input row_domain != TOKEN_ROWS", __FILE__, __LINE__);
-    if (k_in.feature_count == 0 || v_in.feature_count == 0)
-        return Status::invalid_state("kv-append: input feature_count == 0", __FILE__, __LINE__);
-    if (k_in.row_stride < k_in.feature_count || v_in.row_stride < v_in.feature_count)
+    if (features == 0u || k_input == nullptr || v_input == nullptr)
+        return Status::invalid_state("kv-append: invalid input buffer", __FILE__, __LINE__);
+    if (k_row_stride < features || v_row_stride < features)
         return Status::invalid_state("kv-append: row_stride < feature_count", __FILE__, __LINE__);
-    if (k_in.feature_count != v_in.feature_count)
-        return Status::invalid_state("kv-append: K/V feature_count mismatch", __FILE__, __LINE__);
 
     const uint32_t rows = ctx.actual_rows;
     if (rows > 0u) {
@@ -143,13 +112,13 @@ Result<KvAppendResolvedArgs> resolve_kv_append_args(
         return Status::invalid_state("kv-append: pool geometry invalid", __FILE__, __LINE__);
     if (layer >= num_layers)
         return Status::invalid_state("kv-append: layer out of range", __FILE__, __LINE__);
-    if (b.group_size != head_dim)
+    if (expected_head_dim != head_dim)
         return Status::invalid_state("kv-append: group_size != head_dim", __FILE__, __LINE__);
 
     const uint64_t exp_ept = static_cast<uint64_t>(kv_heads) * head_dim;
     const uint64_t exp_epp = static_cast<uint64_t>(page_tokens) * exp_ept;
     const uint64_t exp_epl = static_cast<uint64_t>(num_pages) * exp_epp;
-    if (exp_ept != static_cast<uint64_t>(k_in.feature_count))
+    if (exp_ept != static_cast<uint64_t>(features))
         return Status::invalid_state("kv-append: features != kv_heads*head_dim", __FILE__, __LINE__);
     if (static_cast<uint64_t>(ept) != exp_ept || static_cast<uint64_t>(epp) != exp_epp ||
         static_cast<uint64_t>(epl) != exp_epl)
@@ -158,10 +127,10 @@ Result<KvAppendResolvedArgs> resolve_kv_append_args(
         return Status::invalid_state("kv-append: pool exceeds uint32", __FILE__, __LINE__);
 
     auto& c = out.common;
-    c.k_input = static_cast<const bf16_t*>(k_in.ptr);
-    c.v_input = static_cast<const bf16_t*>(v_in.ptr);
-    c.k_row_stride = k_in.row_stride;
-    c.v_row_stride = v_in.row_stride;
+    c.k_input = k_input;
+    c.v_input = v_input;
+    c.k_row_stride = k_row_stride;
+    c.v_row_stride = v_row_stride;
     c.row_sequence_slots = ctx.row_sequence_slots;
     c.row_positions = ctx.row_positions;
     c.block_tables = bt.block_tables;
@@ -180,13 +149,12 @@ Result<KvAppendResolvedArgs> resolve_kv_append_args(
     return out;
 }
 
-Result<PhysicalResolveStatus> resolve_kv_append_physical(
-    const ::shelf::runtime::Program& program, size_t dispatch_index,
-    const HostExecutionContext& ctx, PhysicalKvAppendLaunch& out) {
+namespace {
+
+PhysicalResolveStatus resolve_kv_append_physical_from_args(
+    const KvAppendResolvedArgs& a, PhysicalKvAppendLaunch& out,
+    bool allow_generic_fallback = false) {
     out = PhysicalKvAppendLaunch{};
-    const auto resolved = resolve_kv_append_args(program, dispatch_index, ctx);
-    if (!resolved.ok()) return resolved.status();
-    const KvAppendResolvedArgs a = resolved.value();
     if (a.common.rows == 0u) return PhysicalResolveStatus::Skipped;
     KvAppendSelectorInput si;
     si.kv_dtype = a.kv_dtype;
@@ -194,7 +162,8 @@ Result<PhysicalResolveStatus> resolve_kv_append_physical(
     si.kv_heads = a.common.kv_heads;
     si.head_dim = a.common.head_dim;
     si.page_tokens = a.common.page_tokens;
-    if (select_kv_append_implementation(si) != KvAppendImplementation::Optimized)
+    if (!allow_generic_fallback &&
+        select_kv_append_implementation(si) != KvAppendImplementation::Optimized)
         return PhysicalResolveStatus::NotApplicable;
 
     out.common = a.common;
@@ -240,6 +209,40 @@ Result<PhysicalResolveStatus> resolve_kv_append_physical(
     return PhysicalResolveStatus::Applicable;
 }
 
+}  // namespace
+
+Status direct_kv_append(
+    uint32_t layer,
+    const bf16_t* k_input,
+    uint32_t k_row_stride,
+    const bf16_t* v_input,
+    uint32_t v_row_stride,
+    uint32_t features,
+    uint32_t head_dim,
+    HostExecutionContext& ctx,
+    hipStream_t stream) {
+    if (ctx.actual_rows == 0u) return Status::make_ok();
+    const auto resolved = resolve_kv_append_args_direct(
+        layer, k_input, k_row_stride, v_input, v_row_stride, features, head_dim, ctx);
+    if (!resolved.ok()) return resolved.status();
+    PhysicalKvAppendLaunch launch{};
+    const PhysicalResolveStatus st =
+        resolve_kv_append_physical_from_args(resolved.value(), launch, true);
+    if (st == PhysicalResolveStatus::Skipped) return Status::make_ok();
+    if (st != PhysicalResolveStatus::Applicable) {
+        return Status::unsupported("direct kv-append: unsupported configuration",
+                                   __FILE__, __LINE__);
+    }
+    const hipError_t herr = launch_kv_append_physical(launch, stream);
+    if (herr != hipSuccess) {
+        return Status::hip_error("direct kv-append launch", hipGetErrorString(herr),
+                                 __FILE__, __LINE__);
+    }
+    record_physical_launch(1);
+    record_optimized_op();
+    return Status::make_ok();
+}
+
 hipError_t launch_kv_append_physical(const PhysicalKvAppendLaunch& d,
                                      hipStream_t stream) {
     switch (d.variant) {
@@ -270,28 +273,6 @@ hipError_t launch_kv_append_physical(const PhysicalKvAppendLaunch& d,
         default:
             return hipErrorNotSupported;
     }
-}
-
-Result<OptimizedLaunchResult> try_launch_kv_append(
-    const ::shelf::runtime::Program& program, size_t dispatch_index, HostExecutionContext& ctx,
-    hipStream_t stream) {
-    PhysicalKvAppendLaunch launch{};
-    const Result<PhysicalResolveStatus> resolved =
-        resolve_kv_append_physical(program, dispatch_index, ctx, launch);
-    if (!resolved.ok()) return resolved.status();
-    if (resolved.value() == PhysicalResolveStatus::NotApplicable)
-        return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
-    if (resolved.value() == PhysicalResolveStatus::Skipped)
-        return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
-    const hipError_t herr = launch_kv_append_physical(launch, stream);
-    if (herr == hipErrorNotSupported)
-        return OptimizedLaunchResult{OptimizedLaunchKind::NotApplicable};
-    if (herr != hipSuccess)
-        return Status::hip_error("kv-append optimized launch", hipGetErrorString(herr),
-                                 __FILE__, __LINE__);
-    record_physical_launch(1);
-    record_optimized_op();
-    return OptimizedLaunchResult{OptimizedLaunchKind::Launched};
 }
 
 }  // namespace shelf::execution

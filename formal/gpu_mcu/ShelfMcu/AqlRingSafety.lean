@@ -308,4 +308,54 @@ theorem flush_then_publish_done (s : RingState) :
     RingReach s { s.flushDoorbell with donePublished := true } :=
   .step .flushDoorbell (.step (.publishDone rfl) (.refl _))
 
+/-- 定理 1.5（周回境界を跨ぐ物理スロット無衝突性）:
+`inFlight ≤ ringCap` が成り立つ任意の周回位置（例: `readIdx ≥ 4096, 8192`）において、
+未消費範囲 `[readIdx, writeIdx)` 内の異なる 2 パケット ID が同一物理リングスロットへ衝突しない。 -/
+theorem ring_slot_no_collision_across_wrap (s : RingState) (hwf : s.WellFormed)
+    (p₁ p₂ : Nat)
+    (hp₁Lo : s.readIdx ≤ p₁) (hp₁Hi : p₁ < s.writeIdx)
+    (hp₂Lo : s.readIdx ≤ p₂) (hp₂Hi : p₂ < s.writeIdx)
+    (hMod : p₁ % s.ringCap = p₂ % s.ringCap) :
+    p₁ = p₂ := by
+  have hNoOv : s.writeIdx - s.readIdx ≤ s.ringCap := hwf.noOverwrite
+  have h1 : p₁ = s.ringCap * (p₁ / s.ringCap) + p₁ % s.ringCap := (Nat.div_add_mod p₁ s.ringCap).symm
+  have h2 : p₂ = s.ringCap * (p₂ / s.ringCap) + p₂ % s.ringCap := (Nat.div_add_mod p₂ s.ringCap).symm
+  by_cases hlt : p₁ / s.ringCap < p₂ / s.ringCap
+  · have : s.ringCap * (p₁ / s.ringCap) + s.ringCap ≤ s.ringCap * (p₂ / s.ringCap) := by
+      have hle : p₁ / s.ringCap + 1 ≤ p₂ / s.ringCap := hlt
+      calc s.ringCap * (p₁ / s.ringCap) + s.ringCap
+          = s.ringCap * (p₁ / s.ringCap + 1) := by rw [Nat.mul_add, Nat.mul_one]
+        _ ≤ s.ringCap * (p₂ / s.ringCap) := Nat.mul_le_mul_left s.ringCap hle
+    omega
+  · by_cases hgt : p₂ / s.ringCap < p₁ / s.ringCap
+    · have : s.ringCap * (p₂ / s.ringCap) + s.ringCap ≤ s.ringCap * (p₁ / s.ringCap) := by
+        have hle : p₂ / s.ringCap + 1 ≤ p₁ / s.ringCap := hgt
+        calc s.ringCap * (p₂ / s.ringCap) + s.ringCap
+            = s.ringCap * (p₂ / s.ringCap + 1) := by rw [Nat.mul_add, Nat.mul_one]
+          _ ≤ s.ringCap * (p₁ / s.ringCap) := Nat.mul_le_mul_left s.ringCap hle
+      omega
+    · have heq : p₁ / s.ringCap = p₂ / s.ringCap := by omega
+      rw [heq] at h1
+      omega
+
+/-- 定理 1.6（ホスト停止ドレイン後のリング再開健全性）:
+停止ドレイン（`BARRIER_AND` 完了と `readIdx = writeIdx = n` までのスロット退役）後の
+任意周回位置 `n`（`4251`, `8192` 等）から FSM を再開しても `WellFormed` を満たす。 -/
+theorem restart_after_host_drain_wellFormed {s drained : RingState}
+    (hwf : s.WellFormed) (hstop : s.stopped = true) (hr : RingReach s drained)
+    (hretired : s.writeIdx ≤ drained.readIdx) :
+    drained.pendingDoorbell = 0 ∧ drained.readIdx = s.writeIdx ∧
+    (∀ t, RingReach { drained with stopped := false, donePublished := false } t →
+      t.WellFormed) := by
+  have hd := ringReach_preserves_wellFormed hwf hr
+  have hw := (stopped_forbids_all_writes_reachable hstop hr).2
+  have heq := Nat.le_antisymm (Nat.le_trans hd.readLeWrite (Nat.le_of_eq hw)) hretired
+  have hp := hd.pendingBounded
+  simp only [RingState.inFlight, hw, heq, Nat.sub_self, Nat.le_zero] at hp
+  refine ⟨hp, heq, ?_⟩
+  intro t ht
+  apply ringReach_preserves_wellFormed _ ht
+  exact
+    ⟨hd.capPos, hd.readLeWrite, hd.noOverwrite, hd.pendingBounded, by simp⟩
+
 end ShelfMcu.AqlRingSafety

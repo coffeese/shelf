@@ -37,12 +37,10 @@ class DeepSeek41ServerTest(unittest.TestCase):
             "--dspark-drafts", "4",
             "--dspark-conf-threshold", "0.3",
             "--prefix-cache", "1",
-            "--prefix-cache-checkpoints", "16",
-            "--lm-head-int8", "0",
+            "--prefix-cache-max-entries", "16",
             "--embed-on-host", "0",
             "--stream-prefill", "0",
             "--kv-cache-dtype", "bf16",
-            "--ngram-drafts", "6",
             "--no-hip-graph",
         ])
         self.assertEqual(opts.device, "0,1")
@@ -69,16 +67,12 @@ class DeepSeek41ServerTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--prefix-cache") + 1], "1")
         self.assertIn("--prefix-cache-checkpoints", argv)
         self.assertEqual(argv[argv.index("--prefix-cache-checkpoints") + 1], "16")
-        self.assertIn("--lm-head-int8", argv)
-        self.assertEqual(argv[argv.index("--lm-head-int8") + 1], "0")
         self.assertIn("--embed-on-host", argv)
         self.assertEqual(argv[argv.index("--embed-on-host") + 1], "0")
         self.assertIn("--stream-prefill", argv)
         self.assertEqual(argv[argv.index("--stream-prefill") + 1], "0")
         self.assertIn("--kv-cache-dtype", argv)
         self.assertEqual(argv[argv.index("--kv-cache-dtype") + 1], "bf16")
-        self.assertIn("--ngram-drafts", argv)
-        self.assertEqual(argv[argv.index("--ngram-drafts") + 1], "6")
         self.assertIn("--no-hip-graph", argv)
 
     def test_three_gpu_and_dspark_gpu_experts_argv(self):
@@ -93,7 +87,7 @@ class DeepSeek41ServerTest(unittest.TestCase):
         self.assertEqual(opts.device, "0,1,2")
         self.assertEqual(opts.prefill_chunk, 2048)
         self.assertEqual(opts.tensor_parallel, 1)
-        self.assertEqual(opts.expert_parallel, 1)
+        self.assertEqual(opts.data_parallel, 1)
         opts.compute = "/bin/shelf-compute"
         argv = server.build_compute_argv(opts)
         self.assertEqual(argv[:4], ["/bin/shelf-compute", "deepseek41", "serve", "--model-dir"])
@@ -113,15 +107,13 @@ class DeepSeek41ServerTest(unittest.TestCase):
         self.assertIn("--no-ngram", argv)
         self.assertIn("--prefix-cache", argv)
         self.assertEqual(argv[argv.index("--prefix-cache") + 1], "0")
-        self.assertNotIn("--ngram-drafts", argv)
-        self.assertNotIn("--lm-head-int8", argv)
         self.assertNotIn("--embed-on-host", argv)
         self.assertNotIn("--stream-prefill", argv)
         self.assertNotIn("--expert-keep-map", argv)
         self.assertNotIn("--gpu-protect-ratio", argv)
 
     def test_rejects_explicit_parallel_flags(self):
-        for flag in ("--tp", "--ep", "--pp", "--dp"):
+        for flag in ("--tensor-parallel", "--data-parallel"):
             with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 server.parse_args(["--model-dir", str(self.model_dir), "--device", "0,1", flag, "2"])
 

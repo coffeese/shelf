@@ -30,10 +30,6 @@ void test_hc_load_policy(gpu::GpuArena& arena, hipStream_t stream) {
     auto reader = quantization::bundle::QuantizedModelReader::open_hf_source(source.release(), false);
     check(reader.ok(), "mixed HC reader");
     if (!reader.ok()) return;
-    const char* previous = std::getenv("SHELF_HC_KEEP_FP16");
-    const bool had_previous = previous != nullptr;
-    const std::string saved = had_previous ? previous : "";
-    unsetenv("SHELF_HC_KEEP_FP16");
     auto load = [&](const std::string& name, bool body, bool quantized, bool w8a8) {
         weights::MatrixWeight w;
         weights::WeightLoadOptions options;
@@ -43,7 +39,7 @@ void test_hc_load_policy(gpu::GpuArena& arena, hipStream_t stream) {
         check(st.ok(), "load HC " + name);
         if (!st.ok()) return;
         check((w.encoding == weights::MatrixEncoding::Int8W32) == quantized &&
-                  qwen_backbone::make_weight_slot(w).prefill_w8a8 == w8a8, "HC policy " + name);
+                  models::make_weight_slot(w).prefill_w8a8 == w8a8, "HC policy " + name);
         if (!quantized || w.encoding != weights::MatrixEncoding::Int8W32) return;
         if (name == "native.weight") {
             check(d2h(w.codes.data<void>(), 32) == tensors[4].bytes &&
@@ -64,12 +60,6 @@ void test_hc_load_policy(gpu::GpuArena& arena, hipStream_t stream) {
     load(tail, true, false, false);
     load("native.weight", true, true, true);
     load(bf, false, false, false);
-    setenv("SHELF_HC_KEEP_FP16", "1", 1);
-    load(fp, true, false, false);
-    load(up320, true, false, false);
-    load("native.weight", true, true, false);
-    if (had_previous) setenv("SHELF_HC_KEEP_FP16", saved.c_str(), 1);
-    else unsetenv("SHELF_HC_KEEP_FP16");
 }
 
 void test_int8_w32_direct_load_vram_and_pinned(gpu::GpuArena& arena, hipStream_t stream) {
@@ -144,7 +134,7 @@ void test_int8_w32_direct_load_vram_and_pinned(gpu::GpuArena& arena, hipStream_t
         uint64_t bytes = 0;
         weights::add_matrix_bytes(bytes, w);
         check_eq_u64(bytes, 0u, "int8_w32 pinned host adds zero VRAM bytes");
-        const auto slot = qwen_backbone::make_weight_slot(w);
+        const auto slot = models::make_weight_slot(w);
         check(slot.format == quantization::WeightFormat::Int8W32 &&
                   slot.residency == weights::ResidencyKind::PinnedHostUnified &&
                   slot.payload.block.codes == w.host_codes &&

@@ -1,7 +1,8 @@
-#include "slot_pages.h"
-#include <shelf/models/hy4_flash/decoder.h>
+#include "state/slot_pages.h"
+#include <shelf/models/hy4_flash/exec/decoder.h>
 #include <shelf/kernels/fused/detail/radix_select.h>
 #include <shelf/models/hy4_flash/generate.h>
+#include <shelf/components/spec/spec_sampling_coupling.h>
 #include <shelf/kernels/optimized/linear/exl3_family/mul24/decode.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
 #include <algorithm>
@@ -9,12 +10,11 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
-#include <shelf/models/hy4_flash/tp_team.h>
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
 #include <numeric>
-#include <shelf/models/hy4_flash/target.h>
+#include <shelf/models/hy4_flash/exec/target.h>
 #include <cstring>
 #include <exception>
 #include <deque>
@@ -26,6 +26,9 @@ using namespace shelf::kernel::exl3_detail::mul24;
 
 
 constexpr std::array<int, 5> sources{25, 29, 33, 37, 41};
+inline bool hy4_gumbel_coupling_active() noexcept {
+    return runtime::hy4_uses_gumbel_coupling(runtime::resolve_spec_coupling_policy());
+}
 __device__ uint64_t mix(uint64_t v) {
     v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ull;
     v = (v ^ (v >> 27)) * 0x94d049bb133111ebull;
@@ -200,8 +203,7 @@ GraphPlan *capture_cached(Ops &op, std::array<GraphPlan, N> &slots, size_t &vict
             slot.release(gpu, errors);
         slot.tp_ranks = gpu.ranks;
         if (gpu.tp_size > 1 && gpu.physical[0] != gpu.physical[1]) {
-            auto value = std::getenv("SHELF_HY4_CONT_GRAPH");
-            if (!value || std::string_view(value) != "0") {
+            {
                 const size_t bytes = max_graph_barriers * 4u * sizeof(uint32_t);
                 if (hipHostMalloc(&slot.sync_host, bytes, hipHostMallocMapped | hipHostMallocCoherent |
                                                          hipHostMallocPortable) == hipSuccess)
@@ -228,7 +230,6 @@ GraphPlan *capture_cached(Ops &op, std::array<GraphPlan, N> &slots, size_t &vict
         hipGraphExec_t exec{};
         capture.finish(exec);
         slot.tp_captured[op.rank].push_back(exec);
-        slot.tp_modes[op.rank].push_back(2);
     } catch (const std::exception &e) {
         gpu.capture_failed = true;
         gpu.abort_collectives();
@@ -262,10 +263,9 @@ GraphPlan *capture_cached(Ops &op, std::array<GraphPlan, N> &slots, size_t &vict
     return any_failed ? nullptr : &slot;
 }
 
-bool graph_enabled([[maybe_unused]] const char *name) {
+constexpr bool graph_enabled() noexcept {
 #ifdef SHELF_HIP_GRAPH
-    auto value = std::getenv(name);
-    return !value || std::string_view(value) != "0";
+    return true;
 #else
     return false;
 #endif
@@ -350,7 +350,7 @@ Target::Target(Residency &gpu, float temp, uint64_t rng, int k, float p, int ran
     : op(gpu, rank), temperature(temp), top_k(k), top_p(p), seed(rng),
       draft_tokens(Residency::resolve_draft_tokens(drafts ? drafts : gpu.draft_tokens)) {
     op.arena.cursor = 0;
-    if (gpu.model.has_draft && temperature > 0) {
+    if (gpu.model.has_draft && temperature > 0 && !hy4_gumbel_coupling_active()) {
         target_probs = static_cast<float *>(op.arena.next(max_verify_rows * 120832 * 4));
         draft_probs = static_cast<float *>(op.arena.next(max_draft_tokens * 120832 * 4));
     }
@@ -361,16 +361,15 @@ Target::Target(Residency &gpu, float temp, uint64_t rng, int k, float p, int ran
         gpu.routed_rows[rank] = 0;
     gpu.expert_ms[rank] = 0;
     if (rank == 0) {
-        gpu.attention_ms = gpu.ffn_ms = gpu.transfer_ms = 0;
-        gpu.transfer_bytes = {};
+        gpu.attention_ms = gpu.ffn_ms = 0;
     }
     state = op.mat(gpu.batch_draft ? max_verify_rows * gpu.max_slots : max_verify_rows, 3072);
     base = op.arena.cursor;
     bool room = gpu.graph_room && !gpu.expert_begin[rank];
-    bool topology = graph_topology(gpu.ep_size, gpu.tp_size, gpu.push, room, gpu.peer);
-    target_graph = topology && graph_enabled("SHELF_HY4_GRAPH");
+    bool topology = graph_topology(gpu.tp_size, gpu.push, room, gpu.peer);
+    target_graph = topology && graph_enabled();
     bool draft_available = gpu.max_slots == 1 ? gpu.model.has_draft : gpu.batch_draft;
-    draft_graph = draft_available && graph_enabled("SHELF_HY4_DRAFT_GRAPH") && topology;
+    draft_graph = draft_available && graph_enabled() && topology;
     if ((target_graph || draft_graph) && !gpu.graph_input[rank] && !gpu.batch_input[rank]) {
         if (gpu.max_slots > 1)
             gpu.batch_input[rank] = static_cast<BatchGraphInput *>(op.reserve_persistent(sizeof(BatchGraphInput)));
@@ -722,7 +721,9 @@ std::vector<int> Target::predict(Mat hidden, int position, bool draft, const Pat
                     if (!file.write(reinterpret_cast<const char *>(host.data()), host.size() * 4))
                         throw std::runtime_error("logits を保存できません");
                 }
-                sample(logits, hidden.rows, position, seed ^ (draft ? 0x735a7ec51b09ull : 0ull), device_ids,
+                const uint64_t draft_xor =
+                    (draft && !hy4_gumbel_coupling_active()) ? 0x735a7ec51b09ull : 0ull;
+                sample(logits, hidden.rows, position, seed ^ draft_xor, device_ids,
                        distribution);
             }
             if (!local_head && op.gpu.tp_size > 1 && op.gpu.lm_head_tp)
@@ -822,6 +823,7 @@ std::vector<int> Target::forward(const std::vector<int> &ids, bool verify, bool 
         const int dense = std::clamp(2048 - start, 0, rows);
         int bucket = std::max(2048, (start + rows + 1023) / 1024 * 1024);
         GraphKey key{rows, dense, bucket, verify, base, temperature == 0 ? 0.0f : 1.0f, 0, 0, 0, verify ? rows - 1 : 0};
+        key.coupling_mode = hy4_gumbel_coupling_active() ? 1u : 0u;
         auto plan = capture_cached(op, gpu.target_graphs, gpu.target_victim, gpu.target_capture_failed, key,
             [&](GraphPlan &slot) {
                 Mat hidden = layers(ids, verify, true);
@@ -908,8 +910,7 @@ std::vector<int> Target::forward(const std::vector<int> &ids, bool verify, bool 
         prior.assign(history.end() - 3, history.end());
     else
         prior = history;
-    auto prefetch = std::getenv("SHELF_HY4_ENGRAM_PREFETCH");
-    const bool enable_prefetch = !prefetch || prefetch[0] != '0';
+    constexpr bool enable_prefetch = true;
     bool shared_sync_engram = false;
     if (gpu.tp_size > 1) {
         if (enable_prefetch) {
@@ -1007,7 +1008,8 @@ std::vector<int> Target::draft_steps(int anchor, int *device_ids) {
             } else {
                 float *logits = draft_head_logits(corrected);
                 if (local_head || op.rank == 0 || !op.gpu.lm_head_tp || op.gpu.tp_size == 1)
-                    sample(logits, 1, i, 0x735a7ec51b09ull, device_ids + i, distribution, op.params);
+                    sample(logits, 1, i, hy4_gumbel_coupling_active() ? 0ull : 0x735a7ec51b09ull,
+                           device_ids + i, distribution, op.params);
                 if (!local_head && op.gpu.tp_size > 1 && op.gpu.lm_head_tp)
                     op.gpu.tp_broadcast_ids(device_ids + i, op.rank, 1, op.capture);
             }
@@ -1033,6 +1035,7 @@ std::vector<int> Target::propose(int anchor) {
     bool dense = start <= 2048;
     int bucket = dense ? 2048 : (start + block_rows + 1023) / 1024 * 1024;
     GraphKey key{block_rows, int(dense), bucket, false, base, temperature, top_p, top_k, 0, drafts};
+    key.coupling_mode = hy4_gumbel_coupling_active() ? 1u : 0u;
     auto plan = capture_cached(op, gpu.draft_graphs, gpu.draft_victim, gpu.draft_capture_failed, key,
         [&](GraphPlan &) { draft_steps(anchor, gpu.graph_input[op.rank]->step.ids); }, gpu.model.dfly_single_gpu);
     if (!plan)
@@ -1153,99 +1156,80 @@ Hy4DflyAdaptiveController::Hy4DflyAdaptiveController(int initial_k, int switch_i
         throw std::invalid_argument("Adaptive K の更新間隔または EMA 係数が不正です");
 }
 void Hy4DflyAdaptiveController::reset(int initial_k) {
-    current_k = Residency::resolve_draft_tokens(initial_k);
-    acc_ema = 0.0;
-    rounds = 0;
-    rounds_since_switch = 0;
-    ar_steps_since_switch = 0;
-    switches = 0;
-    suspended_k = -1;
-    probing = false;
+    runtime::AdaptiveDraftKState st{current_k, min_switch_interval, ar_probe_interval, ema_alpha,
+                                    acc_ema, rounds, rounds_since_switch, ar_steps_since_switch,
+                                    switches, suspended_k, probing,
+                                    {min_draft_tokens, min_configured_draft_tokens, max_draft_tokens}};
+    st.reset(Residency::resolve_draft_tokens(initial_k));
+    current_k = st.current_k;
+    acc_ema = st.acc_ema;
+    rounds = st.rounds;
+    rounds_since_switch = st.rounds_since_switch;
+    ar_steps_since_switch = st.ar_steps_since_switch;
+    switches = st.switches;
+    suspended_k = st.suspended_k;
+    probing = st.probing;
 }
 int Hy4DflyAdaptiveController::prepare(int batch_size, bool adaptive, int ar_min) {
-    if (adaptive && ar_min > 0 && batch_size >= ar_min) {
-        if (suspended_k < 0) {
-            suspended_k = current_k;
-            switches += current_k != 0;
-            current_k = 0;
-        }
-    } else if (suspended_k >= 0) {
-        current_k = suspended_k;
-        switches += current_k != 0;
-        suspended_k = -1;
-    }
-    return current_k;
+    runtime::AdaptiveDraftKState st{current_k, min_switch_interval, ar_probe_interval, ema_alpha,
+                                    acc_ema, rounds, rounds_since_switch, ar_steps_since_switch,
+                                    switches, suspended_k, probing,
+                                    {min_draft_tokens, min_configured_draft_tokens, max_draft_tokens}};
+    const int out = st.prepare(batch_size, adaptive, ar_min);
+    current_k = st.current_k;
+    switches = st.switches;
+    suspended_k = st.suspended_k;
+    return out;
 }
 void Hy4DflyAdaptiveController::start_probe() {
-    current_k = min_configured_draft_tokens;
-    ++switches;
-    rounds_since_switch = 0;
-    ar_steps_since_switch = 0;
-    probing = true;
+    runtime::AdaptiveDraftKState st{current_k, min_switch_interval, ar_probe_interval, ema_alpha,
+                                    acc_ema, rounds, rounds_since_switch, ar_steps_since_switch,
+                                    switches, suspended_k, probing,
+                                    {min_draft_tokens, min_configured_draft_tokens, max_draft_tokens}};
+    st.start_probe();
+    current_k = st.current_k;
+    switches = st.switches;
+    rounds_since_switch = st.rounds_since_switch;
+    ar_steps_since_switch = st.ar_steps_since_switch;
+    probing = st.probing;
 }
 int Hy4DflyAdaptiveController::select_k(int current_k, double acc_ema, int batch_size, int ar_min) {
-    if (ar_min > 0 && batch_size >= ar_min)
-        return min_draft_tokens;
-    const bool large_batch = batch_size > 16;
-    const bool high_batch = batch_size >= 16;
-    const bool mid_batch = batch_size >= 8;
-    const double up02 = high_batch ? 1.05 : (mid_batch ? 0.70 : 0.20);
-    const double down02 = high_batch ? 0.85 : (mid_batch ? 0.55 : 0.10);
-    if (current_k == 0)
-        return acc_ema >= up02 ? min_configured_draft_tokens : min_draft_tokens;
-    if (current_k <= min_configured_draft_tokens && acc_ema < down02)
-        return min_draft_tokens;
-    const double up23 = large_batch ? 1.50 : 0.90;
-    const double down23 = large_batch ? 1.20 : 0.70;
-    const double up34 = large_batch ? 2.55 : 1.95;
-    const double down34 = large_batch ? 2.25 : 1.65;
-    if (acc_ema < (current_k <= 2 ? up23 : down23))
-        return 2;
-    if (acc_ema < (current_k <= 3 ? up34 : down34))
-        return 3;
-    const double threshold45 = current_k <= 4 ? 3.35 : 3.05;
-    const int target_k = (large_batch || acc_ema < threshold45) ? 4 : 5;
-    return std::min(current_k + 1, target_k);
+    return runtime::select_adaptive_draft_k(
+        current_k, acc_ema, batch_size, ar_min,
+        {min_draft_tokens, min_configured_draft_tokens, max_draft_tokens});
 }
 int Hy4DflyAdaptiveController::observe(double accepted_per_lane, int batch_size, bool adaptive, int ar_min) {
     if (batch_size < 1 || !std::isfinite(accepted_per_lane) || accepted_per_lane < 0.0 ||
         accepted_per_lane > current_k)
         throw std::invalid_argument("Adaptive K の観測値が不正です");
-    if (rounds_since_switch == 0)
-        acc_ema = accepted_per_lane;
-    else
-        acc_ema += double(ema_alpha) * (accepted_per_lane - acc_ema);
-    ++rounds;
-    ++rounds_since_switch;
-    if (!adaptive || rounds_since_switch < size_t(min_switch_interval))
-        return current_k;
-    int next_k = select_k(current_k, acc_ema, batch_size, ar_min);
-    if (probing) {
-        if (select_k(0, acc_ema, batch_size, ar_min) == 0)
-            next_k = 0;
-        probing = false;
-    }
-    if (next_k != current_k) {
-        current_k = next_k;
-        ++switches;
-        rounds_since_switch = 0;
-        ar_steps_since_switch = 0;
-    }
-    return current_k;
+    runtime::AdaptiveDraftKState st{current_k, min_switch_interval, ar_probe_interval, ema_alpha,
+                                    acc_ema, rounds, rounds_since_switch, ar_steps_since_switch,
+                                    switches, suspended_k, probing,
+                                    {min_draft_tokens, min_configured_draft_tokens, max_draft_tokens}};
+    const int out = st.observe(accepted_per_lane, batch_size, adaptive, ar_min);
+    current_k = st.current_k;
+    acc_ema = st.acc_ema;
+    rounds = st.rounds;
+    rounds_since_switch = st.rounds_since_switch;
+    ar_steps_since_switch = st.ar_steps_since_switch;
+    switches = st.switches;
+    probing = st.probing;
+    return out;
 }
 int Hy4DflyAdaptiveController::observe_ar(int batch_size, bool adaptive, int ar_min) {
     if (batch_size < 1)
         throw std::invalid_argument("Adaptive K のバッチサイズが不正です");
-    if (!adaptive || current_k != min_draft_tokens)
-        return current_k;
-    if (ar_min > 0 && batch_size >= ar_min) {
-        ar_steps_since_switch = 0;
-        return min_draft_tokens;
-    }
-    ++ar_steps_since_switch;
-    if (ar_steps_since_switch >= size_t(ar_probe_interval))
-        start_probe();
-    return current_k;
+    runtime::AdaptiveDraftKState st{current_k, min_switch_interval, ar_probe_interval, ema_alpha,
+                                    acc_ema, rounds, rounds_since_switch, ar_steps_since_switch,
+                                    switches, suspended_k, probing,
+                                    {min_draft_tokens, min_configured_draft_tokens, max_draft_tokens}};
+    const int out = st.observe_ar(batch_size, adaptive, ar_min);
+    current_k = st.current_k;
+    rounds_since_switch = st.rounds_since_switch;
+    ar_steps_since_switch = st.ar_steps_since_switch;
+    switches = st.switches;
+    probing = st.probing;
+    return out;
 }
 
 
@@ -1329,7 +1313,7 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
         std::vector<int> history;
         size_t max_written = 0;
         double prefill = 0, decode = 0, draft = 0, head = 0, verify = 0, ar = 0;
-        double pp_attn = 0, pp_ffn = 0, pp_transfer = 0, pp_head = 0;
+        double pp_attn = 0, pp_ffn = 0, pp_head = 0;
         uint64_t pp_routes = 0;
         double pp_expert = 0;
         std::array<uint64_t, 4> pp_routes_all{};
@@ -1369,7 +1353,6 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
         auto prefill = now();
         lane[rank].pp_attn = gpu.attention_ms;
         lane[rank].pp_ffn = gpu.ffn_ms;
-        lane[rank].pp_transfer = gpu.transfer_ms;
         lane[rank].pp_head = target.head_ms;
         lane[rank].pp_routes = gpu.routed_rows[rank];
         lane[rank].pp_expert = gpu.expert_ms[rank];
@@ -1398,8 +1381,7 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
             if (rank == 0 && emit) emit(id);
         };
         auto &stats = lane[rank];
-        const char *perf_env = std::getenv("SHELF_HY4_PERF_STATS");
-        const bool perf_stats = rank == 0 && perf_env && std::string_view(perf_env) == "1";
+        constexpr bool perf_stats = false;
         while (int(generated.size()) < count && (ignore_eos || generated.back() != 120025)) {
             int anchor = generated.back();
             int drafts = controller.prepare(1, use_adaptive, ar_min);
@@ -1520,15 +1502,11 @@ std::vector<int> generate(Residency &gpu, const std::vector<int> &ids, int count
     }
     if (gpu.expert_begin[0])
         fprintf(stderr,
-                "profile_pp_ms attention=%.3f ffn=%.3f transfer=%.3f head=%.3f\n"
-                "profile_tg_ms attention=%.3f ffn=%.3f transfer=%.3f head=%.3f draft=%.3f\n",
-                stats.pp_attn, stats.pp_ffn, stats.pp_transfer, stats.pp_head,
+                "profile_pp_ms attention=%.3f ffn=%.3f head=%.3f\n"
+                "profile_tg_ms attention=%.3f ffn=%.3f head=%.3f draft=%.3f\n",
+                stats.pp_attn, stats.pp_ffn, stats.pp_head,
                 gpu.attention_ms - stats.pp_attn, gpu.ffn_ms - stats.pp_ffn,
-                gpu.transfer_ms - stats.pp_transfer, stats.head - stats.pp_head, stats.draft);
-    if (const char *perf_env = std::getenv("SHELF_HY4_PERF_STATS"); perf_env && std::string_view(perf_env) == "1")
-        fprintf(stderr,
-                "hy4_perf_ms prefill=%.3f draft=%.3f verify=%.3f ar=%.3f rounds=%d ar_steps=%d\n",
-                stats.prefill * 1000.0, stats.draft, stats.verify, stats.ar, stats.rounds, stats.ar_steps);
+                stats.head - stats.pp_head, stats.draft);
     page_guard.release().check();
     return lane[0].generated;
 }
@@ -1642,7 +1620,8 @@ void sample_batch(Ops &op, std::span<const BatchLane> lanes, float *logits, int 
         }
         auto params = op.capture ? &op.gpu.batch_input[op.rank]->step.lanes[r] : nullptr;
         int position = (params ? 0 : int(lane.history.size())) + (stage ? stage : 1);
-        uint64_t seed = (params ? 0 : o.seed) ^ (stage ? 0x735a7ec51b09ull : 0);
+        const bool gumbel_coupled = hy4_gumbel_coupling_active();
+        uint64_t seed = (params ? 0 : o.seed) ^ ((stage && !gumbel_coupled) ? 0x735a7ec51b09ull : 0ull);
         best_ids<<<rows, 256, 0, op.stream>>>(row, ids + first, position, seed, o.temperature, nullptr, params);
         checked(hipGetLastError());
     }
@@ -1677,6 +1656,7 @@ GraphKey batch_graph_key(Target &target, const std::vector<BatchLane> &lanes, in
             return lane.options.temperature == 0;
         }) ? 0.0f : 1.0f;
     key.bucket = end <= 2048 ? int(std::bit_ceil(unsigned(end))) : (end + 1023) / 1024 * 1024;
+    key.coupling_mode = hy4_gumbel_coupling_active() ? 1u : 0u;
     return key;
 }
 BatchGraphParams batch_step(Ops &op, const std::vector<BatchLane> &lanes, const std::vector<int> &ids, bool draft) {
@@ -1948,8 +1928,7 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
         if (gpu.tp_size > 1)
             gpu.all_barrier->arrive_and_wait();
     }
-    const char *perf_env = std::getenv("SHELF_HY4_PERF_STATS");
-    const bool perf_stats = op.rank == 0 && perf_env && std::string_view(perf_env) == "1";
+    constexpr bool perf_stats = false;
     auto perf_now = std::chrono::steady_clock::now;
     std::chrono::steady_clock::time_point draft_begin, verify_begin;
     double draft_step_ms = 0.0, verify_step_ms = 0.0;
@@ -1957,9 +1936,10 @@ void decode_batch(Target &target, std::vector<BatchLane> &lanes, BatchStats &sta
     const size_t target_rep_before = perf_stats ? gpu.target_replays : 0;
     std::vector<int> ids;
     if (speculative) {
+        const bool gumbel_coupled = hy4_gumbel_coupling_active();
         for (size_t r = 0; r < num_draft_lanes; ++r) {
             auto &lane = ordered_lanes[r];
-            if (lane.options.temperature > 0) {
+            if (lane.options.temperature > 0 && !gumbel_coupled) {
                 const int drafts = ordered_k[r];
                 lane.target_probs = static_cast<float *>(op.arena.next((drafts + 1) * 120832 * sizeof(float)));
                 lane.draft_probs = static_cast<float *>(op.arena.next(drafts * 120832 * sizeof(float)));
@@ -2392,13 +2372,6 @@ struct Hy4BatchSession::Impl {
           max_prefix_entries(std::max<size_t>(size_t(gpu.max_slots) * 4, 64)) {
         prefix.enabled = true;
         prefix.reuse_slots = gpu.max_slots;
-        if (const char *env = std::getenv("SHELF_HY4_PREFILL_DECODE_INTERVAL"); env && *env) {
-            int val = 0;
-            auto [p, err] = std::from_chars(env, env + std::strlen(env), val);
-            if (err != std::errc{} || p != env + std::strlen(env) || val < 0)
-                throw std::runtime_error("SHELF_HY4_PREFILL_DECODE_INTERVAL が不正です");
-            prefill_decode_interval = val;
-        }
     }
     PageReleaseResult release_pages() noexcept {
         PageReleaseResult first;

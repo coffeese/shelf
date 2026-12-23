@@ -48,10 +48,16 @@ Status register_sequence_mirrors(SequenceMirrorMap& mirrors, std::span<const Mir
         if (!scope.ok()) return rollback(scope.status());
         const auto* local = &source;
         if (r > 0) {
-            auto state = create_paged_sequence_state(rank.sequences, rank.recurrent, rank.kv,
-                                                     source.max_seq_len, rank.stream);
+            auto state = (rank.state_pools != nullptr && !rank.state_pools->empty())
+                ? create_paged_sequence_state(rank.sequences, *rank.state_pools, rank.kv,
+                                              source.max_seq_len, rank.stream)
+                : create_paged_sequence_state(rank.sequences, rank.recurrent, rank.kv,
+                                              source.max_seq_len, rank.stream);
             if (!state.ok()) return rollback(state.status());
-            local = &mirror.states.emplace_back(state.release());
+            auto& replica = mirror.states.emplace_back(state.release());
+            replica.mrope_delta = source.mrope_delta;
+            replica.has_multimodal = source.has_multimodal;
+            local = &replica;
         }
         if (rank.child) {
             auto st = rank.child->on_sequence_created(*local);

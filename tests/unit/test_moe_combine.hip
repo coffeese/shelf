@@ -1,6 +1,6 @@
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/types.h>
-#include <shelf/kernels/fused/hyper_connection.h>
+#include <shelf/kernels/arch/hyper_connection/hyper_connection.h>
 #include <shelf/kernels/optimized/linear/config.h>
 #include <shelf/kernels/optimized/rmsnorm.h>
 #include <shelf/kernels/fused/moe/combine.h>
@@ -22,7 +22,7 @@ namespace moe = shelf::kernel;
 namespace {
 
 constexpr uint32_t kRowTile = moe::kMxfp4GemmRowTile;
-// Production feature width (Qwen3.6-35B-A3B hidden 2048). The combine kernel splits features
+// Production feature width (Hybrid MoE hidden 2048). The combine kernel splits features
 // over grid.y in kCombineThreads-sized blocks, so this width uses 16 blocks per row.
 constexpr uint32_t kFeatures = 2048u;
 constexpr uint32_t kExperts = 256u;
@@ -206,7 +206,7 @@ void run_case(const Case& spec, Device& d, hipStream_t stream) {
                   kExperts * moe::moe_slot_tile_count(c.rows) * sizeof(uint32_t)) != hipSuccess)
         check(false, tag + ": counts memset");
     if (moe::launch_moe_router(d.logits, kExperts, d.sel_expert, d.sel_weight, d.tile_counts,
-                               c.rows, kExperts, c.top_k, 0u, kExperts, nullptr,
+                               c.rows, kExperts, c.top_k, nullptr,
                                stream) != hipSuccess)
         check(false, tag + ": router");
     if (moe::launch_moe_slot_scan(d.tile_counts, d.row_begin, d.tile_base, d.group_begin,
@@ -678,6 +678,25 @@ void run_fused_hc_case(hipStream_t stream, uint32_t rows, uint32_t hc, uint32_t 
                 }
                 check(q_bad == 0u && max_s_err <= 1.0e-5, label + ": quant_int8_g32 exact");
                 check(max_inj_err <= 5.0e-2, label + ": inject_output matches cpu");
+
+                auto fq_sig = fq;
+                fq_sig.inject_apply_sigmoid = 1u;
+                fq_sig.inject_scale = 2.0f;
+                fq_sig.inject_inv_hc = 0.25f;
+                check(moe::launch_moe_combine_hyper_apply(fq_sig, stream) == hipSuccess,
+                      label + ": quant+inject sigmoid launch");
+                check(hipStreamSynchronize(stream) == hipSuccess,
+                      label + ": quant+inject sigmoid sync");
+                const auto got_injo_sig = d2h(d_injo, injo_elems);
+                double max_sig_err = 0.0;
+                for (std::size_t idx = 0u; idx < injo_elems; ++idx) {
+                    const float x = bf16_to_f32(got_injo[idx]) * 0.25f;
+                    const float want_s = bf16_to_f32(
+                        shelf::bf16_t{shelf::f32_to_bf16_rne(2.0f / (1.0f + std::exp(-x)))});
+                    const float got_s = bf16_to_f32(got_injo_sig[idx]);
+                    max_sig_err = std::max(max_sig_err, std::fabs(static_cast<double>(got_s) - want_s));
+                }
+                check(max_sig_err <= 2.0e-2, label + ": inject_output sigmoid matches cpu");
             }
             shelf::gpu::discard_cleanup_result(hipFree(d_qc));
             shelf::gpu::discard_cleanup_result(hipFree(d_qs));

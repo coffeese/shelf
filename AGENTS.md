@@ -4,7 +4,14 @@
 
 本ドキュメントは、コントリビューターおよびAIコーディングエージェント向けのエンジニアリング哲学を記述する。
 
-リポジトリ構造、ネームスペースマッピング、include規則、CMakeターゲットについては [docs/developer/architecture.md](docs/developer/architecture.md) を参照。
+| 作業内容 | 参照先 |
+| --- | --- |
+| 使い方と CLI の早見表 | [docs/user/README.md](docs/user/README.md) |
+| リポジトリ構成・依存関係・include 規則・CMake ターゲット | [docs/developer/architecture.md](docs/developer/architecture.md) |
+| 変更内容に応じた検証 | [必須項目と推奨項目](docs/developer/workflow.md#1-変更内容別の検証項目) / [着工前の事前診断（Gate 0）](docs/developer/workflow.md#着工前の事前診断gate-0) / [CPU から始める検証手順](docs/developer/workflow.md#2-cpu-から始める検証手順) |
+| 新規モデルファミリー対応 | [新規モデルファミリー対応時の必須対応範囲](docs/developer/workflow.md#6-新規モデルファミリー対応時の必須対応範囲) |
+| カーネル最適化と既定値の再評価 | [性能と品質の測定](docs/developer/workflow.md#3-性能と品質の測定) / [既定ポリシー](docs/developer/default_policies.md) |
+| GPU-MCU・協調カーネル | [検証時の注意点](docs/developer/workflow.md#5-検証時の注意点) / [テストの詳細](docs/developer/testing.md) |
 
 ---
 
@@ -67,7 +74,7 @@
 # サポート対象モデル
 
 コード上の runtime family は `src/shelf/models/` 配下の以下で構成する:
-`qwen4/`（`Qwen4-35B-A3B`・`Qwen3.8-Flash-Next`）、`hy4_flash/`（`Hy4-flash`）、`qwen35/`（`Qwen3.8-27B`・`Qwen3.6-35B-A3B` 等）、`inkling2/`（`Inkling-2-Mini`）、`hunyuan_dense/`（`Hy-MT3`）、`plamo3/`（`PLaMo-3-Translate`）。
+`qwen4/`（`Qwen4-35B-A3B`・`Qwen3.8-Flash-Next`）、`hy4_flash/`（`Hy4-flash`）、`mistral5/`（`Mistral 5` / `NemoChonk`）、`muse_glimmer/`（`MuseGlimmer 1.5`）、`qwen35/`（`Qwen3.8-27B` 等）、`inkling2/`（`Inkling-2-Mini`）、`hunyuan_dense/`（`Hy-MT3`）、`plamo3/`（`PLaMo-3-Translate`）。
 
 現在の主要 performance target は、1〜4× R9700 上での `Qwen4-35B-A3B`・`Qwen3.8-Flash-Next`・`Hy4-flash`（および `Qwen3.8-27B` 等）の EXL3-INT8（`mul24`）実行である。
 投機デコードは MTP / DFlash2 / DFly2 および Online N-gram ハイブリッドに対応する。
@@ -77,7 +84,7 @@
 - capabilities と詳細性能値の正本は README ではなくそれぞれの `docs/` に置く。
 - checkpoint がどのアーキテクチャか（identity）は `config.json` の `model_type` を
   allowlist gate として読み、この build が実装していない宣言は tensor を開く前に
-  `Status::unsupported` で拒否する（`shelf::qwen_hybrid::check_config_identity`）。
+  `Status::unsupported` で拒否する（`shelf::models::check_config_identity`）。
   identity で code path を選ばせない。dense / MoE の判定の正本は `num_experts` のまま。
 
 モデル固有の最適化は奨励される。
@@ -179,13 +186,14 @@ GPU効率のためなら内部sub-planを作ってよい。
 
 測定は `docs/perf/methodology.md` の原則に従う。現在の性能値は
 `docs/perf/current.md` を正本とし、新しい計測をしていない数値を更新しない。
+新規モデル対応・GPU-MCU 導入・投機予算設計に着手する前は、[着工前の事前診断（Gate 0）](docs/developer/workflow.md#着工前の事前診断gate-0) に従い `tools/perf_model/roi_oracle.py` で理論ベースライン・ROI・`VerifyBudget` 初期値を確認する。
 
 性能に関する主張には出力一致・精度（KLD 等）・VRAM・再現条件を併記し、都合のよい条件だけを選別しない。
 
 ## 最適化後の既定ポリシー再評価チェック
 
 Verify / AllReduce / Megakernel / KV / Prefix Cache の性能改善を入れた際は、必ず [docs/developer/default_policies.md](docs/developer/default_policies.md) を確認する。
-既定値（`auto_verify_budget (B)`・`k1_min / ar_min`・Graph ON/OFF・Megakernel・推奨トポロジ）およびベンチマーク設定の再評価要否を判断し、結果（変更あり／見直し不要の根拠）をレポートに明記すること。
+既定値（`auto_verify_budget (B)`・Dyn-K・Graph ON/OFF・Megakernel・推奨トポロジ）およびベンチマーク設定の再評価要否を判断し、結果（変更あり／見直し不要の根拠）をレポートに明記すること。
 既定値を変更した場合は、`docs/developer/default_policies.md` の該当行・最終チューニング SHA・日付・見直し候補を同一コミットで同期する。
 
 ---

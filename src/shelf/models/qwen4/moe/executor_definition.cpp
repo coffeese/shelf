@@ -1,17 +1,17 @@
 #include <shelf/models/qwen4/moe/executor_definition.h>
 
-#include <shelf/kernels/fused/qwen4_35b/megakernel.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/megakernel.h>
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 #include "../model/mcu_mtp_verify.h"
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
-#include <shelf/models/common/qwen_backbone/ple/input.h>
-#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/ple/input.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
 #include <shelf/models/qwen4/model/megakernel_eligibility.h>
 #include <shelf/models/qwen4/model/state_pool_layouts.h>
 #include <shelf/models/qwen4/model/ple_hook.h>
 #include <shelf/models/qwen4/model/executor_footprint.h>
-#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
+#include <shelf/models/qwen4/model/gdn_state_layout.h>
 
 #include <algorithm>
 #include <span>
@@ -27,36 +27,37 @@ Result<runtime::ModelDefinition> build_model_definition(
     const Qwen4MoeModel& model,
     const runtime::ExecutorConfig& config) {
     const auto& cfg = model.text_config();
-    qwen4::Qwen4LowerOptions options;
-    options.max_context_tokens =
+    qwen4::Qwen4DirectOptions direct_opts;
+    direct_opts.max_context_tokens =
         config.max_context_tokens != 0u ? config.max_context_tokens : 512u;
-    options.tp_size = config.tp != nullptr ? config.tp->tp_size : 1u;
-    options.tp_rank = config.tp != nullptr ? config.tp->tp_rank : 0u;
-    options.ep_size = config.tp != nullptr ? config.tp->ep_size : 1u;
-    options.ep_rank = config.tp != nullptr ? config.tp->ep_rank : 0u;
-    options.ep_enabled = config.tp != nullptr && config.tp->ep_enabled;
-    options.expert_tp_size =
-        config.tp != nullptr ? config.tp->expert_tp_size : options.tp_size;
-    options.expert_tp_rank =
-        config.tp != nullptr ? config.tp->expert_tp_rank : options.tp_rank;
-    options.rope_attention_factor =
+    direct_opts.tp_size = config.tp != nullptr ? config.tp->tp_size : 1u;
+    direct_opts.tp_rank = config.tp != nullptr ? config.tp->tp_rank : 0u;
+    direct_opts.lm_head_tp_size =
+        config.tp != nullptr ? config.tp->lm_head_tp_size : direct_opts.tp_size;
+    direct_opts.lm_head_tp_rank =
+        config.tp != nullptr ? config.tp->lm_head_tp_rank : direct_opts.tp_rank;
+    direct_opts.rope_attention_factor =
         static_cast<float>(config.rope_profile.attention_factor);
-    options.hidden_taps = std::span<const std::uint32_t>(
+    direct_opts.hidden_taps = std::span<const std::uint32_t>(
         config.target_hidden_taps.data(), config.target_hidden_tap_count);
-    options.expose_wide_hidden = config.emit_normed_token_hidden;
-    options.stage = config.stage;
-    auto lowered = qwen4::lower_qwen4_to_primitives(cfg, model.weights(), options);
-    if (!lowered.ok()) return lowered.status();
+    direct_opts.expose_wide_hidden = config.emit_normed_token_hidden;
+    direct_opts.enable_cvec = true;
+    direct_opts.max_batch_rows = config.max_batch_rows != 0u ? config.max_batch_rows : 16u;
+    direct_opts.max_output_rows =
+        config.max_scheduled_output_rows != 0u ? config.max_scheduled_output_rows : 16u;
+    auto direct = qwen4::build_qwen4_direct_forward(cfg, model.weights(), direct_opts);
+    if (!direct.ok()) return direct.status();
 
     const auto state_layouts = qwen4::qwen4_state_pool_layouts(
-        model.text_config(), options.max_context_tokens, options.stage);
+        model.text_config(), direct_opts.max_context_tokens);
 
     ::shelf::runtime::ExecutorModelInput input;
     input.model.geometry.hidden_size = cfg.hidden_size;
     input.model.geometry.vocab_size = cfg.vocab_size;
     input.model.geometry.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
     input.model.embed_tokens = &model.weights().embed_tokens;
-    input.lowered = lowered.release();
+    input.lowered.weights = std::move(direct.value().weights);
+    input.lowered.parameters = std::move(direct.value().parameters);
     input.uses_qsa_state = state_layouts.uses_qsa;
     input.qsa_layers = state_layouts.qsa.num_qsa_states;
     input.qsa_head_dim = state_layouts.qsa.head_dim;
@@ -67,6 +68,7 @@ Result<runtime::ModelDefinition> build_model_definition(
     input.ple_conv_channels = state_layouts.ple_conv.channels;
 
     ::shelf::runtime::ExecutorConfig exec_config = config;
+    exec_config.direct_forward = std::move(direct.value().hooks);
     exec_config.rope.rotary_dim = static_cast<std::uint32_t>(
         static_cast<double>(cfg.attention_head_dim) * cfg.partial_rotary_factor);
     exec_config.rope.legacy_theta = cfg.rope_theta;
@@ -75,7 +77,7 @@ Result<runtime::ModelDefinition> build_model_definition(
         ? config.tp->local_key_value_heads
         : static_cast<std::uint32_t>(cfg.num_key_value_heads);
     exec_config.kv.num_attention_layers =
-        ::shelf::qwen_hybrid::stage_attention_layers(cfg, config.stage);
+        static_cast<std::uint32_t>(count_layer_topology(cfg).attention_layers);
     exec_config.gdn_key_heads = cfg.linear_num_key_heads != 0u
         ? static_cast<std::uint32_t>(cfg.linear_num_key_heads) : 16u;
     exec_config.stop_tokens = cfg.stop_tokens;
@@ -97,6 +99,7 @@ Result<runtime::ModelDefinition> build_model_definition(
             &::shelf::qwen4::destroy_qwen4_35b_megakernel_cache_opaque;
         exec_config.custom_decode.verify_batch_row_budget =
             &::shelf::qwen4::qwen4_35b_verify_batch_row_budget;
+        exec_config.custom_decode.tp4_verify_batch = true;
         exec_config.custom_decode.require_zero_target_taps = false;
         exec_config.custom_decode.prefer_full_prefill_without_prefix_cache = true;
         exec_config.custom_decode.verify_draft_cap =
@@ -120,6 +123,7 @@ Result<runtime::ModelDefinition> build_model_definition(
         definition.config.release_mcu_mtp = &qwen4::release_qwen4_35b_mcu_mtp_verify;
         definition.config.is_mcu_mtp_resident = &qwen4::is_qwen4_35b_mcu_mtp_verify_resident;
         definition.config.set_mcu_mtp_max_loop_rounds = &qwen4::set_qwen4_35b_mcu_mtp_max_loop_rounds;
+        definition.config.set_mcu_mtp_sampling_override = &qwen4::set_qwen4_35b_mcu_mtp_sampling_override;
         if (qwen4::mcu_in_wgp_env_constraints_enabled()) {
             definition.config.prepare_mcu_sampling = &qwen4::prepare_mcu_sampling;
         }
@@ -128,6 +132,9 @@ Result<runtime::ModelDefinition> build_model_definition(
             if (prev_post) {
                 Status st = prev_post(ex);
                 if (!st.ok()) return st;
+            }
+            if (ex.cvec_device.valid()) {
+                return Status::make_ok();
             }
             int dev = 0;
             if (hipGetDevice(&dev) == hipSuccess) {
@@ -145,7 +152,7 @@ std::size_t mtp_grouped_executor_bytes(const Qwen4MoeModel& model,
         model.text_config(), rows, 0u,
         static_cast<std::uint32_t>(model.weights().layers.empty()
                                        ? 0u
-                                       : model.weights().ffn.front().experts.local_experts));
+                                       : model.weights().ffn.front().num_experts));
 }
 
 }

@@ -72,6 +72,31 @@ int main() {
     expect(select_sampling_implementation(
                mk_topk(248320u, 8, 0, 50u, true, true)), P, 64, "radix topk no stochastic");
 
+    expect(select_sampling_implementation(
+               mk_topk(124160u, 8, 8, 50u, true, true)), R, 0,
+           "Qwen4Exp radix topk eligible");
+    expect(select_sampling_implementation(
+               mk_topk(124160u, 8, 8, 50u, true, false)), St, 0,
+           "Qwen4Exp radix topk no workspace");
+    expect(select_sampling_implementation(mk(124160u, 1, 1, 8192u)), P, 64,
+           "Qwen4Exp allgreedy out=1");
+    expect(select_sampling_implementation(mk(124160u, 64, 64, 8192u)), P, 64,
+           "Qwen4Exp allgreedy out=64 max");
+    expect(select_sampling_implementation(mk(124160u, 65, 65, 8192u)), C, 0,
+           "Qwen4Exp allgreedy out=65 over");
+    expect(select_sampling_implementation(mk(124160u, 16, 16, 1000u)), C, 0,
+           "Qwen4Exp allgreedy scratch insufficient");
+    expect(select_sampling_implementation(mk(124160u, 8, 4, 8192u)), P, 64,
+           "Qwen4Exp mixed");
+    expect(select_sampling_implementation(mk(124160u, 256, 0, 8192u)), S, 0,
+           "Qwen4Exp no-sampling out=256 max");
+    expect(select_sampling_implementation(mk(124160u, 257, 0, 8192u)), C, 0,
+           "Qwen4Exp no-sampling out=257 over");
+    expect(select_sampling_implementation(mk_stochastic(124160u, 256, 256, 1, 8192u)), St, 0,
+           "Qwen4Exp stochastic out=256 max");
+    expect(select_sampling_implementation(mk_stochastic(124160u, 257, 257, 1, 8192u)), C, 0,
+           "Qwen4Exp stochastic out=257 over");
+
     expect(select_sampling_implementation(mk(123456789u, 1, 1, 8192u)), C, 0,
            "unknown vocab allgreedy");
     expect(select_sampling_implementation(mk(248320u, 0, 0, 8192u)), C, 0, "outputs=0");
@@ -92,6 +117,23 @@ int main() {
            "allgreedy out=65 over");
     expect(select_sampling_implementation(mk(248320u, 16, 16, 1000u)), C, 0,
            "allgreedy scratch insufficient");
+
+    expect(select_sampling_implementation(mk(120818u, 65, 65, 0u)), S, 0,
+           "hunyuan allgreedy high batch single block");
+    expect(select_sampling_implementation(mk(120818u, 256, 256, 0u)), S, 0,
+           "hunyuan allgreedy high batch");
+    expect(select_sampling_implementation(mk(120818u, 8192, 8192, 0u)), S, 0,
+           "hunyuan allgreedy high batch max");
+    expect(select_sampling_implementation(mk(120818u, 8193, 8193, 0u)), C, 0,
+           "hunyuan allgreedy above high batch max");
+    expect(select_sampling_implementation(mk(120818u, 128, 64, 0u)), S, 0,
+           "hunyuan mixed high batch single block");
+    expect(select_sampling_implementation(mk(120818u, 8192, 4096, 0u)), S, 0,
+           "hunyuan mixed high batch max");
+    expect(select_sampling_implementation(mk_stochastic(120818u, 8192, 8192, 8192, 0u)), St, 0,
+           "hunyuan stochastic high batch max");
+    expect(select_sampling_implementation(mk_stochastic(120818u, 8193, 8193, 8193, 0u)), C, 0,
+           "hunyuan stochastic above high batch max");
 
     expect(select_sampling_implementation(mk(248320u, 2, 1, 8192u)), P, 64,
            "mixed out=2 sampled=1");

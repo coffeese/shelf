@@ -1,11 +1,17 @@
 #include "support/test_harness.h"
 
-#include <shelf/runtime/gpu_mcu/sampling/in_wgp_sampling_engine.h>
+#include <shelf/components/gpu_mcu/sampling/in_wgp_sampling_engine.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h>
 
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cfloat>
+#include <cstddef>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -371,6 +377,461 @@ int main(int argc, char** argv) {
                       un_res.fallback_reason ==
                           static_cast<uint32_t>(smp::InWgpSamplingFallbackReason::UnsupportedConstraints),
                   "unsupported_constraints forces deterministic host fallback");
+    }
+
+    {
+        constexpr uint32_t kVocab = 512u;
+        std::vector<float> logits(kVocab, -2.0f);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            logits[i] = 5.0f - static_cast<float>(i) * 0.15f;
+        }
+        std::vector<int32_t> ring(smp::kInWgpDefaultHistoryRingLen, -1);
+        std::vector<uint32_t> bitset((kVocab + 31u) / 32u, 0u);
+        smp::InWgpSamplingState st{};
+        st.vocab_size = kVocab;
+        st.history_ring = ring.data();
+        st.history_ring_len = smp::kInWgpDefaultHistoryRingLen;
+        st.presence_bitset = bitset.data();
+        st.presence_bitset_words = static_cast<uint32_t>(bitset.size());
+        st.presence.presence_penalty = 1.0f;
+        st.stochastic.temperature = 0.7f;
+        st.stochastic.top_p = 0.95f;
+        st.stochastic.top_k = 20u;
+        st.stochastic.min_p = 0.0f;
+        st.stochastic.seed = 42u;
+        st.stochastic.sample_index = 7u;
+        smp::presence_bitset_set(bitset.data(), static_cast<uint32_t>(bitset.size()), kVocab, 0);
+        smp::in_wgp_history_ring_push(ring.data(), st.history_ring_len, st.history_total_steps, 0);
+
+        const auto r0 = smp::in_wgp_sample_candidates_cpu(
+            st, 0u, nullptr, 0u, logits.data(), nullptr, kVocab);
+        const auto r1 = smp::in_wgp_sample_candidates_cpu(
+            st, 0u, nullptr, 0u, logits.data(), nullptr, kVocab);
+        ctx.check(r0.fallback_to_host == 0u && r0.token_id >= 0 && r0.token_id < 21 &&
+                      r0.token_id == r1.token_id && r0.best_logit == r1.best_logit,
+                  "Stochastic top_k=20 + presence_penalty is deterministic for fixed seed/index");
+
+        st.stochastic.top_k = 0u;
+        st.stochastic.top_p = 0.9f;
+        st.stochastic.min_p = 0.05f;
+        const auto r_full0 = smp::in_wgp_sample_candidates_cpu(
+            st, 0u, nullptr, 0u, logits.data(), nullptr, kVocab);
+        const auto r_full1 = smp::in_wgp_sample_candidates_cpu(
+            st, 0u, nullptr, 0u, logits.data(), nullptr, kVocab);
+        ctx.check(r_full0.fallback_to_host == 0u && r_full0.token_id >= 0 &&
+                      r_full0.token_id == r_full1.token_id,
+                  "Stochastic full-vocab top_p + min_p is deterministic");
+
+        smp::InWgpSamplingState bad = st;
+        bad.stochastic.temperature = -0.5f;
+        const auto r_bad = smp::in_wgp_sample_candidates_cpu(
+            bad, 0u, nullptr, 0u, logits.data(), nullptr, kVocab);
+        ctx.check(r_bad.fallback_to_host == 1u &&
+                      r_bad.fallback_reason ==
+                          static_cast<uint32_t>(smp::InWgpSamplingFallbackReason::InvalidPenaltyConfig),
+                  "Negative temperature fails closed");
+
+        ctx.check(smp::kInWgpMaxSamplingAttempts == 32u,
+                  "Full-vocab stochastic rejection attempts capped at 32");
+
+        for (uint32_t big_topk : {0u, 256u}) {
+            smp::InWgpSamplingState last_n_st = st;
+            last_n_st.stochastic.top_k = big_topk;
+            last_n_st.presence.presence_penalty = 1.0f;
+            last_n_st.presence.penalty_last_n = 4096u;
+            const auto r_ln = smp::in_wgp_sample_candidates_cpu(
+                last_n_st, 0u, nullptr, 0u, logits.data(), nullptr, kVocab);
+            ctx.check(r_ln.fallback_to_host == 1u &&
+                          r_ln.fallback_reason ==
+                              static_cast<uint32_t>(smp::InWgpSamplingFallbackReason::SamplingBudgetExceeded),
+                      "Full-vocab top_k=0/256 with penalty_last_n=4096 falls back cleanly");
+
+            smp::InWgpSamplingState freq_st = st;
+            freq_st.stochastic.top_k = big_topk;
+            freq_st.presence.presence_penalty = 0.0f;
+            freq_st.presence.frequency_penalty = 0.5f;
+            freq_st.presence.penalty_last_n = 0u;
+            const auto r_fr = smp::in_wgp_sample_candidates_cpu(
+                freq_st, 0u, nullptr, 0u, logits.data(), nullptr, kVocab);
+            ctx.check(r_fr.fallback_to_host == 1u &&
+                          r_fr.fallback_reason ==
+                              static_cast<uint32_t>(smp::InWgpSamplingFallbackReason::SamplingBudgetExceeded),
+                      "Full-vocab top_k=0/256 with frequency_penalty!=0 falls back cleanly");
+        }
+
+        smp::InWgpSamplingState o1_st = st;
+        o1_st.stochastic.top_k = 0u;
+        o1_st.stochastic.top_p = 0.95f;
+        o1_st.stochastic.min_p = 0.0f;
+        o1_st.presence.presence_penalty = 1.5f;
+        o1_st.presence.frequency_penalty = 0.0f;
+        o1_st.presence.penalty_last_n = 0u;
+        const auto r_o1 = smp::in_wgp_sample_candidates_cpu(
+            o1_st, 0u, nullptr, 0u, logits.data(), nullptr, kVocab);
+        ctx.check(r_o1.fallback_to_host == 0u && r_o1.token_id >= 0,
+                  "Full-vocab top_k=0 with O(1) presence bitset executes without fallback");
+
+        constexpr uint32_t kRejVocab = 16384u;
+        std::vector<float> flat_logits(kRejVocab, 1.0f);
+        std::vector<uint32_t> flat_bits((kRejVocab + 31u) / 32u, 0u);
+        smp::InWgpSamplingState rej_st{};
+        rej_st.vocab_size = kRejVocab;
+        rej_st.presence_bitset = flat_bits.data();
+        rej_st.presence_bitset_words = static_cast<uint32_t>(flat_bits.size());
+        rej_st.stochastic.temperature = 1.0f;
+        rej_st.stochastic.top_k = 0u;
+        rej_st.stochastic.top_p = 1e-5f;
+        rej_st.stochastic.min_p = 0.0f;
+        rej_st.stochastic.seed = 2026u;
+        rej_st.stochastic.sample_index = 0u;
+        const auto t_start = std::chrono::steady_clock::now();
+        const auto r_rej = smp::in_wgp_sample_candidates_cpu(
+            rej_st, 0u, nullptr, 0u, flat_logits.data(), nullptr, kRejVocab);
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_start).count();
+        ctx.check(r_rej.fallback_to_host == 1u &&
+                      r_rej.fallback_reason ==
+                          static_cast<uint32_t>(smp::InWgpSamplingFallbackReason::SamplingBudgetExceeded),
+                  "High-rejection full-vocab sampling stops at 32 attempts with SamplingBudgetExceeded");
+        ctx.check(elapsed_ms < 2000,
+                  "Worst-case 32-attempt rejection sampling completes within bounded step time");
+
+        bool hoisted_rng_exact = true;
+        for (uint64_t seed : {0ull, 42ull, 0x123456789abcdef0ull}) {
+            for (uint64_t sidx : {0ull, 1ull, 17ull}) {
+                for (uint64_t att = 0ull; att < 4ull; ++att) {
+                    const uint64_t base = smp::in_wgp_rng_attempt_base(seed, sidx, att);
+                    for (uint64_t tid : {0ull, 1ull, 127ull, 248319ull}) {
+                        if (smp::in_wgp_uniform_from_base(base, tid) !=
+                            smp::in_wgp_uniform(seed, sidx, att, tid)) {
+                            hoisted_rng_exact = false;
+                        }
+                    }
+                }
+            }
+        }
+        ctx.check(hoisted_rng_exact,
+                  "Hoisted splitmix64 attempt base matches in_wgp_uniform bit-for-bit");
+    }
+
+    {
+        ctx.check(smp::in_wgp_gumbel_coupling_eligible(1.0f, 20u, false, false, false, false),
+                  "c=1 MCU Gumbel coupling eligible for Thinking K=20");
+        ctx.check(!smp::in_wgp_gumbel_coupling_eligible(1.0f, 20u, false, false, false, true),
+                  "c=1 MCU Gumbel coupling disabled when policy=0");
+        ctx.check(!smp::in_wgp_gumbel_coupling_eligible(0.0f, 20u, false, false, false, false),
+                  "c=1 MCU Gumbel coupling disabled for Greedy");
+        ctx.check(!smp::in_wgp_gumbel_coupling_eligible(
+                      std::numeric_limits<float>::quiet_NaN(), 20u, false, false, false, false),
+                  "c=1 MCU Gumbel coupling disabled for NaN temperature");
+        for (uint32_t k : {0u, 65u, 128u}) {
+            ctx.check(!smp::in_wgp_gumbel_coupling_eligible(1.0f, k, false, false, false, false),
+                      "c=1 MCU Gumbel coupling rejects top_k==0 or >64");
+        }
+        for (uint32_t k : {1u, 32u, 33u, 64u}) {
+            ctx.check(smp::in_wgp_gumbel_coupling_eligible(1.0f, k, false, false, false, false),
+                      "c=1 MCU Gumbel coupling accepts boundary top_k in [1, 64]");
+        }
+        ctx.check(!smp::in_wgp_gumbel_coupling_eligible(1.0f, 20u, true, false, false, false),
+                  "c=1 MCU Gumbel coupling rejects DFA");
+        ctx.check(!smp::in_wgp_gumbel_coupling_eligible(1.0f, 20u, false, true, false, false),
+                  "c=1 MCU Gumbel coupling rejects DRY");
+        ctx.check(!smp::in_wgp_gumbel_coupling_eligible(1.0f, 20u, false, false, true, false),
+                  "c=1 MCU Gumbel coupling rejects check_sampling");
+
+        constexpr uint32_t kV = 512u;
+        std::vector<float> logits(kV, -5.0f);
+        for (uint32_t i = 0u; i < kV; ++i) {
+            logits[i] = std::sin(static_cast<float>(i) * 0.173f) * 3.0f -
+                        static_cast<float>(i % 19u) * 0.07f;
+        }
+        logits[10] = 4.25f;
+        logits[11] = 4.25f;
+        logits[12] = 4.25f;
+        std::vector<int32_t> ring(64u, -1);
+        std::vector<uint32_t> bits((kV + 31u) >> 5u, 0u);
+        smp::presence_bitset_set(bits.data(), static_cast<uint32_t>(bits.size()), kV, 10);
+        smp::presence_bitset_set(bits.data(), static_cast<uint32_t>(bits.size()), kV, 42);
+        const std::array<int32_t, 2> spec_toks{11, 77};
+        const std::array<int32_t, 4> all_blocks{0, 1, 2, 3};
+
+        bool cpu_parity_ok = true;
+        for (uint32_t k : {1u, 20u, 32u, 33u, 64u}) {
+            for (float pp : {0.0f, 1.5f}) {
+                for (float tp : {1.0f, 0.95f, 0.80f}) {
+                    for (float mp : {0.0f, 0.05f}) {
+                        smp::InWgpSamplingState vs{};
+                        vs.vocab_size = kV;
+                        vs.history_ring = ring.data();
+                        vs.history_ring_len = static_cast<uint32_t>(ring.size());
+                        vs.history_total_steps = 0u;
+                        vs.presence_bitset = bits.data();
+                        vs.presence_bitset_words = static_cast<uint32_t>(bits.size());
+                        vs.presence.presence_penalty = pp;
+                        vs.stochastic.temperature = 0.85f;
+                        vs.stochastic.top_p = tp;
+                        vs.stochastic.min_p = mp;
+                        vs.stochastic.top_k = k;
+                        vs.stochastic.seed = 98765ull;
+                        vs.stochastic.sample_index = 13ull;
+
+                        const auto ref = smp::in_wgp_sample_candidates_cpu(
+                            vs, 0u, spec_toks.data(), 2u, logits.data(), nullptr, kV);
+                        const int32_t full_tok = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                            logits.data(), kV, nullptr, 0u,
+                            vs.stochastic.temperature, tp, mp, k,
+                            vs.stochastic.seed, vs.stochastic.sample_index,
+                            pp, bits.data(), static_cast<uint32_t>(bits.size()),
+                            spec_toks.data(), 2u);
+                        const int32_t scr_tok = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                            logits.data(), kV, all_blocks.data(), static_cast<uint32_t>(all_blocks.size()),
+                            vs.stochastic.temperature, tp, mp, k,
+                            vs.stochastic.seed, vs.stochastic.sample_index,
+                            pp, bits.data(), static_cast<uint32_t>(bits.size()),
+                            spec_toks.data(), 2u);
+                        if (ref.fallback_to_host != 0u || ref.token_id != full_tok || full_tok != scr_tok) {
+                            cpu_parity_ok = false;
+                        }
+                    }
+                }
+            }
+        }
+        ctx.check(cpu_parity_ok,
+                  "in_wgp_sample_screened_topk_gumbel_cpu matches in_wgp_sample_candidates_cpu bit-exact");
+
+        bool margin_ok = true;
+        for (uint32_t k : {1u, 20u, 32u, 33u, 64u}) {
+            for (float pp : {0.0f, 1.5f}) {
+                float m_full = -1.0f;
+                float m_scr = -1.0f;
+                const int32_t t_full = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                    logits.data(), kV, nullptr, 0u,
+                    0.85f, 0.95f, 0.02f, k, 98765ull, 13ull,
+                    pp, bits.data(), static_cast<uint32_t>(bits.size()),
+                    spec_toks.data(), 2u, &m_full);
+                const int32_t t_scr = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                    logits.data(), kV, all_blocks.data(), static_cast<uint32_t>(all_blocks.size()),
+                    0.85f, 0.95f, 0.02f, k, 98765ull, 13ull,
+                    pp, bits.data(), static_cast<uint32_t>(bits.size()),
+                    spec_toks.data(), 2u, &m_scr);
+                if (t_full < 0 || t_full != t_scr) margin_ok = false;
+                if (k == 1u) {
+                    if (!(std::isinf(m_full) && m_full > 0.0f && std::isinf(m_scr) && m_scr > 0.0f)) {
+                        margin_ok = false;
+                    }
+                } else {
+                    if (!(m_full >= 0.0f && m_scr >= 0.0f)) margin_ok = false;
+                    if (std::isinf(m_full) != std::isinf(m_scr)) margin_ok = false;
+                    if (!std::isinf(m_full) && std::fabs(m_full - m_scr) > 1e-6f) margin_ok = false;
+                }
+            }
+        }
+        std::vector<float> sharp_logits(kV, -10.0f);
+        sharp_logits[7] = 20.0f;
+        sharp_logits[8] = 19.0f;
+        float sharp_m = -1.0f;
+        const int32_t sharp_t = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+            sharp_logits.data(), kV, all_blocks.data(), static_cast<uint32_t>(all_blocks.size()),
+            0.6f, 0.5f, 0.0f, 20u, 111ull, 5ull,
+            0.0f, nullptr, 0u, nullptr, 0u, &sharp_m);
+        if (sharp_t != 7 || !(std::isfinite(sharp_m) && std::fabs(sharp_m - 1.0f) <= 1e-6f)) {
+            margin_ok = false;
+        }
+        ctx.check(margin_ok,
+                  "in_wgp_sample_screened_topk_gumbel_cpu returns consistent top-2 logit margin");
+
+        std::vector<float> bad_nan = logits;
+        bad_nan[200] = std::numeric_limits<float>::quiet_NaN();
+        float bad_m = 1.0f;
+        ctx.check(smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                      bad_nan.data(), kV, nullptr, 0u, 1.0f, 0.95f, 0.0f, 20u,
+                      7ull, 0ull, 0.0f, nullptr, 0u, nullptr, 0u, &bad_m) == -1 &&
+                      std::isinf(bad_m) && bad_m > 0.0f,
+                  "NaN logit fails closed to -1 with infinite margin");
+        std::vector<float> bad_inf = logits;
+        bad_inf[12] = std::numeric_limits<float>::infinity();
+        ctx.check(smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                      bad_inf.data(), kV, nullptr, 0u, 1.0f, 0.95f, 0.0f, 20u,
+                      7ull, 0ull, 0.0f, nullptr, 0u, nullptr, 0u) == -1,
+                  "+Inf logit fails closed to -1");
+
+        std::vector<uint32_t> sim_bits((kV + 31u) >> 5u, 0u);
+        uint64_t sidx = 100ull;
+        constexpr uint32_t kDrafts = 2u;
+        constexpr uint32_t kStride = kDrafts + 1u;
+        bool rollback_ok = true;
+        uint64_t prev_sidx = 0ull;
+        for (uint32_t round = 0u; round < 32u; ++round) {
+            std::array<int32_t, kDrafts> drafted{};
+            for (uint32_t k = 0u; k < kDrafts; ++k) {
+                drafted[k] = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                    logits.data(), kV, nullptr, 0u, 0.7f, 0.80f, 0.0f, 20u,
+                    4242ull, sidx + k, 1.5f, sim_bits.data(),
+                    static_cast<uint32_t>(sim_bits.size()), drafted.data(), k);
+            }
+            std::vector<uint32_t> seq_bits = sim_bits;
+            for (uint32_t k = 0u; k <= kDrafts; ++k) {
+                std::vector<float> vlogits = logits;
+                if (round % 3u == 0u && k == 1u) {
+                    vlogits[(static_cast<uint32_t>(drafted[0]) + 7u) % kV] += 6.0f;
+                }
+                const int32_t vtok = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                    vlogits.data(), kV, nullptr, 0u, 0.7f, 0.80f, 0.0f, 20u,
+                    4242ull, sidx + k, 1.5f, sim_bits.data(),
+                    static_cast<uint32_t>(sim_bits.size()), drafted.data(), k);
+                const int32_t seq_tok = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                    vlogits.data(), kV, nullptr, 0u, 0.7f, 0.80f, 0.0f, 20u,
+                    4242ull, sidx + k, 1.5f, seq_bits.data(),
+                    static_cast<uint32_t>(seq_bits.size()), nullptr, 0u);
+                if (vtok < 0 || vtok != seq_tok) rollback_ok = false;
+                smp::presence_bitset_set(
+                    seq_bits.data(), static_cast<uint32_t>(seq_bits.size()), kV, vtok);
+                if (k < kDrafts && vtok != drafted[k]) break;
+            }
+            sim_bits = seq_bits;
+            if (round > 0u && sidx != prev_sidx + kStride) rollback_ok = false;
+            prev_sidx = sidx;
+            sidx += kStride;
+        }
+        ctx.check(rollback_ok,
+                  "Multi-round seed/sample_index progression and rollback presence state remain exact");
+
+        auto check_unbiased_mc = [&](float temp, float top_p, float pres_pen, const char* label) {
+            constexpr uint32_t kMcVocab = 128u;
+            std::vector<float> target_l(kMcVocab, -8.0f);
+            std::vector<float> draft_l(kMcVocab, -8.0f);
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                target_l[i] = 2.6f - static_cast<float>(i) * 0.14f;
+                draft_l[i] = target_l[i] + ((i % 2u == 0u) ? 0.12f : -0.10f);
+            }
+            std::array<uint32_t, 4> mc_bits{};
+            if (pres_pen != 0.0f) {
+                smp::presence_bitset_set(mc_bits.data(), 4u, kMcVocab, 0);
+                smp::presence_bitset_set(mc_bits.data(), 4u, kMcVocab, 2);
+            }
+            std::vector<std::pair<float, int32_t>> scored;
+            scored.reserve(kMcVocab);
+            for (uint32_t i = 0u; i < kMcVocab; ++i) {
+                float sc = target_l[i];
+                if (pres_pen != 0.0f && ((mc_bits[i >> 5u] >> (i & 31u)) & 1u) != 0u) {
+                    sc -= pres_pen;
+                }
+                scored.emplace_back(sc, static_cast<int32_t>(i));
+            }
+            std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            const float lmax = scored[0].first;
+            double z_k = 0.0;
+            for (uint32_t i = 0u; i < 20u; ++i) {
+                z_k += std::exp(static_cast<double>((scored[i].first - lmax) / temp));
+            }
+            std::vector<double> exact_p(kMcVocab, 0.0);
+            double active_z = 0.0;
+            double pref = 0.0;
+            for (uint32_t i = 0u; i < 20u; ++i) {
+                const double w = std::exp(static_cast<double>((scored[i].first - lmax) / temp));
+                if (top_p >= 1.0f || pref < static_cast<double>(top_p) * z_k) {
+                    exact_p[static_cast<std::size_t>(scored[i].second)] = w;
+                    active_z += w;
+                }
+                pref += w;
+            }
+            for (double& p : exact_p) p /= active_z;
+
+            int32_t greedy_d = 0;
+            float greedy_v = -INFINITY;
+            for (uint32_t i = 0u; i < kMcVocab; ++i) {
+                float sc = draft_l[i];
+                if (pres_pen != 0.0f && ((mc_bits[i >> 5u] >> (i & 31u)) & 1u) != 0u) sc -= pres_pen;
+                if (sc > greedy_v) {
+                    greedy_v = sc;
+                    greedy_d = static_cast<int32_t>(i);
+                }
+            }
+
+            constexpr uint64_t kTrials = 20000ull;
+            std::vector<uint64_t> counts(kMcVocab, 0u);
+            uint64_t acc_coupled = 0u;
+            uint64_t acc_greedy = 0u;
+            for (uint64_t t = 0u; t < kTrials; ++t) {
+                const int32_t dtok = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                    draft_l.data(), kMcVocab, nullptr, 0u, temp, top_p, 0.0f, 20u,
+                    20261217ull, t, pres_pen, mc_bits.data(), 4u, nullptr, 0u);
+                const int32_t ttok = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+                    target_l.data(), kMcVocab, nullptr, 0u, temp, top_p, 0.0f, 20u,
+                    20261217ull, t, pres_pen, mc_bits.data(), 4u, nullptr, 0u);
+                const int32_t emitted = (dtok == ttok) ? dtok : ttok;
+                if (dtok == ttok) ++acc_coupled;
+                if (greedy_d == ttok) ++acc_greedy;
+                if (emitted >= 0 && static_cast<uint32_t>(emitted) < kMcVocab) {
+                    counts[static_cast<std::size_t>(emitted)] += 1u;
+                }
+            }
+            double tv = 0.0;
+            double chi2 = 0.0;
+            uint32_t bins = 0u;
+            for (uint32_t i = 0u; i < kMcVocab; ++i) {
+                const double emp = static_cast<double>(counts[i]) / static_cast<double>(kTrials);
+                tv += std::abs(emp - exact_p[i]);
+                const double exp_c = exact_p[i] * static_cast<double>(kTrials);
+                if (exp_c >= 5.0) {
+                    const double diff = static_cast<double>(counts[i]) - exp_c;
+                    chi2 += (diff * diff) / exp_c;
+                    ++bins;
+                }
+            }
+            tv *= 0.5;
+            const double df = static_cast<double>(bins > 1u ? bins - 1u : 1u);
+            const double z999 = 3.2905267314919255;
+            const double term = 1.0 - 2.0 / (9.0 * df) + z999 * std::sqrt(2.0 / (9.0 * df));
+            const double chi2_lim = df * term * term * term;
+            const double r_coupled = static_cast<double>(acc_coupled) / static_cast<double>(kTrials);
+            const double r_greedy = static_cast<double>(acc_greedy) / static_cast<double>(kTrials);
+            ctx.check(tv < 0.015 && chi2 < chi2_lim, label);
+            ctx.check(r_coupled > r_greedy + 0.10, "Coupled draft acceptance beats greedy draft");
+        };
+        check_unbiased_mc(1.0f, 0.95f, 0.0f,
+                          "Monte Carlo unbiasedness holds for Thinking (T=1.0, top_p=0.95, K=20)");
+        check_unbiased_mc(0.7f, 0.80f, 1.5f,
+                          "Monte Carlo unbiasedness holds for Non-thinking (T=0.7, top_p=0.80, K=20, pres=1.5)");
+    }
+
+    {
+        namespace mcu = shelf::runtime::gpu_mcu;
+        ctx.check(mcu::kMcuMultiWgpMaxRows >= 5u && mcu::kMcuMultiWgpMaxRows == 16u,
+                  "Multi-WGP sampling supports K=4 (5 rows) through m16 (16 rows)");
+        mcu::McuMultiWgpSamplingArgs mw{};
+        ctx.check(mw.max_rows == mcu::kMcuMultiWgpMaxRows,
+                  "McuMultiWgpSamplingArgs default max_rows matches kMcuMultiWgpMaxRows");
+        constexpr uint32_t kV4 = 512u;
+        std::vector<float> logits(kV4, -5.0f);
+        logits[10] = 6.0f;
+        logits[20] = 5.5f;
+        logits[30] = 5.2f;
+        logits[40] = 5.1f;
+        logits[50] = 4.9f;
+        const std::array<uint32_t, 16> bits{};
+        const std::array<int32_t, 4> spec4{10, 20, 30, 40};
+        const int32_t tok_s3 = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+            logits.data(), kV4, nullptr, 0u, 0.01f, 1.0f, 0.0f, 20u,
+            1234ull, 3ull, 2.0f, bits.data(), 16u, spec4.data(), 3u);
+        const int32_t tok_s4 = smp::in_wgp_sample_screened_topk_gumbel_cpu(
+            logits.data(), kV4, nullptr, 0u, 0.01f, 1.0f, 0.0f, 20u,
+            1234ull, 4ull, 2.0f, bits.data(), 16u, spec4.data(), 4u);
+        ctx.check(tok_s3 == 40 && tok_s4 == 50,
+                  "K=4 draft/verify presence penalty accounts for 3rd and 4th speculative tokens");
+        mcu::McuMtpDraftStepArgs ds{};
+        using Step = mcu::McuMtpDraftStepArgs;
+        static_assert(alignof(Step) == 16u && sizeof(Step) == 496u);
+        static_assert(offsetof(Step, verify_var_m16) == 460u &&
+                      offsetof(Step, ngram_max_drafts) == 464u &&
+                      offsetof(Step, verify_var_m5) == 468u &&
+                      offsetof(Step, tree_m13) == 472u &&
+                      offsetof(Step, multi_wgp_sampling) == 480u);
+        ctx.check(ds.verify_pc == 0xFFFFFFFFu && ds.verify_var_small == 0u &&
+                      ds.verify_var_m5 == 22u && ds.verify_var_m16 == 19u,
+                  "McuMtpDraftStepArgs verify M<=4, M==5, and M>=6 variant defaults are intact");
     }
 
     return ctx.finish("test_gpu_mcu_in_wgp_sampling_cpu");

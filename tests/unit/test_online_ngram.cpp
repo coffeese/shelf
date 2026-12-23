@@ -1,4 +1,4 @@
-#include "shelf/runtime/online_ngram.h"
+#include "shelf/runtime/spec/online_ngram.h"
 
 #include <chrono>
 #include <cmath>
@@ -208,7 +208,9 @@ void test_adaptive_cooldown() {
     matcher.record_outcome(0u);
     CHECK(matcher.cooldown_remaining() == 16u);
 
-    for (uint32_t r = 0u; r < 16u; ++r) {
+    matcher.advance_cooldown(4u);
+    CHECK(matcher.cooldown_remaining() == 12u);
+    for (uint32_t r = 0u; r < 12u; ++r) {
         const OnlineNgramProposal during = matcher.propose(3u, false);
         CHECK(!during.hit);
         matcher.ingest(100 + static_cast<int32_t>(r));
@@ -321,7 +323,10 @@ void test_reset_reuse_and_stats_merge() {
     CHECK(matcher.stats().accepted_drafts == 2u);
 
     shelf::runtime::OnlineNgramStats accum = matcher.stats();
+    const auto generation = matcher.history_generation();
     matcher.reset();
+    CHECK(matcher.history_generation() != generation);
+    CHECK(matcher.history_generation() != OnlineNgramMatcher{}.history_generation());
     CHECK(matcher.total_tokens() == 0u);
     CHECK(matcher.cooldown_remaining() == 0u);
     CHECK(matcher.stats().rounds == 0u);
@@ -333,6 +338,81 @@ void test_reset_reuse_and_stats_merge() {
     CHECK(accum.hits == 1u);
     CHECK(accum.accepted_drafts == 2u);
     CHECK(accum.dflash_skipped == 1u);
+}
+
+void test_chunked_prompt() {
+    OnlineNgramConfig cfg{};
+    cfg.enabled = true;
+    cfg.min_match = 4u;
+    auto check_admission = [&](OnlineNgramMatcher& pending, std::span<const int32_t> prompt,
+                               int32_t token) {
+        OnlineNgramMatcher bulk(cfg);
+        bulk.ingest_span(prompt);
+        bulk.ingest_timed(token);
+        const auto generation = pending.history_generation();
+        OnlineNgramMatcher active;
+        active = std::move(pending);
+        active.configure(cfg);
+        active.ingest_prompt_prefix(prompt);
+        active.ingest_timed(token);
+        CHECK(active.history_generation() == generation);
+        CHECK(active.total_tokens() == prompt.size() + 1u);
+        for (std::size_t i = 0; i <= prompt.size(); ++i) {
+            CHECK(active.token_at(i) == bulk.token_at(i));
+        }
+        CHECK(active.peek_long_copy_ready(8u, 2u) == bulk.peek_long_copy_ready(8u, 2u));
+        for (bool stochastic : {false, true}) {
+            const auto a = active.propose(15u, stochastic);
+            const auto b = bulk.propose(15u, stochastic);
+            CHECK(a.hit == b.hit && a.match_len == b.match_len && a.source == b.source);
+            CHECK(a.way_matches == b.way_matches && a.valid_drafts == b.valid_drafts);
+            CHECK(a.count == b.count && a.tokens == b.tokens);
+            if (prompt.size() >= 64u) CHECK(a.hit);
+        }
+    };
+
+    for (std::size_t n : {0u, 1u, 2u, 3u, 4u, 1774u, 1951u, 2048u, 2049u, 2095u,
+                          15956u, 129670u, 140000u}) {
+        std::vector<int32_t> prompt(n);
+        for (std::size_t i = 0; i < n; ++i) prompt[i] = static_cast<int32_t>(i);
+        const std::size_t source = n >= 64u ? n - 48u : 0u;
+        if (n >= 64u) std::copy_n(prompt.begin() + source, 12u, prompt.end() - 12u);
+        for (std::size_t width : {1u, 2u, 3u, 7u, 64u, 2048u}) {
+            OnlineNgramMatcher pending;
+            for (std::size_t i = 0; i < n; i += width) {
+                const auto end = std::min(n, i + width);
+                pending.ingest_prompt_prefix(std::span(prompt).first(end));
+                CHECK(pending.total_tokens() == end);
+            }
+            check_admission(pending, prompt, static_cast<int32_t>(source + 12u));
+        }
+    }
+
+    std::vector<int32_t> prompt(15956u);
+    for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int32_t>(i);
+    std::copy_n(prompt.begin() + 2040u, 12u, prompt.end() - 12u);
+    OnlineNgramMatcher restored;
+    OnlineNgramMatcher other;
+    const std::array<int32_t, 4> short_prompt{5, 6, 7, 8};
+    OnlineNgramMatcher split;
+    split.ingest_prompt_prefix(std::span(prompt).first(2048u));
+    split.ingest_prompt_prefix(std::span(prompt).first(4096u));
+    check_admission(split, prompt, 2052);
+    restored.ingest_prompt_prefix(prompt, 4096u);
+    other.ingest_prompt_prefix(std::span(short_prompt).first(2u));
+    {
+        OnlineNgramMatcher cancelled;
+        cancelled.ingest_prompt_prefix(std::span(prompt).first(2048u));
+        CHECK(cancelled.total_tokens() == 2048u);
+        CHECK(cancelled.history_generation() != other.history_generation());
+    }
+    restored.ingest_prompt_prefix(std::span(prompt).first(2048u));
+    CHECK(restored.total_tokens() == 4096u);
+    other.ingest_prompt_prefix(short_prompt);
+    check_admission(other, short_prompt, 9);
+    check_admission(restored, prompt, 2052);
+    OnlineNgramMatcher synchronous;
+    check_admission(synchronous, prompt, 2052);
 }
 
 void test_hybrid_chain() {
@@ -434,6 +514,22 @@ void test_hybrid_chain() {
     CHECK(auto_matcher.extend_draft(drafts, 6u, false) == 15u);
     CHECK(auto_matcher.stats().hybrid_tails == 1u);
     for (int i = 0; i < 15; ++i) CHECK(drafts[i] == 30 + i);
+
+    auto_matcher.reset();
+    auto_matcher.ingest_span(prompt);
+    auto_matcher.ingest_span(std::span(prompt).first(8));
+    auto strong31 = auto_matcher.prepare_hybrid_copy(31u, 15u, false);
+    CHECK(strong31.skip_drafter && strong31.direct.count == 31u);
+    for (int i = 0; i < 31; ++i) CHECK(strong31.direct.tokens[i] == 8 + i);
+
+    auto_matcher.reset();
+    auto_matcher.ingest_span(prompt);
+    auto_matcher.ingest(999);
+    auto_matcher.ingest_span(std::span(prompt).subspan(10, 2));
+    std::array<int32_t, 31> drafts31{};
+    for (int i = 0; i < 15; ++i) drafts31[i] = 12 + i;
+    CHECK(auto_matcher.extend_draft(drafts31, 15u, false) == 31u);
+    for (int i = 0; i < 31; ++i) CHECK(drafts31[i] == 12 + i);
 }
 
 }
@@ -456,6 +552,8 @@ int main(int argc, char** argv) {
     cfg.enabled = true;
     OnlineNgramMatcher hybrid(cfg);
     hybrid.ingest_span(std::vector<int32_t>{1,2,3,4,5,6,7,8,9,1,2,3,4});
+    CHECK(hybrid.peek_long_copy_ready(4u, 1u));
+    CHECK(!hybrid.peek_batch_copy_ready(2u));
     CHECK(!hybrid.propose_hybrid(7, 7, 0.95, 1, false).hit);
     CHECK(hybrid.propose_hybrid(7, 7, 0.8, 4, false).hit);
     CHECK(hybrid.propose(7).way_matches == 1u);
@@ -492,13 +590,29 @@ int main(int argc, char** argv) {
         }
         const auto prep = copy.prepare_hybrid_copy(7, 7, false);
         CHECK(prep.skip_drafter && prep.direct.count == 7 && prep.direct.tokens[6] == 14);
+        CHECK(copy.peek_long_copy_ready(8u, 5u));
+        CHECK(copy.peek_batch_copy_ready(2u));
+        CHECK(!copy.peek_batch_copy_ready(0u));
+        CHECK(!copy.peek_batch_copy_ready(16u));
+        shelf::runtime::SharedNgramCache cache;
+        shelf::runtime::SharedNgramCache::Prefix prefix{0,1,2,3,4,5,6,7};
+        cache.insert(1u, prefix, {});
+        OnlineNgramMatcher peer(cfg);
+        peer.bind_shared_cache(&cache, 2u);
+        peer.ingest_span(prefix);
+        CHECK(peer.peek_batch_copy_ready(2u));
+        CHECK(peer.prepare_hybrid_copy(7u, 2u, false).skip_drafter);
+        CHECK(!copy.peek_long_copy_ready(12u, 5u));
+        CHECK(!copy.peek_long_copy_ready(8u, 64u));
         copy.reset();
+        CHECK(!copy.peek_long_copy_ready(8u, 5u));
         std::array<int32_t, 4> window{8, 9, -1, -1};
         CHECK(copy.extend_draft(std::span(window).first(3), 2, false) == 2);
         CHECK(window[2] == -1 && window[3] == -1 && copy.stats().resumed == 0);
     }
     test_mtp_copy_widths();
     test_hybrid_chain();
+    test_chunked_prompt();
     test_boundaries_and_min_match();
     test_longest_and_newest_priority();
     test_max_match_and_window_wraparound();

@@ -27,7 +27,7 @@ using shelf::runtime::KvTierAdapterConfig;
 using shelf::runtime::KvTierStats;
 using shelf::runtime::PrefixCacheStats;
 using shelf::runtime::RequestState;
-using shelf::runtime::SamplingConfig;
+using shelf::scheduling::SamplingConfig;
 
 int g_pass = 0;
 int g_fail = 0;
@@ -137,8 +137,6 @@ shelf::Result<ComputeConfig> base_config(
     requested.model_dir = model_dir;
     requested.max_seq_len = max_seq_len;
     requested.tensor_parallel = 1u;
-    requested.expert_parallel = 1u;
-    requested.pipeline_parallel = 1u;
     auto resolved_res = shelf::models::resolve_model_options(requested);
     if (!resolved_res.ok()) return resolved_res.status();
     const shelf::models::ResolvedModelOptions resolved = resolved_res.release();

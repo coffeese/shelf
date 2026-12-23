@@ -5,7 +5,6 @@
 #include <vector>
 
 #include <shelf/models/qwen4/model/config.h>
-#include <shelf/runtime/parallel/stage_range.h>
 
 namespace shelf {
 namespace qwen4 {
@@ -57,7 +56,6 @@ inline std::vector<std::string> attention_names(const std::string& prefix, bool 
 }
 
 inline std::vector<std::string> moe_names(const std::string& prefix,
-                                          std::uint32_t expert_begin,
                                           std::uint32_t local_experts) {
     std::vector<std::string> names = {
         prefix + "mlp.gate.weight",
@@ -68,9 +66,8 @@ inline std::vector<std::string> moe_names(const std::string& prefix,
     };
     names.reserve(names.size() + static_cast<std::size_t>(local_experts) * 3u);
     for (std::uint32_t local = 0; local < local_experts; ++local) {
-        const std::uint32_t expert = expert_begin + local;
         const std::string expert_prefix =
-            prefix + "mlp.experts." + std::to_string(expert) + ".";
+            prefix + "mlp.experts." + std::to_string(local) + ".";
         names.push_back(expert_prefix + "gate_proj.weight");
         names.push_back(expert_prefix + "up_proj.weight");
         names.push_back(expert_prefix + "down_proj.weight");
@@ -89,8 +86,7 @@ inline std::vector<std::string> ple_names(const std::string& prefix) {
     };
 }
 
-inline std::vector<std::string> mtp_names(std::uint32_t expert_begin,
-                                          std::uint32_t local_experts) {
+inline std::vector<std::string> mtp_names(std::uint32_t local_experts) {
     std::vector<std::string> names = {
         "mtp.fc_hidden.weight",
         "mtp.fc_embedding.weight",
@@ -109,18 +105,15 @@ inline std::vector<std::string> mtp_names(std::uint32_t expert_begin,
     names.insert(names.end(), attn_hyper.begin(), attn_hyper.end());
     names.insert(names.end(), mlp_hyper.begin(), mlp_hyper.end());
     names.insert(names.end(), attention.begin(), attention.end());
-    const std::vector<std::string> moe = moe_names(prefix, expert_begin, local_experts);
+    const std::vector<std::string> moe = moe_names(prefix, local_experts);
     names.insert(names.end(), moe.begin(), moe.end());
     return names;
 }
 
 inline std::vector<std::string> rank_logical_names_for(
-    const Qwen4TextConfig& config, bool load_mtp, bool mtp_only,
-    const ::shelf::runtime::PipelineStage& stage, std::uint32_t ep_size,
-    std::uint32_t ep_rank, bool mtp_split) {
-    const bool stage_load = stage.enabled;
-    const bool load_embed = !stage_load || stage.first();
-    const bool load_final = !stage_load || stage.last(config.num_hidden_layers);
+    const Qwen4TextConfig& config, bool load_mtp, bool mtp_only) {
+    const bool load_embed = true;
+    const bool load_final = true;
     std::vector<std::string> names;
     if (load_embed) names.push_back("model.language_model.embed_tokens.weight");
     if (load_final) names.push_back("model.language_model.lm_head.weight");
@@ -131,25 +124,17 @@ inline std::vector<std::string> rank_logical_names_for(
             "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight");
         names.push_back("model.language_model.hyper_connection_mixer.hc_norm.weight");
     }
-    if (ep_size == 0u) ep_size = 1u;
     const std::uint32_t local_experts =
-        static_cast<std::uint32_t>(config.ffn.num_experts) / ep_size;
-    const std::uint32_t expert_begin = ep_rank * local_experts;
-    const std::uint32_t mtp_expert_begin = mtp_split ? expert_begin : 0u;
-    const std::uint32_t mtp_experts =
-        mtp_split ? local_experts
-                  : static_cast<std::uint32_t>(config.ffn.num_experts);
+        static_cast<std::uint32_t>(config.ffn.num_experts);
     if (mtp_only) {
         if (load_mtp) {
             const std::vector<std::string> mtp =
-                mtp_names(mtp_expert_begin, mtp_experts);
+                mtp_names(local_experts);
             names.insert(names.end(), mtp.begin(), mtp.end());
         }
         return names;
     }
-    const std::size_t layer_lo = stage_load ? stage.layer_lo() : 0u;
-    const std::size_t layer_hi = stage_load ? stage.layer_hi() : config.num_hidden_layers;
-    for (std::size_t layer = layer_lo; layer < layer_hi; ++layer) {
+    for (std::size_t layer = 0; layer < config.num_hidden_layers; ++layer) {
         const std::string prefix = layer_prefix(layer);
         const std::vector<std::string> hc_attn =
             hyper_names(prefix + "attn_hyper_connection.");
@@ -160,7 +145,7 @@ inline std::vector<std::string> rank_logical_names_for(
         const std::vector<std::string> attn =
             attention_names(prefix, layer_is_gdn(config, layer));
         names.insert(names.end(), attn.begin(), attn.end());
-        const std::vector<std::string> moe = moe_names(prefix, expert_begin, local_experts);
+        const std::vector<std::string> moe = moe_names(prefix, local_experts);
         names.insert(names.end(), moe.begin(), moe.end());
         if (config.layer_has_ple(layer)) {
             const std::vector<std::string> ple = ple_names(prefix);
@@ -169,7 +154,7 @@ inline std::vector<std::string> rank_logical_names_for(
     }
     if (load_mtp) {
         const std::vector<std::string> mtp =
-            mtp_names(mtp_expert_begin, mtp_experts);
+            mtp_names(local_experts);
         names.insert(names.end(), mtp.begin(), mtp.end());
     }
     return names;

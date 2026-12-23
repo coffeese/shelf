@@ -1,12 +1,14 @@
 #include "support/test_harness.h"
 
-#include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_abi.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/fsm_worker.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
-#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_symbols.h>
+#include <shelf/models/qwen4/model/mcu_worker_images.h>
+#include <shelf/components/gpu_mcu/execution/micro_fsm.h>
+#include <shelf/components/gpu_mcu/execution/multi_req_batch_abi.h>
+#include <shelf/components/gpu_mcu/infrastructure/aql.h>
+#include <shelf/components/gpu_mcu/infrastructure/cu_partition.h>
+#include <shelf/components/gpu_mcu/infrastructure/fsm_worker.h>
+#include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h>
 
 #include <hip/hip_runtime.h>
 
@@ -91,12 +93,20 @@ void test_capacity_contract(shelf_test::TestContext& ctx) {
     ctx.check(c_lds.shared_wgp_worker_blocks == 0u && !c_lds.safe_for_shared_wgp,
               "LDS overflow on shared WGP triggers rejection");
 
+    setenv("SHELF_MCU", "0", 1);
     unsetenv("SHELF_MCU_SHARED_WGP");
-    ctx.check(!mcu::gpu_mcu_shared_wgp_env_enabled(), "SHELF_MCU_SHARED_WGP default OFF");
+    ctx.check(!mcu::gpu_mcu_shared_wgp_env_enabled(), "SHELF_MCU_SHARED_WGP OFF under SHELF_MCU=0");
     setenv("SHELF_MCU_SHARED_WGP", "1", 1);
     ctx.check(mcu::gpu_mcu_shared_wgp_env_enabled(), "SHELF_MCU_SHARED_WGP=1 enables opt-in");
     setenv("SHELF_MCU_SHARED_WGP", "0", 1);
     ctx.check(!mcu::gpu_mcu_shared_wgp_env_enabled(), "SHELF_MCU_SHARED_WGP=0 disables opt-in");
+    setenv("SHELF_MCU", "1", 1);
+    unsetenv("SHELF_MCU_SHARED_WGP");
+    ctx.check(mcu::gpu_mcu_shared_wgp_env_enabled(), "SHELF_MCU=1 enables shared WGP by default");
+    setenv("SHELF_MCU_SHARED_WGP", "0", 1);
+    ctx.check(!mcu::gpu_mcu_shared_wgp_env_enabled(), "SHELF_MCU_SHARED_WGP=0 overrides SHELF_MCU=1");
+    unsetenv("SHELF_MCU");
+    unsetenv("SHELF_MCU_SHARED_WGP");
 }
 
 void test_partition_masks(shelf_test::TestContext& ctx) {
@@ -137,7 +147,7 @@ void test_embedded_megakernels_audit(shelf_test::TestContext& ctx) {
                 prop.name, prop.multiProcessorCount, prop.sharedMemPerMultiprocessor,
                 prop.regsPerMultiprocessor);
 
-    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
+    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuDefaultFsmDynamicLdsBytes);
     if (!ctx.check(fsm_res.ok(), "query micro_fsm resource")) return;
     const auto& fsm = fsm_res.value();
     std::printf("[audit] micro_fsm vgpr=%u lds=%u max_blocks=%u\n",
@@ -152,17 +162,29 @@ void test_embedded_megakernels_audit(shelf_test::TestContext& ctx) {
                   0, probe, {mcu::kGpuMcuSharedWgpCoopV141Symbol}, 124u, nullptr),
               "real image rejects grid 128 and permits isolated grid 124");
     ctx.check(mcu::gpu_mcu_coop_image_fits(
-                  0, mcu::gpu_mcu_qwen4_batch_decode_g128_image(),
-                  {mcu::kGpuMcuQwen4BatchDecodeRotG4G128Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeBf16G128Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeFp8G128Symbol}, 128u, &fsm),
-              "production batch grid passes shared capacity gate");
+                  0, shelf::qwen4::gpu_mcu_qwen4_batch_decode_image(),
+                  {mcu::kGpuMcuQwen4BatchDecodeSingleRotG4Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeRotG4Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeBf16Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeFp8Symbol}, 128u, &fsm) &&
+              mcu::gpu_mcu_coop_image_fits(
+                  0, shelf::qwen4::gpu_mcu_qwen4_batch_decode_image(),
+                  {mcu::kGpuMcuQwen4BatchDecodeSingleRotG4Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeRotG4Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeBf16Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeFp8Symbol}, 124u, nullptr),
+              "production unified batch decode image passes both shared 128 and isolated 124 gates");
     ctx.check(mcu::gpu_mcu_coop_image_fits(
-                  0, mcu::gpu_mcu_qwen4_batch_decode_m16_g128_image(),
-                  {mcu::kGpuMcuQwen4BatchDecodeM16RotG4G128Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeM16Bf16G128Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeM16Fp8G128Symbol}, 128u, &fsm),
-              "production batch m16 grid passes shared capacity gate");
+                  0, shelf::qwen4::gpu_mcu_qwen4_batch_decode_m16_image(),
+                  {mcu::kGpuMcuQwen4BatchDecodeM16RotG4Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol}, 128u, &fsm) &&
+              mcu::gpu_mcu_coop_image_fits(
+                  0, shelf::qwen4::gpu_mcu_qwen4_batch_decode_m16_image(),
+                  {mcu::kGpuMcuQwen4BatchDecodeM16RotG4Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol}, 124u, nullptr),
+              "production unified batch decode m16 image passes both shared 128 and isolated 124 gates");
     auto inspect_image = [&](const char* tag, const mcu::GpuMcuWorkerImage& img,
                              std::initializer_list<const char*> syms, uint32_t req_grid,
                              bool expect_safe) {
@@ -190,34 +212,27 @@ void test_embedded_megakernels_audit(shelf_test::TestContext& ctx) {
                   {mcu::kGpuMcuSharedWgpCoopV120Symbol}, 128u, true);
     inspect_image("probe_worker_v141", mcu::gpu_mcu_worker_image(),
                   {mcu::kGpuMcuSharedWgpCoopV141Symbol}, 127u, true);
-    inspect_image("qwen4_verify", mcu::gpu_mcu_qwen4_verify_image(),
-                  {mcu::kGpuMcuQwen4VerifyRotG4G124Symbol,
-                   mcu::kGpuMcuQwen4VerifyBf16G124Symbol,
-                   mcu::kGpuMcuQwen4VerifyFp8G124Symbol},
+    inspect_image("qwen4_verify", shelf::qwen4::gpu_mcu_qwen4_verify_image(),
+                  {mcu::kGpuMcuQwen4VerifyRotG4Symbol,
+                   mcu::kGpuMcuQwen4VerifyBf16Symbol,
+                   mcu::kGpuMcuQwen4VerifyFp8Symbol,
+                   mcu::kGpuMcuQwen4VerifyRotG4M5Symbol,
+                   mcu::kGpuMcuQwen4VerifyBf16M5Symbol,
+                   mcu::kGpuMcuQwen4VerifyFp8M5Symbol},
                   128u, true);
-    inspect_image("qwen4_mtp_draft", mcu::gpu_mcu_qwen4_mtp_draft_image(),
+    inspect_image("qwen4_mtp_draft", shelf::qwen4::gpu_mcu_qwen4_mtp_draft_image(),
                   {mcu::kGpuMcuQwen4MtpDraftFp8Symbol}, 128u, true);
-    inspect_image("qwen4_batch_decode_single_g124", mcu::gpu_mcu_qwen4_batch_decode_image(),
-                  {mcu::kGpuMcuQwen4BatchDecodeSingleRotG4G124Symbol}, 124u, true);
-    inspect_image("qwen4_batch_decode_g124", mcu::gpu_mcu_qwen4_batch_decode_image(),
-                  {mcu::kGpuMcuQwen4BatchDecodeRotG4G124Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeBf16G124Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeFp8G124Symbol},
-                  124u, true);
-    inspect_image("qwen4_batch_decode_g128", mcu::gpu_mcu_qwen4_batch_decode_g128_image(),
-                  {mcu::kGpuMcuQwen4BatchDecodeRotG4G128Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeBf16G128Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeFp8G128Symbol},
+    inspect_image("qwen4_batch_decode_single", shelf::qwen4::gpu_mcu_qwen4_batch_decode_image(),
+                  {mcu::kGpuMcuQwen4BatchDecodeSingleRotG4Symbol}, 128u, true);
+    inspect_image("qwen4_batch_decode", shelf::qwen4::gpu_mcu_qwen4_batch_decode_image(),
+                  {mcu::kGpuMcuQwen4BatchDecodeRotG4Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeBf16Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeFp8Symbol},
                   128u, true);
-    inspect_image("qwen4_batch_decode_m16_g124", mcu::gpu_mcu_qwen4_batch_decode_m16_image(),
-                  {mcu::kGpuMcuQwen4BatchDecodeM16RotG4G124Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeM16Bf16G124Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeM16Fp8G124Symbol},
-                  124u, true);
-    inspect_image("qwen4_batch_decode_m16_g128", mcu::gpu_mcu_qwen4_batch_decode_m16_g128_image(),
-                  {mcu::kGpuMcuQwen4BatchDecodeM16RotG4G128Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeM16Bf16G128Symbol,
-                   mcu::kGpuMcuQwen4BatchDecodeM16Fp8G128Symbol},
+    inspect_image("qwen4_batch_decode_m16", shelf::qwen4::gpu_mcu_qwen4_batch_decode_m16_image(),
+                  {mcu::kGpuMcuQwen4BatchDecodeM16RotG4Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol,
+                   mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol},
                   128u, true);
 }
 
@@ -385,7 +400,7 @@ ProbeOutcome run_shared_wgp_probe(
         cfg.output_base = reinterpret_cast<uint64_t>(out_dummy);
         cfg.timestamps_base = reinterpret_cast<uint64_t>(ts_dummy);
         cfg.template_source = 1u;
-        cfg.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
+        cfg.lds_budget_bytes = mcu::kGpuMcuDefaultFsmDynamicLdsBytes;
         cfg.barrier = 1u;
         cfg.prepared_enabled = 1u;
         cfg.idle_sleep = 1u;
@@ -454,7 +469,7 @@ ProbeOutcome run_shared_wgp_probe(
         }
     }
 
-    ctx.check(fsm.shutdown().ok(), "probe fsm clean shutdown");
+    ctx.check(fsm.shutdown(&queue).ok(), "probe fsm clean shutdown");
     auto fd = [](auto*& p) { if (p) { (void)hipFree(p); p = nullptr; } };
     fd(vram_kernarg); fd(out_dummy); fd(ts_dummy); fd(chain_ctr); fd(comp);
     fd(d_plan); fd(d_var); fd(d_ret); fd(d_src); fd(d_bind); fd(d_ctx);
@@ -525,7 +540,7 @@ void test_hardware_coresidency_and_stress(shelf_test::TestContext& ctx) {
                   r_overcap.max_arrived_observed < 192u && r_overcap.max_arrived_observed >= 127u,
               "over-capacity launch cleanly stops via watchdog and reports exact physical residency");
 
-    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
+    auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuDefaultFsmDynamicLdsBytes);
     if (ctx.check(fsm_res.ok(), "query fsm resource for fallback test")) {
         mcu::GpuMcuSharedWgpKernelResource over_worker{};
         over_worker.threads_per_block = 256u;

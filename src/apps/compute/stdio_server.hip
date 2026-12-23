@@ -1,6 +1,9 @@
 #include "stdio_server.h"
+#include "compute_cli.h"
 #include "jsonl_input.h"
 #include "stdio_request_parse.h"
+#include "stdio_mask.h"
+#include "stdio_wire.h"
 
 #include <shelf/engine/serve.h>
 #include <shelf/runtime/runtime_request.h>
@@ -31,28 +34,16 @@ namespace {
 using shelf::engine::ServeEvent;
 
 void emit_json(const nlohmann::json& value) {
-    const std::string line = value.dump();
-    if (std::fwrite(line.data(), 1, line.size(), stdout) != line.size() ||
-        std::fputc('\n', stdout) == EOF || std::fflush(stdout) != 0)
-        std::perror("serve stdout");
+    emit_stdio_json(value);
 }
 
 void emit_error(const nlohmann::json& request_id, const std::string& message) {
-    nlohmann::json event;
-    event["event"] = "error";
-    if (!request_id.is_null()) event["request_id"] = request_id;
-    event["message"] = message;
-    emit_json(event);
+    emit_stdio_json(make_stdio_error_event(request_id, message));
 }
 
 void emit_error_with_code(const nlohmann::json& request_id, const std::string& code,
                           const std::string& message) {
-    nlohmann::json event;
-    event["event"] = "error";
-    if (!request_id.is_null()) event["request_id"] = request_id;
-    if (!code.empty()) event["code"] = code;
-    event["message"] = message;
-    emit_json(event);
+    emit_stdio_json(make_stdio_error_event(request_id, message, code));
 }
 
 void append_serve_event_json(std::string& out, const ServeEvent& event) {
@@ -95,7 +86,7 @@ void append_serve_event_json(std::string& out, const ServeEvent& event) {
             done["prefill_tokens"] = event.prefill_tokens;
             done["cache_checkpoint_tokens"] = event.cache_checkpoint_tokens;
             const auto& stats = event.dflash_stats;
-            if (stats.final_k != 0) {
+            if (stats.final_k != 0u || stats.adaptive_samples != 0u) {
                 done["speculative_stats"] = {
                     {"final_k", stats.final_k}, {"k_switches", stats.k_switches},
                     {"adaptive_samples", stats.adaptive_samples}, {"draft_rounds", stats.draft_rounds},
@@ -139,44 +130,6 @@ void emit_events(const std::vector<ServeEvent>& events, bool batch_frames) {
         }
     }
     if (std::fflush(stdout) != 0) std::perror("serve stdout");
-}
-
-bool decode_mask(const std::string& encoded, std::vector<uint8_t>& bytes) {
-    if (encoded.empty() || encoded.size() % 4 != 0) return false;
-    auto digit = [](char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+') return 62;
-        if (c == '/') return 63;
-        return -1;
-    };
-    bytes.clear();
-    for (size_t i = 0; i < encoded.size(); i += 4) {
-        int a = digit(encoded[i]), b = digit(encoded[i + 1]);
-        int c = encoded[i + 2] == '=' ? -2 : digit(encoded[i + 2]);
-        int d = encoded[i + 3] == '=' ? -2 : digit(encoded[i + 3]);
-        if (a < 0 || b < 0 || c == -1 || d == -1 ||
-            (c == -2 && d != -2) ||
-            ((c == -2 || d == -2) && i + 4 != encoded.size()) ||
-            (c == -2 && (b & 15)) || (d == -2 && c >= 0 && (c & 3))) return false;
-        bytes.push_back(static_cast<uint8_t>((a << 2) | (b >> 4)));
-        if (c >= 0) bytes.push_back(static_cast<uint8_t>((b << 4) | (c >> 2)));
-        if (d >= 0) bytes.push_back(static_cast<uint8_t>((c << 6) | d));
-    }
-    return true;
-}
-
-bool decode_mask_words(const std::string& encoded, std::size_t expected_bytes,
-                       std::vector<uint32_t>& words) {
-    std::vector<uint8_t> bytes;
-    if (!decode_mask(encoded, bytes) || bytes.size() != expected_bytes ||
-        std::none_of(bytes.begin(), bytes.end(), [](uint8_t b) { return b != 0; })) {
-        return false;
-    }
-    words.resize(bytes.size() / sizeof(uint32_t));
-    std::memcpy(words.data(), bytes.data(), bytes.size());
-    return true;
 }
 
 struct MtpPrefillCancel {
@@ -248,6 +201,8 @@ bool parse_generate(shelf::engine::ServeController& serve,
     spec.max_new_tokens = parsed.max_new_tokens;
     spec.ignore_eos = parsed.ignore_eos;
     spec.prefix_cache_save_hint = parsed.prefix_cache_save_hint;
+    spec.mm_payload_path = std::move(parsed.mm_payload_path);
+    spec.mrope_delta = parsed.mrope_delta;
     spec.sampling = parsed.sampling;
     spec.post_thinking = parsed.post_thinking;
     spec.thinking.tokens = parsed.thinking.tokens;
@@ -356,6 +311,18 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                 if (request.contains("batch_frames") && request["batch_frames"].is_boolean()) {
                     batch_frames = request["batch_frames"].get<bool>();
                 }
+                const auto& cfg = runtime.config();
+                const bool mtp_on = serve->mtp_enabled();
+                const bool dflash_on = serve->dflash_enabled();
+                const bool ngram_on = cfg.ngram.enabled;
+                const char* spec_mode = dflash_on
+                    ? "dflash2"
+                    : (mtp_on ? "mtp" : (ngram_on ? "ngram" : "off"));
+                const uint32_t spec_drafts = dflash_on
+                    ? serve->dflash_drafts()
+                    : (mtp_on ? serve->mtp_drafts()
+                              : (ngram_on ? cfg.ngram.num_drafts : 0u));
+                const uint32_t c1_auto_drafts = serve->mtp_c1_auto_drafts();
                 nlohmann::json capabilities = {
                     {"prefix_cache", runtime.prefix_cache_active()},
                     {"prefix_cache_checkpoints", runtime.prefix_cache_checkpoints()},
@@ -363,8 +330,26 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                     {"prefix_cache_policy",
                      shelf::runtime::prefix_cache_policy_name(runtime.prefix_cache_policy())},
                     {"prefix_cache_host_bytes", runtime.prefix_cache_host_bytes()},
-                    {"max_seq_len", runtime.config().max_seq_len},
+                    {"max_seq_len", cfg.max_seq_len},
+                    {"max_seq_len_auto", cfg.max_seq_len_requested_auto},
+                    {"kv_cache_dtype",
+                     format_kv_cache_dtype(cfg.kv_cache_dtype, cfg.rotg4_kv_format)},
+                    {"kv_cache_dtype_auto", cfg.kv_cache_dtype_auto},
+                    {"kv_tier", runtime.kv_tier_active()},
+                    {"mtp_enabled", mtp_on},
+                    {"mtp_auto", cfg.mtp_auto},
+                    {"mtp_drafts", serve->mtp_drafts()},
+                    {"mtp_c1_auto_drafts", c1_auto_drafts},
+                    {"mtp_c1_dyn_k", c1_auto_drafts > 0u},
+                    {"spec_mode", spec_mode},
+                    {"spec_drafts", spec_drafts},
+                    {"ngram_enabled", ngram_on},
                     {"systemone", runtime.systemone_active()},
+                    {"vision_supported", serve->vision_supported()},
+                    {"vision_gpu", serve->vision_gpu_active()},
+                    {"vision_payload_format",
+                     serve->vision_gpu_active() ? "SHLFMM02"
+                                                : (serve->vision_supported() ? "SHLFMM01" : "none")},
                     {"batch_frames", true},
                 };
                 if (runtime.systemone_active()) {
@@ -425,8 +410,17 @@ int run_serve_stdio(shelf::engine::ComputeSession& runtime, DFlashServeContext& 
                         };
                     }
                 }
+                const auto spec = serve->spec_stats();
                 emit_json(nlohmann::json{
                     {"event", "stats"},
+                    {"speculative", {
+                        {"rounds", spec.rounds}, {"lane_rounds", spec.lane_rounds},
+                        {"proposed_drafts", spec.proposed_drafts},
+                        {"accepted_drafts", spec.accepted_drafts},
+                        {"emitted_tokens", spec.emitted_tokens}, {"round_ms", spec.round_ms},
+                        {"serve_mcu_mtp_rounds", spec.serve_mcu_mtp_rounds},
+                        {"serve_mcu_mtp_verify_rounds", spec.serve_mcu_mtp_verify_rounds},
+                    }},
                     {"prefix", std::move(prefix)},
                     {"kv", std::move(kv_obj)},
                 });

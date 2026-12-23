@@ -6,13 +6,16 @@ Qwen3.5 の推論を実際に走らせる、ホスト側ランタイムから GP
 コード:
 
 - `src/shelf/runtime/executor.hip`
-- `src/shelf/inference/execution/program_executor.hip`
+- `src/shelf/inference/execution/execution_context.hip`
+- `src/shelf/inference/execution/direct_ops.hip`
 - `src/shelf/inference/execution/optimized_dispatch.hip`
-- `src/shelf/kernels/correctness/model_dispatch_correctness.hip`
-- `src/shelf/models/qwen35/model/lower_to_primitives.cpp`
-- `src/shelf/runtime/program/program.cpp`
-- `include/shelf/runtime/program/program.h`
-- `include/shelf/runtime/program/kernel_id.h`
+- `src/shelf/models/qwen35/model/direct_forward.hip`
+- `src/shelf/models/qwen35/model/megakernel_dispatch.hip`
+- `src/shelf/models/qwen35/model/executor_definition.cpp`
+- `src/shelf/models/qwen35/kernels/megakernel.hip`
+- `src/shelf/models/qwen35/kernels/verify_megakernel.hip`
+- `include/shelf/runtime/execution/weight_table.h`
+- `include/shelf/runtime/execution/kernel_id.h`
 
 ---
 
@@ -23,13 +26,7 @@ Qwen3.5 の推論を実際に走らせる、ホスト側ランタイムから GP
 - **Correctness** : 1 dispatch ごとに `KernelId` ごとに特殊化されたカーネル `model_dispatch_kernel<Id>` を1回 launch し、op 単位で対応する `detail::exec_*` を実行する。実装は `correctness/detail/*.inc` に分割し、単一 TU に include する。`PAGED_ATTENTION` は 32 lane の wave 協調ループで実行する。
 - **Optimized(Auto)** : 各 dispatch を op ごとの専用 launcher で実行する。単体 launcher は 1 dispatch を消費する。
 
-モードは環境変数 `SHELF_QWEN35_KERNEL_MODE` で決まる。
-
-- 未設定 / `auto` → `Auto`（optimized 優位、失敗時は correctness にフォールバック）
-- `correctness` → 常に correctness
-- 他 → エラー
-
-`read_kernel_mode()` が読む。
+通常実行時は常に `Auto`（optimized 優位、失敗時は correctness にフォールバック）で動作する。C++ テスト専用の切り替えには `shelf::execution::ScopedKernelModeOverride` を使う（`current_kernel_mode()` / `read_kernel_mode()` が参照する）。
 
 optimized カーネルは各 launcher 内で shape / dtype / preshuffle contract を検証し、非対応なら `NotApplicable` を返す。その dispatch は correctness 経路で走る。
 
@@ -39,16 +36,10 @@ submit_batch
        ├─ validate / row layout / request descriptor
        ├─ KV・GDN reservation (reserve → commit/rollback/poison)
        ├─ DeviceBatchContext build + upload
-       ├─ row bucket 解決 + program resolve
+       ├─ row bucket 解決
        ├─ (SHELF_HIP_GRAPH) graph capture/launch
-       └─ launch_host_backend
-            └─ execute_program      (program_executor.hip)
-                 ├─ [Auto] try_launch_optimized   (optimized_dispatch.hip)
-                 │    └─ 1 dispatch を消費
-                 └─ [fallback] launch_host_binding
-                      └─ fill_staging_image + launch_model_dispatch_correctness
-                           └─ model_dispatch_kernel<Id><<<64, 256>>>
-                                └─ 各 __device__ exec_*（detail/*.inc）
+       └─ launch_program_run
+            └─ DirectForwardHooks::run / run_tp (direct_forward.hip → direct_ops.hip)
 complete_batch                    (executor.hip)
   └─ event sync → status 確認 → KV・GDN commit
 ```
@@ -89,7 +80,7 @@ graph に Sigmoid が現れないこと）を固定する。
   （family の graph lowering と、解決済み `ExecutorConfig` の確定だけを行う）
 - `Result<ExecutorPlan> plan_model_executor(const Qwen35Model&, uint32_t, const ExecutorConfig&)`
   （`build_model_definition` の結果を共通 `plan_executor(ModelDefinition&&, uint32_t)` に渡し、
-  host 上の `build_program_set` と `arena_bytes` の確定を行う）
+  `DirectForwardPlanSpec` から `arena_bytes` を確定する）
 - `Result<Executor> create_executor_from_plan(const ExecutorPlan&, const Qwen35Model&, SequenceSlotPool&, GdnStatePool&, PagedKVPool&, gpu::GpuArena&)`
   （KV pool 確定後に GPU / arena を確保する）
 - `Result<Executor> create_model_executor(const Qwen35Model&, SequenceSlotPool&, GdnStatePool&, PagedKVPool&, gpu::GpuArena&, const ExecutorConfig&)`
@@ -112,28 +103,25 @@ graph に Sigmoid が現れないこと）を固定する。
 - `logits` : `{R, V}` f32
 - `sampled_tokens` : `{R}` int32
 - `execution_status` : `{1}` u32（0 に初期化）
-- GDN state pool と KV pool の層数は `shelf::qwen_hybrid::count_layer_topology(text_config)`
+- GDN state pool と KV pool の層数は `shelf::qwen35::count_layer_topology(text_config)`
   から決める。load 側の位相規則（`layer_is_gdn`）と同じ単一規則なので、
   `layer_types` を宣言しない checkpoint でも load 済みの層構成と pool が食い違わない
 - execution workspace : `max(各 bucket の workspace.total_bytes) + 8192 * 4`（scratch 付き）
 - host staging : `host_request_staging` / `host_pending_staging` / `host_sampled_staging`（pinned）
 
-### 2.3 Lowering → Program
+### 2.3 DirectForward 構築
 
 ```
-lower_qwen35_to_primitives(text_config, weights)
-  → PrimitiveGraph + WeightSlot[] + StaticParameterSlot[]
-build_program_set(graph, weights, params, DECODE, opts)
-  → ProgramSet（R16..R8192 の10 bucket を1つずつ build）
+build_qwen35_direct_forward(text_config, weights)
+  → DirectForwardHooks + DirectForwardPlanSpec + WeightSlot[] + StaticParameterSlot[]
 ```
 
-- `opts.validate_workspace = true`
-- `opts.max_token_rows = N`
-- `opts.max_output_rows = R`
-- 実行クラスは `DECODE` のみ（1つ）
-- GDN / gated attention の geometry validation と Graph emit は
-  Qwen-family 共通 builder（`models/common/qwen_hybrid/`）を経由する。
-  topology（layer 構成 / residual / MLP / MTP）は Qwen35 側に残す。
+- GDN / gated attention の geometry validation と直接カーネル発射は `models/qwen35/model/direct_forward.hip` が所有し、`models/common/` の `geometry_check.h`・`weight_slot.h` のみを参照する。
+- 単一 GPU（`TP=1`）で対応する Dense 構成（GDN `head_dim=128`, `conv_kernel=4`, Full Attention `head_dim=256`, `rotary_dim=64`, EXL3-INT8 / BF16 重み）では、`build_model_definition` が `CustomDecodeHooks`（`dispatch_tag=5`, `try_qwen35_dense_megakernel_single`, `qwen35_dense_verify_batch_row_budget=45`）を登録する。
+  - **Decode (`M=1`)**: `gdn_dense_decode_megakernel_kernel`（128-CTA 協調永続カーネル、`ROTG4` / `FP8_E4M3` / `BF16` KV 全対応、全コンテキスト長で動作）。
+  - **Batch Decode / Verify (`2 <= M <= 64`)**: `gdn_dense_verify_megakernel_kernel`（128-CTA 協調永続カーネル、DFlash-2 hidden tap・GDN `conv_history`・`defer_state_store=1/2` 早期アンカー／コンパクトログ完全対応、`ctx.skip_target_taps=true` 時はタップ書出しを省略）。`max_visible_tokens >= 2048`（`kQwen35VerifyMkMaxVisible`）の長文複数行バッチはスタンドアロン FP16-WMMA 経路へ自動フォールバックする。
+  - メガカーネル本体が `token_hidden_out`（および有効時は `tap_outputs`）を書き出した後、末尾の `emit_normed_token_hidden`・`output_gather`・`final_norm`・`lm_head`・`sampling` は `run_qwen35_direct_tail` で DirectForward 実装を共有実行する。
+  - `SHELF_QWEN35_MEGAKERNEL=0`（または `ScopedKernelModeOverride(KernelMode::Correctness)`）でメガカーネルおよび自動 Verify 行予算を無効化できる。
 
 ### 2.4 定数テーブルと staging アップロード
 
@@ -222,8 +210,8 @@ lossy 経路の prefill（`max_request_rows >= 2`、詳細条件は §7.4）で�
 
 ### 3.5 ProgramSet
 
-`build_program_set` は R16 / R32 / R64 / R128 / R256 / R512 / R1024 / R2048 /
-R4096 / R8192 の 10 bucket に対して `build_program` を呼ぶ。`ProgramSet::kRowBucketCount = 10`。
+`DirectForward` は R16 / R32 / R64 / R128 / R256 / R512 / R1024 / R2048 /
+R4096 / R8192 の 10 row bucket で HIP Graph キャッシュを管理する（`kRowBucketCount = 10`）。
 最上位 bucket が prefill chunk の上限であり、serve の `max_num_batched_tokens` もここで
 clamp される（R8192 = 参照実装の CHUNK と同じ 8192 行）。
 
@@ -247,7 +235,7 @@ clamp される（R8192 = 参照実装の CHUNK と同じ 8192 行）。
    - `num_outputs` / `num_decode_requests` / `num_verify_requests` / `num_prefill_requests`
    - `token_ids` / `requests` / `row_sequence_slots` / `row_positions` / `output_rows`
 6. row bucket 解決: `resolve_row_bucket(N)` → `bucket_m = row_bucket_limit(bucket)`
-7. `program_set.resolve(bucket)` で Program を取得
+7. `executor.config.direct_forward` で直接実行フックを選択
 8. `BatchExecutionOutput`（output_hidden / logits / sampled_tokens の slice）
 9. `hipEventCreateWithFlags`（`hipEventDisableTiming`）で done イベント確保
 10. `SHELF_HIP_GRAPH` 有効時、`graph_cache` がある bucket に対しては capture / launch を試行
@@ -296,7 +284,7 @@ clamp される（R8192 = 参照実装の CHUNK と同じ 8192 行）。
      - `NotApplicable` なら fallthrough
    - **fallback**:
      - value が `GROUPED_ROWS` 領域に触れていれば `Status::unsupported`（interpreter は group
-       行数を数えられない。`qwen35moe.md` §6-1）
+       行数を数えられない。）
      - `launch_host_binding(binding, program, ctx, stream)`
      - `record_fallback_dispatch(kernel_id, rows)` / `record_physical_launch(1)`
      - `semantic_timing_finish`（`SemPath::Correctness`）
@@ -420,7 +408,7 @@ Auto モードでは `execute_program` が単体 launcher を試す。
 
 ### 7.4 EXL3-INT8 Prefill 融合（`8a8_rb32_gemmd` + A3）と chunked GDN Prefill
 
-EXL3-INT8（mul24）4 bit の 256 行以上 prefill と GDN 層の prefill では、次の最適化経路を既定で使用する。
+EXL3-INT8（mul24）の均一 4・5・6 ビット重みに対する 256 行以上の dense prefill と GDN 層の prefill では、次の最適化経路を既定で使用する。
 
 - **EXL3-INT8 融合 GEMM（`8a8_rb32_gemmd`）**
   - 実装: `src/shelf/kernels/optimized/linear/exl3_family/mul24/prefill_super64.hip`（`launch_exl3_mul24_prefill_8a8_rb32_gemmd`）、`src/shelf/inference/execution/optimized_dispatch.hip`。
@@ -434,10 +422,10 @@ EXL3-INT8（mul24）4 bit の 256 行以上 prefill と GDN 層の prefill で�
     - `exl3_mul24_gdn_norm_gate_rotate_f4_kernel`: GDN norm/gate（SiLU ゲートおよび Sigmoid ゲート双方に対応）+ 回転量子化（`out_proj` 直前）。128 要素ごとの二乗和は標準 RMSNorm と同じ順序で加算し、正規化値を BF16 に丸めてから重みを掛ける。`SHELF_DISABLE_GDN_RQ` で無効化可能。単一 GPU の `super64` dense prefill 経路では `row_prepare.hip` の `launch_exl3_mul24_gdn_norm_gate_rotate_quantize_rowscale` により、スロット初期化後に正規化から行スケール算出までを 1 起動に統合する。
     - `exl3_mul24_attn_sigmoid_mul_rotate_f4_kernel`: Full Attention `sigmoid * mul` + 回転量子化（`o_proj` 直前）。単一 GPU の `super64` dense prefill 経路では `row_prepare.hip` の `launch_exl3_mul24_attn_sigmoid_mul_rotate_quantize_rowscale` により、スロット初期化後に `sigmoid`・`mul`・回転量子化・行スケール算出を 1 起動に統合する。
 - **GDN Conv1D + SiLU + Q/K L2 正規化 + Q スケール融合（Prefill）**
-  - 実装: `src/shelf/kernels/optimized/gdn/conv1d.hip`（`shelf_gdn_conv1d_silu_qk_fused`）、`src/shelf/inference/execution/gdn_conv_dispatch.hip`（`try_launch_gdn_conv1d_silu_qk_fused`）。
+  - 実装: `src/shelf/kernels/arch/gdn/conv1d.hip`（`shelf_gdn_conv1d_silu_qk_fused`）、`src/shelf/inference/execution/gdn_conv_dispatch.hip`（`try_launch_gdn_conv1d_silu_qk_fused`）。
   - 非 verify / 非 tree の複数行バッチ（`actual_rows >= 2`、128 ch ヘッド・history 3・整列条件充足時）において、`STATEFUL_CAUSAL_CONV1D → SILU → L2_NORMALIZE(q) → L2_NORMALIZE(k) → SCALE(q)` の 5 dispatch を単一カーネル（1 wave32 = 1 ヘッド、`uint2`/`uint4` ベクトルロード・ストア）へ融合し、conv 出力・SiLU 出力の中間 HBM 往復を省略する。SiLU 出力は BF16 に丸めてから Q/K を正規化する。系列の先頭タイルが旧履歴の読み出しと次回用の 3 行の保存を担当し、後続タイルは入力行から履歴を取る。`SHELF_DISABLE_GDN_CONV_FUSE` で無効化可能。
 - **chunked GDN Prefill（`prep` + `scan` 分割）**
-  - 実装: `src/shelf/kernels/optimized/gdn/recurrence_prefill.hip`（`launch_gdn_recurrence_prefill_chunked`）。
+  - 実装: `src/shelf/kernels/arch/gdn/recurrence_prefill.hip`（`launch_gdn_recurrence_prefill_chunked`）。
   - `launch_gdn_recurrence_f32_wmma` の lossy 経路（`SHELF_GDN_RECURRENCE_EXACT=0`）で、`SHELF_GDN_PREFILL_CHUNKED` が有効（既定 `1`）、`max_request_rows >= 2`（`SHELF_GDN_PREFILL_CHUNKED_MIN_ROWS`）、`head_k == 128`、`head_v % 64 == 0`、`num_v_heads / key_heads <= 4`、Q/K の 16 バイトアライン、および作業領域 1 セグメント内のリクエスト当たりの割当（`seg_rows >= 64`）を満たすときに使用する。
   - 64 トークン単位の WY 表現を、全チャンクを並列に処理する `prep` と、状態を引き継ぐ `scan` に分ける。`max_request_rows >= 256` の高速版は Q を 16 行ずつ 4 回に分けて読み、K と Q の LDS アドレスに XOR を適用する。`prep` の LDS は 21,008 B で、64 KiB の LDS に最大 3 ブロックが収まる。4 個の Wave32 がそれぞれ 16×16 の対角ブロックを FP32 の前進代入で反転する。その結果を 32×32、64×64 の順に結合し、上三角を中間積の保存に使う。作業領域には逆行列 `T` の FP16 上位・残差と、因果マスク適用後の `sc` を下三角の 16×16 ブロックに限って書く。
   - `scan` は各スレッドブロックに 128×64 の状態を持ち、高速版の `T@z` と `sc@D` は現在のブロック行の対角までを読む。`max_request_rows <= 255` の高精度版は K、Q、状態、T、z、sc、D を上位と残差に分けた 3 項の WMMA で計算する。FP16 変換で非有限値を検出した場合は当該チャンクの出力と状態を確定する前に、そこからセグメント末尾まで因果順の FP32 計算に切り替える。
@@ -475,7 +463,7 @@ EXL3-INT8（mul24）4 bit の 256 行以上 prefill と GDN 層の prefill で�
 | 20 | `LINEAR_FP8_FINEGRAINED` |
 | 21 | `VERIFY_ACCEPT` |
 
-カウントの正本は `KernelId::COUNT`（`include/shelf/runtime/program/kernel_id.h`）である。
+カウントの正本は `KernelId::COUNT`（`include/shelf/runtime/execution/kernel_id.h`）である。
 
 ---
 
@@ -517,7 +505,7 @@ Qwen35 の top-level load path は partition plan を
 
 ### 実行
 
-- `src/shelf/inference/execution/program_executor.hip`
+- `src/shelf/inference/execution/execution_context.hip`
   - `execute_program`
   - `launch_host_binding`
   - `fill_staging_image`
@@ -540,8 +528,8 @@ Qwen35 の top-level load path は partition plan を
 - `src/shelf/kernels/fused/exl3/rotate_quantize.hip`
   - `exl3_mul24_norm_rotate_multi_kernel` / `exl3_mul24_swiglu_rotate_f4_kernel` /
     `exl3_mul24_gdn_norm_gate_rotate_f4_kernel` / `exl3_mul24_attn_sigmoid_mul_rotate_f4_kernel`
-- `src/shelf/kernels/optimized/gdn/recurrence_prefill.hip`
-  - `launch_gdn_recurrence_prefill_chunked`（`shelf_gdn_prefill_prep[_hp]` / `shelf_gdn_prefill_scan[_hp]` / `shelf_gdn_prefill_fallback`）
+- `src/shelf/kernels/arch/gdn/recurrence_prefill.hip`
+  - `launch_gdn_recurrence_prefill_chunked`（`shelf_gdn_prefill_prep[_hp]` / `shelf_gdn_prefill_scan[_hp]`）。非有限値を検出した場合は同じ scan カーネル内で該当チャンクの先頭から逐次計算に切り替える。
 
 ### Correctness
 
@@ -557,72 +545,58 @@ Qwen35 の top-level load path は partition plan を
 
 ### Lowering / Program
 
-- `src/shelf/models/qwen35/model/lower_to_primitives.cpp`
-  - `lower_qwen35_to_primitives`
-- `include/shelf/models/common/qwen_hybrid/`（Qwen-family 共通 builder）
-  - `geometry_check.h` / `gdn_geometry.h` / `attention_geometry.h`
-  - `emitter.h` / `gdn_lowering.h`（`emit_gdn`） /
-    `attention_lowering.h`（`emit_gated_attention`）
+- `src/shelf/models/qwen35/model/direct_forward.hip`
+  - `build_qwen35_direct_forward` / `inspect_qwen35_direct_megakernel_info` / `run_qwen35_direct_tail`
+- `src/shelf/models/qwen35/model/megakernel_dispatch.hip`
+  - `try_qwen35_dense_megakernel_single` / `qwen35_dense_verify_batch_row_budget`
+- `src/shelf/models/qwen35/kernels/{megakernel.hip,verify_megakernel.hip}`
+  - 128-CTA 永続 Fused Decode (`M=1`) / Batch Decode & Verify (`2 <= M <= 64`) Megakernel
+- `include/shelf/models/qwen35/model/`（Qwen3.5 専用 builder）
+  - `gdn_geometry.h` / `gated_attention_geometry.h` / `gdn_lowering.h`（`emit_gdn`） /
+    `gated_attention_lowering.h`（`emit_gated_attention`） / `block_lowering.h` / `head_lowering.h`
+- `include/shelf/models/common/`（モデル構造非依存ヘルパー）
+  - `geometry_check.h` / `emitter.h` / `weight_slot.h` / `rope_profile.h` / `tensor_partition.h`
 
 ### Weights / Config
 
-dense model の weight は「共通 backbone + dense FFN」の合成で、FFN 以外のフィールドを
-`shelf::qwen35` は持たない。
+Qwen3.5 の config・weight・validation・TP plan は `shelf::qwen35` が直接所有する。
 
-- `include/shelf/models/qwen35/model/qwen35_config.h`
-  - `Qwen35TextConfig : shelf::qwen_hybrid::QwenHybridConfig { DenseFfnConfig ffn; }`
+- `include/shelf/models/qwen35/model/qwen35_config.h` / `src/shelf/models/qwen35/model/qwen35_config.cpp`
+  - `Qwen35TextConfig`（`DenseFfnConfig ffn;` を含む完結構造体）
   - `read_qwen35_text_config`：`intermediate_size` 必須。`num_experts` を宣言する
     config は dense ではないので拒否する。routed expert identity を宣言する config も
     拒否する（expert 数キーがこの build の語彙と違う綴りの場合に、dense として受理して
-    expert tensor を取りこぼさないため）。identity gate 自体は `shelf::qwen_hybrid` が持つ
+    expert tensor を取りこぼさないため）。identity gate は `shelf::models::gate_model_identity` を使う
 - `include/shelf/models/qwen35/weights/dense_ffn_weights.h`
   - `DenseFfnWeights{gate, up, down}`
 - `include/shelf/models/qwen35/weights/model_weights.h`
-  - `Qwen35LayerWeights : shelf::qwen_hybrid::HybridLayerWeights { DenseFfnWeights ffn; }`
+  - `Qwen35LayerWeights`（layernorm / attention / GDN + `DenseFfnWeights ffn`）
   - `Qwen35MtpWeights`（1 層分の full attention backbone + dense FFN + fc + norms）
-  - `Qwen35ModelWeights : shelf::qwen_hybrid::HybridModelLevelWeights { layers; mtp; }`
-  - `Qwen35LoadOptions : shelf::qwen_hybrid::HybridLoadOptions`
+  - `Qwen35ModelWeights`（embed / lm_head / final norm / `layers` / `mtp`）
+  - `Qwen35LoadOptions : shelf::weights::ModelLoadOptions`
     （`load_mtp_layers` / `vocab_parallel_lm_head` は dense 固有）
 - `src/shelf/models/qwen35/weights/model_weights.cpp`
-  - dense FFN と MTP の tensor 名・load だけを持つ。embed / lm_head / final norm と
-    層の layernorm / attention は `shelf::qwen_hybrid` の load 部品を読む
+  - Qwen3.5 の embed / lm_head / final norm・各層 attention / GDN / dense FFN・MTP のロードを完結所有する
   - BF16 (plain safetensors) 経路の LM head は `model.language_model.lm_head.weight` を
     優先し、無い場合は `lm_head.weight` を読む（HF は出力 head に prefix を付けない）。
-    quantized 経路と同じ别名規則
+    quantized 経路と同じ別名規則
   - 行列は row-major `[out, in]` の bf16 そのまま（preshuffle はしない）。small vector の
     dtype が checkpoint 側で F32（`linear_attn.norm.weight`、`linear_attn.A_log` など）でも、
     GDN kernel が bf16 を読むため **bf16 へ変換して**ロードする。layernorm 系は
     `load_bf16_or_f32_tensor` で f32 のまま保持する。層 0 の GDN tensor について
     byte 一致を実 checkpoint で検証するのは `test_qwen35_mtp_weight_real`
-- `include/shelf/models/qwen35/model/qwen35_model.h`
+- `include/shelf/models/qwen35/model/qwen35_model.h` / `src/shelf/models/qwen35/model/qwen35_model.cpp`
   - `validate_qwen35_weights(weights, Qwen35TextConfig)`：
-    `shelf::qwen_hybrid` の model-level / layer-body invariant に加え、
+    model-level / layer-body invariant に加え、
     gate / up = `[intermediate, hidden]`、down = `[hidden, intermediate]`、
     MTP block（backbone・FFN・fc・3 norms）を検査する。partition を考慮するので
     TP rank の weight でも成立する
-- `src/shelf/runtime/program/program.cpp`
-  - `build_program`
-  - `build_program_set`
-  - `emit_node`
-  - `finalize_layout`
-
-### 定義
-
-- `include/shelf/runtime/program/program.h`
-  - `Program` / `ProgramSet` / `DispatchBinding` / `WeightSlot`
-- `include/shelf/runtime/program/kernel_id.h`
+- `include/shelf/runtime/execution/weight_table.h`
+  - `WeightSlot` / `WeightTableView` / `StaticParameterSlot` / `LoweredPrimitives`
+- `include/shelf/runtime/execution/kernel_id.h`
   - `KernelId` enum
-
-### Looped Adapter（後付け中間層ループ + `<think>` ゲート付き LoopCD-Hidden）
-
-- `include/shelf/runtime/loop_gate.h` / `include/shelf/models/qwen35/model/looped_adapter.h` / `src/shelf/models/qwen35/model/looped_adapter.cpp`
-  - `LoopedAdapterWeights` は `ckpt_*.json` と `ckpt_*.safetensors` を読み込み、slot clamping（$\hat{p} = \min(e, T_{\max}-2)$, $\hat{q} = \min(T-2-e, T_{\max}-2)$）をロード時に解決した上で、WorkspaceEntry ゲート（$\tanh(g_{\text{state}})$ / $g_{\text{mix}}$）・CrossPassMixer ゲート（$\gamma$ / $\delta\kappa$）・rank-16 LoRA pass ゲートを F32 静的パラメータ、低ランク射影行列を BF16 `MatrixWeight` として GPU arena へ配置する。
-- `src/shelf/models/qwen35/model/lower_to_primitives.cpp`
-  - `loop_depth == 1`（およびアダプタ未指定時）は従来と同一の単一パス lowering を生成する。
-  - `loop_depth >= 2` では Prelude (`[0, core_start)`) の出力を `anchor` として保持し、Core (`[core_start, core_end)`) を $T$ 回反復する。各パスごとに独立した KV / GDN 状態スロット（`attention_layers + (T-1) * core_attn`、`gdn_layers + (T-1) * core_gdn`）を割り当て、追加パス先頭で `LoopedWorkspaceEntryNode`、各 Core 層前で `LoopedCrossPassMixerNode`、対象 linear 後へ `LoopedLoraAddNode` を挿入する。`DFlash2` の hidden tap が Core 内を指す場合は最終 Core パス（`pass == T - 1`）の出力を接続する。Core 終了後、`alpha != 0` かつ `loop_gate != Off` の場合は `LoopedCdHiddenNode` を経て Coda（先頭 `coda_lora_layers` に LoRA）へ進む。
-- `src/shelf/kernels/fused/looped_qwen.hip` / `src/shelf/inference/execution/looped_qwen_dispatch.hip`
-  - HIP Graph キャプチャ安全な `looped_think_mask_kernel` と `looped_cd_hidden_kernel` により、Decode / Prefill（`ExecutionClass != SPEC_VERIFY`）と投機 Verify（chain および `tree_row_parent` による木構造）の双方で `<think>...</think>`（`include_end_token = false`）の逐次等価マスク $\mu_m \in \{0, 1\}$ を評価し、Verify 完了後は `commit_loop_think_row` で勝ち残り行 $m^*$ の状態を `loop_think_state[slot]` へ確定する。
-  - ゲート用の状態と行マスクは `think` で外挿が有効なときだけ確保する。各要求の先頭行は保存済みスロットから開始し、接頭辞長 0 では初期値 0 に戻す。木の親番号はバッチ全体の行番号であり、検証要求の行範囲内で親から子の順に評価する。通常の prefill と decode は同じバッチ内でも要求ごとに逐次処理する。
+- `include/shelf/runtime/execution/dispatch_view.h`
+  - 参照・ベンチマーク用の `DispatchBinding` / `DeviceProgramView`
 
 ### Selector
 

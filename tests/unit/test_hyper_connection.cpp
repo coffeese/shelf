@@ -2,7 +2,7 @@
 
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/types.h>
-#include <shelf/kernels/fused/hyper_connection.h>
+#include <shelf/kernels/arch/hyper_connection/hyper_connection.h>
 #include <shelf/kernels/optimized/linear/lm_head_int8.h>
 #include <shelf/kernels/optimized/rmsnorm.h>
 
@@ -808,6 +808,11 @@ int main() {
         run_up_mix_bf16_wide(65u, 128u, 320u, 0u, 1u, "hyper_up_mix_wide M=65 h=128 k=320");
         run_up_mix_bf16_wide(129u, 256u, 256u, 0u, 1u, "hyper_up_mix_wide M=129 h=256 k=256");
         run_up_mix_bf16_wide(257u, 256u, 80u, 16u, 0u, "hyper_up_mix_wide M=257 h=256 k=80 no-sigmoid");
+        run_up_mix_bf16_wide(1u, 2048u, 256u, 0u, 1u, "hyper_up_mix_bf16_vec M=1 h=2048 k=256");
+        run_up_mix_bf16_wide(3u, 2048u, 256u, 0u, 1u, "hyper_up_mix_bf16_vec M=3 h=2048 k=256");
+        run_up_mix_bf16_wide(6u, 2048u, 256u, 0u, 1u, "hyper_up_mix_bf16_vec M=6 h=2048 k=256");
+        run_up_mix_bf16_wide(12u, 2048u, 256u, 0u, 1u, "hyper_up_mix_bf16_vec M=12 h=2048 k=256");
+        run_up_mix_bf16_wide(16u, 2048u, 256u, 0u, 1u, "hyper_up_mix_bf16_vec M=16 h=2048 k=256");
     }
 
     {
@@ -1066,6 +1071,8 @@ int main() {
         run_up_mix_wide_w8a8(131u, 256u, 256u, 0u, 1u, true, "hyper_up_mix_wide_w8a8 M=131 h=256 k=256 skew");
         run_up_mix_wide_w8a8(257u, 256u, 96u, 16u, 0u, false, "hyper_up_mix_wide_w8a8 M=257 h=256 k=96 no-sig");
         run_up_mix_wide_w8a8(64u, 2048u, 256u, 0u, 1u, true, "hyper_up_mix_wide_w8a8 M=64 h=2048 k=256 qwen4");
+        run_up_mix_wide_w8a8(131u, 2048u, 256u, 0u, 1u, true, "hyper_up_mix_wide_w8a8 M=131 h=2048 k=256 qwen4");
+        run_up_mix_wide_w8a8(2048u, 2048u, 256u, 0u, 1u, true, "hyper_up_mix_wide_w8a8 M=2048 h=2048 k=256 qwen4");
 
         auto run_apply_rmsnorm_quant = [&](std::uint32_t rows, std::uint32_t hidden,
                                            std::uint32_t pad, const char* label) {
@@ -1198,6 +1205,7 @@ int main() {
         run_apply_rmsnorm_quant(1u, 32u, 0u, "hyper_apply_rmsnorm_quant M=1 h=32");
         run_apply_rmsnorm_quant(17u, 96u, 0u, "hyper_apply_rmsnorm_quant M=17 h=96");
         run_apply_rmsnorm_quant(33u, 2048u, 32u, "hyper_apply_rmsnorm_quant M=33 h=2048 strided");
+        run_apply_rmsnorm_quant(2048u, 2048u, 0u, "hyper_apply_rmsnorm_quant_vec8 M=2048 h=2048");
         run_apply_rmsnorm_quant(19u, 2560u, 0u, "hyper_apply_rmsnorm_quant M=19 h=2560");
 
         auto run_w8a8_down_parity = [&](std::uint32_t rows, std::uint32_t n_out, std::uint32_t k_in,
@@ -1338,11 +1346,13 @@ int main() {
         run_w8a8_down_parity(17u, 256u, 8192u, 16u, true, "hc_down_w8a8 M=17 N=256 K=8192 strided");
         run_w8a8_down_parity(33u, 129u, 320u, 8u, true, "hc_down_w8a8 M=33 N=129 K=320 strided");
         run_w8a8_down_parity(64u, 256u, 8192u, 0u, false, "hc_down_w8a8 M=64 N=256 K=8192 F32");
-        run_w8a8_down_parity(529u, 256u, 512u, 0u, true, "hc_down_w8a8 M=529 N=256 K=512 tile32x128_k128");
+        run_w8a8_down_parity(529u, 256u, 512u, 0u, true, "hc_down_w8a8 M=529 N=256 K=512 tile64x128_k128");
         run_w8a8_down_parity(2048u, 33u, 32u, 0u, true, "hc_down M=2048 N=33 K=32");
         run_w8a8_down_parity(4096u, 33u, 96u, 0u, true, "hc_down M=4096 N=33 K=96");
         run_w8a8_down_parity(529u, 256u, 160u, 0u, true, "hc_down_w8a8 M=529 N=256 K=160 tail_k128");
-        run_w8a8_down_parity(529u, 640u, 256u, 0u, true, "hc_down_w8a8 M=529 N=640 K=256 tile32x128");
+        run_w8a8_down_parity(529u, 640u, 256u, 0u, true, "hc_down_w8a8 M=529 N=640 K=256 tile64x128");
+        run_w8a8_down_parity(1025u, 256u, 256u, 0u, true, "hc_down_w8a8 M=1025 N=256 K=256 tile128x64");
+        run_w8a8_down_parity(2048u, 256u, 512u, 0u, true, "hc_down_w8a8 M=2048 N=256 K=512 tile128x64");
     }
 
     {
@@ -1519,6 +1529,107 @@ int main() {
         run_pq_up_mix_parity(131u, 2048u, 256u, 0u, 1u, 0.25f, "silu_pq_up_mix M=131 h=2048 k=256");
         run_pq_up_mix_parity(131u, 256u, 256u, 0u, 0u, 0.25f, "silu_pq_up_mix M=131 h=256 k=256 no-sigmoid");
         run_pq_up_mix_parity(131u, 2560u, 320u, 0u, 1u, 0.25f, "silu_pq_up_mix M=131 h=2560 k=320");
+        run_pq_up_mix_parity(2048u, 2048u, 256u, 0u, 1u, 0.25f, "silu_pq_up_mix M=2048 h=2048 k=256");
+
+        {
+            constexpr std::uint32_t rows = 131u;
+            constexpr std::uint32_t hc = 4u;
+            constexpr std::uint32_t hidden = 256u;
+            constexpr std::uint32_t k_in = 128u;
+            constexpr std::uint32_t ng = k_in / 32u;
+            constexpr std::uint32_t width = hc * hidden;
+            const auto h_w = random_bf16(static_cast<std::size_t>(width) * k_in, rng);
+            const auto h_in = random_bf16(static_cast<std::size_t>(rows) * k_in, rng);
+            const auto h_norm = random_bf16(static_cast<std::size_t>(rows) * width, rng);
+            const auto h_inj_in = random_bf16(static_cast<std::size_t>(rows) * hc, rng);
+            std::vector<std::uint8_t> w_c(h_w.size(), 1u);
+            std::vector<shelf::fp16_t> w_s(static_cast<std::size_t>(width) * ng, shelf::f32_to_fp16(0.01f));
+            std::vector<std::uint8_t> a_c(h_in.size(), 1u);
+            std::vector<float> a_s(static_cast<std::size_t>(rows) * ng, 0.01f);
+            void *d_wc = nullptr, *d_ws = nullptr, *d_ac = nullptr, *d_as = nullptr;
+            void *d_n = nullptr, *d_o = nullptr, *d_ii = nullptr, *d_io = nullptr, *d_ir = nullptr;
+            bool ok = hipMalloc(&d_wc, w_c.size()) == hipSuccess;
+            ok = ok && hipMalloc(&d_ws, w_s.size() * sizeof(shelf::fp16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_ac, a_c.size()) == hipSuccess;
+            ok = ok && hipMalloc(&d_as, a_s.size() * sizeof(float)) == hipSuccess;
+            ok = ok && hipMalloc(&d_n, h_norm.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_o, static_cast<std::size_t>(rows) * hidden * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_ii, h_inj_in.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_io, h_inj_in.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            ok = ok && hipMalloc(&d_ir, h_inj_in.size() * sizeof(shelf::bf16_t)) == hipSuccess;
+            if (ok) {
+                ok = hipMemcpy(d_wc, w_c.data(), w_c.size(), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_ws, w_s.data(), w_s.size() * sizeof(shelf::fp16_t), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_ac, a_c.data(), a_c.size(), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_as, a_s.data(), a_s.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_n, h_norm.data(), h_norm.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+                ok = ok && hipMemcpy(d_ii, h_inj_in.data(), h_inj_in.size() * sizeof(shelf::bf16_t), hipMemcpyHostToDevice) == hipSuccess;
+                shelf::kernel::HyperUpMixArgs args{};
+                args.up_weight = d_wc;
+                args.up_scales = d_ws;
+                args.up_is_int8_w32 = 1u;
+                args.input = d_ac;
+                args.act_scales = static_cast<const float*>(d_as);
+                args.act_scales_stride = ng;
+                args.act_is_int8_g32 = 1u;
+                args.normed = d_n;
+                args.output = d_o;
+                args.rows = rows;
+                args.hc = hc;
+                args.hidden = hidden;
+                args.k = k_in;
+                args.input_stride = k_in;
+                args.normed_stride = width;
+                args.output_stride = hidden;
+                args.sigmoid_gate = 1u;
+                args.inject_input = d_ii;
+                args.inject_output = d_io;
+                args.inject_input_stride = hc;
+                args.inject_output_stride = hc;
+                args.inject_scale = 2.0f;
+                args.inject_inv_hc = 0.25f;
+                shelf::kernel::HyperInjectArgs iargs{};
+                iargs.input = d_ii;
+                iargs.output = d_ir;
+                iargs.rows = rows;
+                iargs.hc = hc;
+                iargs.input_stride = hc;
+                iargs.output_stride = hc;
+                iargs.scale = 2.0f;
+                iargs.inverse_hc = 0.25f;
+                auto invalid = args;
+                invalid.inject_input = nullptr;
+                context.check(shelf::kernel::launch_hyper_up_mix(invalid, nullptr) == hipErrorInvalidValue,
+                              "hyper_up_mix rejects incomplete inject pair");
+                invalid = args;
+                invalid.inject_output_stride = hc - 1u;
+                context.check(shelf::kernel::launch_hyper_up_mix(invalid, nullptr) == hipErrorInvalidValue,
+                              "hyper_up_mix rejects short inject stride");
+                ok = ok && shelf::kernel::hyper_up_mix_wide_eligible(args);
+                ok = ok && shelf::kernel::launch_hyper_up_mix(args, nullptr) == hipSuccess;
+                ok = ok && shelf::kernel::launch_hyper_inject(iargs, nullptr) == hipSuccess;
+                ok = ok && hipDeviceSynchronize() == hipSuccess;
+                std::vector<shelf::bf16_t> got_i(h_inj_in.size()), ref_i(h_inj_in.size());
+                ok = ok && hipMemcpy(got_i.data(), d_io, got_i.size() * 2u, hipMemcpyDeviceToHost) == hipSuccess;
+                ok = ok && hipMemcpy(ref_i.data(), d_ir, ref_i.size() * 2u, hipMemcpyDeviceToHost) == hipSuccess;
+                std::size_t idiff = 0u;
+                for (std::size_t i = 0u; i < got_i.size(); ++i) {
+                    if (got_i[i].data != ref_i[i].data) ++idiff;
+                }
+                context.check(ok && idiff == 0u, "hyper_up_mix_wide_w8a8_pq epilogue hyper_inject bit-exact");
+            } else {
+                context.check(false, "hyper_up_mix_wide_w8a8_pq epilogue hyper_inject alloc");
+            }
+            (void)hipFree(d_wc);
+            (void)hipFree(d_ws);
+            (void)hipFree(d_ac);
+            (void)hipFree(d_as);
+            (void)hipFree(d_n);
+            (void)hipFree(d_o);
+            (void)hipFree(d_ii);
+            (void)hipFree(d_io);
+            (void)hipFree(d_ir);
+        }
 
         auto quantize_cpu_w32 = [](const std::vector<float>& src, std::uint32_t rows,
                                    std::uint32_t cols, std::vector<std::uint8_t>& codes,
@@ -2089,6 +2200,14 @@ int main() {
         run_hc_read_fused(8u, 2560u, 320u, false, true, false, "hc_read_fused M=8 h=2560 r=320 inj");
         run_hc_read_fused(12u, 2560u, 320u, true, true, true, "hc_read_fused M=12 h=2560 r=320 wmma graph");
         run_hc_read_fused(16u, 2560u, 320u, true, false, true, "hc_read_fused M=16 h=2560 r=320 mixer graph");
+        run_hc_read_fused(1u, 2048u, 256u, true, true, true, "hc_read_fused M=1 h=2048 r=256 qwen4 graph");
+        run_hc_read_fused(2u, 2048u, 256u, true, true, true, "hc_read_fused M=2 h=2048 r=256 qwen4 graph");
+        run_hc_read_fused(3u, 2048u, 256u, true, true, true, "hc_read_fused M=3 h=2048 r=256 qwen4 graph");
+        run_hc_read_fused(4u, 2048u, 256u, true, true, true, "hc_read_fused M=4 h=2048 r=256 qwen4 graph");
+        run_hc_read_fused(6u, 2048u, 256u, true, true, true, "hc_read_fused M=6 h=2048 r=256 qwen4 graph");
+        run_hc_read_fused(8u, 2048u, 256u, true, true, true, "hc_read_fused M=8 h=2048 r=256 qwen4 graph");
+        run_hc_read_fused(12u, 2048u, 256u, true, true, true, "hc_read_fused M=12 h=2048 r=256 qwen4 graph");
+        run_hc_read_fused(16u, 2048u, 256u, true, true, true, "hc_read_fused M=16 h=2048 r=256 qwen4 graph");
     }
 
     std::fprintf(stderr, context.failed == 0 ? "PASS\n" : "FAILURES=%d\n", context.failed);

@@ -1,6 +1,7 @@
 from .deepseek_v3 import DeepseekV3Model
 from .deepseek_v4 import DeepseekV4Model
 from .dflash import DFlashModel
+from .dflash2 import DFlash2Model
 from .gemma2 import Gemma2Model
 from .gemma3 import Gemma3Model, Gemma3TextModel
 from .gemma4 import Gemma4TextModel, Gemma4UnifiedTextModel
@@ -17,12 +18,15 @@ from .llama import LlamaModel
 from .ministral3 import Ministral3Model
 from .mistral import MistralModel
 from .mistral3 import Mistral3Model
+from .mistral5 import Mistral5Model
 from .mixtral import MixtralModel
+from .muse_glimmer import MuseGlimmerTextModel
+from .muse_glimmer_assistant import MuseGlimmerAssistantModel
 from .qwen2 import Qwen2Model
 from .qwen2_5_vl import Qwen2_5VLModel
 from .qwen2_vl import Qwen2VLModel
 from .qwen3 import Qwen3Model
-from .qwen3_5 import Qwen3_5Model, Qwen3_5MoeModel, Qwen3_5VLModel, Qwen3_5VLMoeModel
+from .qwen3_5 import Qwen3_5Model, Qwen3_5VLModel
 from .qwen4_exp import Qwen4ExpModel, Qwen4MoeModel
 from .qwen3_moe import Qwen3MoeModel
 from .qwen3_next import Qwen3NextModel
@@ -38,6 +42,7 @@ ARCHITECTURES = {
         DeepseekV3Model,
         DeepseekV4Model,
         DFlashModel,
+        DFlash2Model,
         Gemma2Model,
         Gemma3Model,
         Gemma3TextModel,
@@ -56,15 +61,16 @@ ARCHITECTURES = {
         Ministral3Model,
         MistralModel,
         Mistral3Model,
+        Mistral5Model,
+        MuseGlimmerTextModel,
+        MuseGlimmerAssistantModel,
         MixtralModel,
         Qwen2Model,
         Qwen2_5VLModel,
         Qwen2VLModel,
         Qwen3Model,
         Qwen3_5Model,
-        Qwen3_5MoeModel,
         Qwen3_5VLModel,
-        Qwen3_5VLMoeModel,
         Qwen3MoeModel,
         Qwen3NextModel,
         Qwen3VLModel,

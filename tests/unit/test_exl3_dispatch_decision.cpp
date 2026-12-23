@@ -4,7 +4,7 @@
 #include <shelf/inference/execution/exl3_dispatch_decision.h>
 #include <shelf/kernels/optimized/linear/exl3_family/types.h>
 #include <shelf/kernels/optimized/linear/exl3_mul24.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -25,8 +25,9 @@ void check(const char* name, bool ok) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool wide_rates = argc == 2 && std::strcmp(argv[1], "rb32_5_6bpw") == 0;
-    if (wide_rates) setenv("SHELF_EXL3_PREFILL_MODE", "rb32_5_6bpw", 1);
+    const bool narrow_rates = argc == 2 && std::strcmp(argv[1], "rb32_4bpw") == 0;
+    const bool wide_rates = !narrow_rates;
+    if (argc == 2) setenv("SHELF_EXL3_PREFILL_MODE", argv[1], 1);
     else unsetenv("SHELF_EXL3_PREFILL_MODE");
     using shelf::execution::exl3_mul24_use_dense;
 
@@ -69,9 +70,9 @@ int main(int argc, char** argv) {
         w.payload.exl3.ka = 4u;
         check("rb32 4bpw accepted", exl3_prefill_rb32_weight_ok(w));
         w.payload.exl3.ka = 5u;
-        check("rb32 5bpw opt-in", exl3_prefill_rb32_weight_ok(w) == wide_rates);
+        check("rb32 5bpw mode", exl3_prefill_rb32_weight_ok(w) == wide_rates);
         w.payload.exl3.ka = 6u;
-        check("rb32 6bpw opt-in", exl3_prefill_rb32_weight_ok(w) == wide_rates);
+        check("rb32 6bpw mode", exl3_prefill_rb32_weight_ok(w) == wide_rates);
         w.payload.exl3.ka = 3u;
         check("rb32 3bpw rejected", !exl3_prefill_rb32_weight_ok(w));
         w.payload.exl3.half_rate = true;

@@ -1,4 +1,5 @@
 #include "qwen4_megakernel/fixture.h"
+#include "cvec_fixture.h"
 
 #include <cerrno>
 #include <spawn.h>
@@ -143,7 +144,8 @@ struct Suite {
 };
 
 constexpr Suite suites[] = {
-    {"tp", test_verify_tp2_ep2_allreduce_f32_precision},
+    {"tp", test_verify_tp2_allreduce_f32_precision},
+    {"tp4", test_tp4_allreduce_f32_precision_and_p2p},
     {"single", run_single},
     {"multi_verify", run_multi_verify},
     {"batch", run_batch},

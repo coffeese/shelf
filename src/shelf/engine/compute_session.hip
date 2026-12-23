@@ -11,24 +11,21 @@
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/model_policy.h>
-#include <shelf/models/pipeline_stage_model.h>
 #include <shelf/models/private_target_weights.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/models/tp_group.h>
 #include <shelf/runtime/continuous_batcher.h>
 #include <shelf/runtime/dflash2/dflash2_footprint.h>
-#include <shelf/runtime/ja_langmix_guard.h>
-#include <shelf/runtime/logit_bias.h>
+#include <shelf/components/sampling/ja_langmix_guard.h>
+#include <shelf/components/sampling/logit_bias.h>
 #include <shelf/runtime/local_runtime_prepare.h>
 #include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/mtp/mtp_drafter.h>
 #include <shelf/runtime/execution/row_bucket.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
 #include <shelf/runtime/gdn_state_layout.h>
 #include <shelf/runtime/prefix_cache.h>
-#include <shelf/runtime/spec_decode.h>
-#include <shelf/runtime/tp/pipeline_parallel.h>
+#include <shelf/runtime/spec/spec_decode.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 
 #include <algorithm>
@@ -157,14 +154,15 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     impl_.reset(new Impl());
     Impl& state = *impl_;
     state.config_ = config;
-    const auto backbone = models::validate_backbone_tp(config.model_dir, config.backbone_tp);
-    if (!backbone.ok()) return backbone;
     if (!state.config_.resolved_ready) {
         state.config_.requested.mtp_drafts = state.config_.mtp_drafts;
         auto resolved = models::resolve_model_options(state.config_.requested);
         if (!resolved.ok()) return resolved.status();
         state.config_.resolved = resolved.release();
         state.config_.resolved_ready = true;
+    }
+    if (state.config_.requested.mtp_drafts != 0u) {
+        state.config_.mtp_drafts_explicit = true;
     }
     if (state.config_.mtp_drafts == 0u) {
         state.config_.mtp_drafts = state.config_.resolved.mtp_drafts;
@@ -183,26 +181,6 @@ Status ComputeSession::initialize(const ComputeConfig& config,
         state.config_.requested, state.config_.resolved);
     if (!policy.ok()) return policy;
 
-    const uint32_t effective_loop_depth = state.config_.loop_depth != 0u
-        ? state.config_.loop_depth
-        : (state.config_.loop_adapter.empty() ? 1u : 2u);
-    if (effective_loop_depth > 1u && state.config_.loop_adapter.empty()) {
-        return Status::invalid_argument(
-            "--loop-depth > 1 requires --loop-adapter", __FILE__, __LINE__);
-    }
-    if (effective_loop_depth > 32u || !std::isfinite(config.loop_cd_alpha) ||
-        config.loop_cd_alpha > 2.0f ||
-        (config.loop_gate != runtime::LoopGateMode::Off && config.loop_gate != runtime::LoopGateMode::Always &&
-         config.loop_gate != runtime::LoopGateMode::Think)) {
-        return Status::invalid_argument("invalid loop depth, alpha or gate", __FILE__, __LINE__);
-    }
-    if (!config.loop_adapter.empty() &&
-        (!state.config_.resolved.supports_looped_adapter ||
-         config.tp != 1u || config.pipeline_parallel != 1u || config.expert_parallel != 1u ||
-         (effective_loop_depth > 1u && config.mtp))) {
-        return Status::unsupported("looped adapter requires single-GPU dense Qwen or Qwen3.8-Flash-Next without MTP",
-                                   __FILE__, __LINE__);
-    }
     if (state.config_.page_tokens == 0u || state.config_.max_seq_len >= UINT32_MAX - 1u) {
         return Status::invalid_argument("invalid KV page or context size", __FILE__, __LINE__);
     }
@@ -213,12 +191,9 @@ Status ComputeSession::initialize(const ComputeConfig& config,
         return Status::invalid_argument(
             "max_concurrent_requests must be positive", __FILE__, __LINE__);
     }
-    if (state.config_.tp != 1 && state.config_.tp != 2 && state.config_.tp != 4) {
-        return Status::unsupported("--tensor-parallel supports 1, 2 or 4", __FILE__, __LINE__);
-    }
-    if (state.config_.pipeline_parallel == 0) {
-        return Status::invalid_argument(
-            "pipeline_parallel must be positive", __FILE__, __LINE__);
+    if (!models::is_power_of_two_degree(state.config_.tp)) {
+        return Status::unsupported(
+            "--tensor-parallel must be a power of two (1, 2, 4, 8, ...)", __FILE__, __LINE__);
     }
     if (state.config_.kv_vram_tokens > 0u &&
         state.config_.kv_cache_dtype != kernel::KVCacheDType::ROTG4) {
@@ -248,15 +223,13 @@ Status ComputeSession::initialize(const ComputeConfig& config,
         }
     }
     runtime::ParallelShape topology_shape;
-    topology_shape.pp = state.config_.pipeline_parallel;
-    topology_shape.ep = state.config_.expert_parallel;
     topology_shape.tp = state.config_.tp;
     auto topology_result =
         runtime::ParallelTopology::create(topology_shape, state.config_.devices);
     if (!topology_result.ok()) {
         return Status::invalid_argument(
-            (std::string("--device count must match pipeline_parallel * expert_parallel * "
-                         "tensor_parallel: ") + topology_result.status().message()).c_str(),
+            (std::string("--device count must match tensor_parallel: ") +
+             topology_result.status().message()).c_str(),
             __FILE__, __LINE__);
     }
     state.topology_.emplace(topology_result.release());
@@ -297,7 +270,7 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     }
 
     if (borrowed_model != nullptr) {
-        if (config.tp != 1u || config.expert_parallel != 1u || config.pipeline_parallel != 1u ||
+        if (config.tp != 1u ||
             config.devices.size() != 1u || borrowed_arena->device() != config.devices.front() ||
             borrowed_arena->is_shutdown()) {
             return Status::invalid_argument("borrowed session requires the model's single GPU arena",
@@ -309,7 +282,7 @@ Status ComputeSession::initialize(const ComputeConfig& config,
         state.arena_ = borrowed_arena;
         state.stream_ = borrowed_stream;
         state.borrowed_model_ = borrowed_model;
-        return initialize_single_gpu_runtime(effective_loop_depth);
+        return initialize_single_gpu_runtime();
     }
 
     std::size_t memory_capacity = state.config_.arena_bytes;
@@ -341,20 +314,17 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     }
 
     std::vector<int> memory_devices;
-    if (state.config_.pipeline_parallel > 1u || state.config_.expert_parallel > 1u ||
-        state.config_.tp > 1u) {
+    if (state.config_.tp > 1u) {
         memory_devices = state.config_.devices;
     } else {
         memory_devices.push_back(state.config_.devices[0]);
     }
     std::size_t extra_auto_margin = 0u;
-    if (auto_arena && (state.config_.tp > 1u || state.config_.expert_parallel > 1u)) {
+    if (auto_arena && state.config_.tp > 1u) {
         auto probe = models::probe_model(state.config_.model_dir);
         if (!probe.ok()) return probe.status();
         runtime::AutoArenaP2pInputs p2p;
         p2p.tp_size = state.config_.tp;
-        p2p.ep_size = state.config_.expert_parallel;
-        p2p.backbone_tp_size = state.config_.backbone_tp;
         p2p.max_batch_rows = state.exec_max_tokens_;
         p2p.max_output_rows = std::min(state.exec_max_tokens_, std::max(
             state.config_.max_concurrent_requests, state.config_.max_scheduled_output_rows));
@@ -375,10 +345,7 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     state.startup_available_bytes_ = arena0.value()->capacity();
     fflush(stderr);
 
-    if (state.config_.pipeline_parallel > 1) {
-        return initialize_pipeline_parallel();
-    }
-    if (state.config_.tp > 1 || state.config_.expert_parallel > 1u) {
+    if (state.config_.tp > 1) {
         return initialize_tensor_parallel();
     }
 
@@ -392,7 +359,7 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     const auto t_load_start = std::chrono::steady_clock::now();
     auto model_result = models::LoadedModel::load(
         state.config_.model_dir, *state.arena_, state.stream_, state.config_.verify_weights,
-        state.config_.mtp, state.config_.mtp_dir);
+        state.config_.mtp);
     if (!model_result.ok()) {
         return model_result.status();
     }
@@ -401,41 +368,24 @@ Status ComputeSession::initialize(const ComputeConfig& config,
     state.model_load_ms_ =
         std::chrono::duration<double, std::milli>(t_load_end - t_load_start).count();
 
-    if (!state.config_.loop_adapter.empty()) {
-        Status adapter_st = state.model_->load_looped_adapter(
-            state.config_.loop_adapter, state.config_.model_dir,
-            effective_loop_depth, *state.arena_, state.stream_);
-        if (!adapter_st.ok()) return adapter_st;
-    }
-
-    return initialize_single_gpu_runtime(effective_loop_depth);
+    return initialize_single_gpu_runtime();
 }
 
-Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_depth) {
+Status ComputeSession::initialize_single_gpu_runtime() {
     Impl& state = *impl_;
     const bool auto_arena = state.auto_arena_;
     const models::LoadedModel& loaded_model = state.model();
 
-    const auto& text_config = loaded_model.hybrid_config();
+    const auto& rt_info = loaded_model.runtime_info();
     const std::size_t used_after_weights = state.arena_->used();
-    const uint32_t kv_heads = static_cast<uint32_t>(text_config.num_key_value_heads);
-    const uint32_t head_dim = static_cast<uint32_t>(text_config.attention_head_dim);
-    if (state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4 && head_dim != 256u) {
-        return Status::unsupported("RotG4 KV cache requires head_dim 256", __FILE__, __LINE__);
+    const uint32_t kv_heads = rt_info.num_kv_heads;
+    const uint32_t head_dim = rt_info.head_dim;
+    if (state.config_.kv_cache_dtype == kernel::KVCacheDType::ROTG4 &&
+        !kernel::rotg4_head_dim_supported(head_dim)) {
+        return Status::unsupported("RotG4 KV cache requires head_dim 128 or 256", __FILE__, __LINE__);
     }
-    const uint32_t num_attn_layers =
-        loaded_model.effective_attention_layers(effective_loop_depth);
-    const bool no_gdn_state =
-        loaded_model.effective_gdn_layers(effective_loop_depth) == 0u;
-    const auto gdn_layout = no_gdn_state
-        ? shelf::state::GdnStatePoolLayout{}
-        : (effective_loop_depth > 1u
-               ? shelf::qwen_hybrid::make_gdn_state_layout_local(
-                     text_config,
-                     loaded_model.effective_gdn_layers(effective_loop_depth),
-                     static_cast<uint32_t>(text_config.linear_num_key_heads),
-                     static_cast<uint32_t>(text_config.linear_num_value_heads))
-               : shelf::qwen_hybrid::make_gdn_state_layout(text_config));
+    const uint32_t num_attn_layers = loaded_model.effective_attention_layers();
+    const auto gdn_layout = loaded_model.gdn_state_layout();
 
     uint32_t max_seq = state.config_.max_seq_len;
     const uint32_t max_blocks_per_sequence =
@@ -446,7 +396,6 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     Status pools = state.local_.create_state_pools(max_concurrent, max_blocks_per_sequence,
                                                    gdn_layout);
     if (!pools.ok()) return pools;
-    const std::size_t used_after_pools = state.arena_->used();
 
     runtime::PrefixCacheConfig prefix_config;
     prefix_config.checkpoints = state.config_.prefix_cache_checkpoints;
@@ -467,7 +416,6 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     prefix_config.kv_tier_cleanup_l3_on_drop = state.config_.kv_tier_cleanup_l3_on_drop;
     prefix_config.shared_kv_tier = state.config_.shared_kv_tier;
     prefix_config.model_dir = state.config_.model_dir;
-    prefix_config.loop_adapter = state.config_.loop_adapter;
     prefix_config.draft_model_dir = state.config_.dflash2_model_dir;
     if (prefix_config.strategy == runtime::PrefixCacheStrategy::Slot) {
         prefix_config.checkpoints = prefix_config.slot_count + 1u;
@@ -480,6 +428,21 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
             return runtime::prefix_cache_bytes(prefix_config, gdn_layout, qsa, ple);
         };
 
+    models::VisionReservePlan vision_plan{};
+    {
+        const bool vision_enabled = state.borrowed_model_ == nullptr &&
+            state.config_.enable_vision;
+        if (vision_enabled) {
+            auto vplan_res = models::VisionEncoderSession::plan_reserve(
+                state.config_.model_dir, rt_info.hidden_size);
+            if (!vplan_res.ok()) return vplan_res.status();
+            vision_plan = vplan_res.value();
+            state.vision_available_ = vision_plan.enabled;
+            state.vision_uses_mrope_ = vision_plan.uses_mrope;
+            if (state.config_.vision_cpu) vision_plan.reserve_bytes = 0u;
+        }
+    }
+
     runtime::ExecutorConfig exec_config;
     exec_config.max_batch_rows = state.exec_max_tokens_;
     exec_config.max_scheduled_requests = max_concurrent;
@@ -488,8 +451,12 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     exec_config.target_hidden_tap_count = state.config_.target_hidden_tap_count;
     exec_config.tp_combine_f32 = state.config_.tp_combine_f32;
     exec_config.max_context_tokens = state.config_.max_seq_len + 1u;
+    exec_config.kv_page_tokens = state.config_.page_tokens;
+    exec_config.kv_cache_dtype = state.config_.kv_cache_dtype;
+    exec_config.rotg4_kv_format = state.config_.rotg4_kv_format;
     exec_config.backend = state.config_.decode_backend;
     exec_config.disable_head_screen = state.config_.require_exact_logits || runtime::logit_bias_enabled();
+    exec_config.allocate_rope_positions = vision_plan.enabled && vision_plan.uses_mrope;
     exec_config.emit_normed_token_hidden = state.config_.mtp;
     if (exec_config.emit_normed_token_hidden) {
         const std::uint32_t width = loaded_model.mtp_token_hidden_width();
@@ -498,10 +465,6 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     if (state.config_.rope_profile.has_value()) {
         exec_config.rope_profile = *state.config_.rope_profile;
     }
-    exec_config.loop_depth = effective_loop_depth;
-    exec_config.loop_gate = state.config_.loop_gate;
-    exec_config.loop_cd_alpha = loaded_model.resolve_loop_cd_alpha(
-        effective_loop_depth, state.config_.loop_gate, state.config_.loop_cd_alpha);
 
     auto definition_res = loaded_model.build_model_definition(exec_config);
     if (!definition_res.ok()) return definition_res.status();
@@ -567,7 +530,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
         : 0u;
 
     auto clef_plan_res = models::ClefHeadSession::plan_reserve(
-        state.config_.model_dir, text_config.hidden_size, max_seq,
+        state.config_.model_dir, rt_info.hidden_size, max_seq,
         state.config_.prefix_cache, state.config_.page_tokens);
     if (!clef_plan_res.ok()) return clef_plan_res.status();
     const models::ClefHeadReservePlan clef_plan = clef_plan_res.value();
@@ -577,10 +540,15 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
             __FILE__, __LINE__);
     }
     const std::size_t clef_reserve_bytes = clef_plan.reserve_bytes;
+    const std::size_t vision_reserve_bytes = vision_plan.reserve_bytes;
 
+    if (vision_plan.enabled) {
+        fprintf(stderr, "MEMORY_PLAN vision_reserve_bytes=%zu\n", vision_reserve_bytes);
+    }
     if (auto_arena) {
         const std::size_t arena_free_now = state.arena_->capacity() - state.arena_->used();
-        const std::size_t fixed_bytes = kv_required_bytes + drafter_total_bytes + clef_reserve_bytes;
+        const std::size_t fixed_bytes =
+            kv_required_bytes + drafter_total_bytes + clef_reserve_bytes + vision_reserve_bytes;
         const std::size_t available_for_runtime =
             arena_free_now > fixed_bytes ? arena_free_now - fixed_bytes : 0u;
         if (state.config_.working_set_reserve_bytes > available_for_runtime) {
@@ -642,10 +610,35 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     prepare_request.budget.prefix_bytes = prefix_bytes.total() + prefix_capture_bytes;
     prepare_request.budget.prefix_capture_bytes = prefix_capture_bytes;
     prepare_request.budget.draft_runtime_bytes = drafter_total_bytes;
-    prepare_request.budget.optional_reserve_bytes += clef_reserve_bytes;
+    prepare_request.budget.optional_reserve_bytes += clef_reserve_bytes + vision_reserve_bytes;
     if (state.config_.draft_config_ready &&
         prepare_request.budget.safety_margin_bytes == 0u) {
         prepare_request.budget.safety_margin_bytes = 16ull * 1024ull * 1024ull;
+    }
+    const std::size_t kv_aux_per_page = loaded_model.kv_aux_bytes_per_page(
+        state.config_.kv_cache_dtype, state.config_.page_tokens);
+    const std::size_t kv_aux_fixed = loaded_model.kv_aux_fixed_bytes(
+        state.config_.kv_cache_dtype, max_blocks_per_sequence, state.exec_max_tokens_);
+    if (kv_aux_per_page > 0u || kv_aux_fixed > 0u) {
+        const std::size_t base_used =
+            prepare_request.budget.arena_used +
+            prepare_request.budget.explicit_workspace_reserve +
+            prepare_request.budget.prefix_bytes +
+            prepare_request.budget.draft_runtime_bytes +
+            prepare_request.budget.optional_reserve_bytes +
+            prepare_request.budget.safety_margin_bytes;
+        const std::size_t avail_for_kv =
+            prepare_request.budget.arena_capacity > base_used
+                ? (prepare_request.budget.arena_capacity - base_used)
+                : 0u;
+        const std::size_t eff_page = kv_page_bytes + kv_aux_per_page;
+        const std::size_t est_pages =
+            (avail_for_kv > kv_aux_fixed && eff_page > 0u)
+                ? ((avail_for_kv - kv_aux_fixed) / eff_page)
+                : 0u;
+        const std::size_t kv_aux_reserve =
+            kv_aux_fixed + (est_pages + 64u) * kv_aux_per_page + 4096u;
+        prepare_request.budget.optional_reserve_bytes += kv_aux_reserve;
     }
     prepare_request.budget.page_tokens = state.config_.page_tokens;
     prepare_request.budget.num_attention_layers = num_attn_layers;
@@ -702,7 +695,6 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
         state.config_.kv_cache_dtype, state.config_.rotg4_kv_format);
     if (!finalized.ok()) return finalized.status();
     const std::size_t executor_bytes = finalized.value();
-    const std::size_t used_after_kv = state.arena_->used() - executor_bytes;
     if (executor_bytes > state.config_.working_set_reserve_bytes) {
         state.config_.working_set_reserve_bytes = executor_bytes;
     }
@@ -719,7 +711,7 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
     batcher_config.page_tokens = state.config_.page_tokens;
     batcher_config.sampled_ids_only = state.config_.sampled_ids_only && !state.config_.require_exact_logits;
     batcher_config.prefill_decode_interval = state.config_.prefill_decode_interval;
-    batcher_config.eos_token_ids = text_config.stop_tokens;
+    batcher_config.eos_token_ids = rt_info.stop_tokens;
     batcher_config.ngram = state.config_.ngram;
 
     state.batcher_ = std::make_unique<runtime::ContinuousBatcher>(
@@ -746,14 +738,44 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
         const std::uint32_t eff_max_prompt =
             std::min<std::uint32_t>(max_seq, runtime::kClefMaxPromptTokens);
         auto clef_res = models::ClefHeadSession::create(
-            state.config_.model_dir, text_config.hidden_size, eff_max_prompt,
+            state.config_.model_dir, rt_info.hidden_size, eff_max_prompt,
             clef_plan.cache_pages, state.config_.page_tokens, *state.arena_, state.stream());
         if (!clef_res.ok()) return clef_res.status();
         state.clef_head_ = clef_res.release();
     }
 
+    if (vision_plan.enabled && !state.config_.vision_cpu) {
+        const auto v_t0 = std::chrono::steady_clock::now();
+        auto venc_res = models::VisionEncoderSession::create(
+            state.config_.model_dir, *state.arena_, state.stream(), rt_info.hidden_size);
+        if (!venc_res.ok()) return venc_res.status();
+        state.vision_encoder_ = venc_res.release();
+        if (state.batcher_ != nullptr) {
+            models::VisionEncoderSession* enc = state.vision_encoder_.get();
+            state.batcher_->set_vision_encoder(
+                [enc](const bf16_t* pixel_values_host, uint32_t num_patches,
+                      const uint32_t* grid_thw_host, uint32_t num_images,
+                      bf16_t* out_embeds_dev, uint32_t out_embed_rows,
+                      hipStream_t stream, double* encode_ms_out) -> Status {
+                    return enc->encode(
+                        pixel_values_host, num_patches, grid_thw_host, num_images,
+                        out_embeds_dev, out_embed_rows, stream, encode_ms_out);
+                });
+        }
+        const auto v_t1 = std::chrono::steady_clock::now();
+        const double v_ms = std::chrono::duration<double, std::milli>(v_t1 - v_t0).count();
+        fprintf(stderr,
+                "VISION_GPU_READY weights_mib=%.2f workspace_mib=%.2f total_mib=%.2f load_ms=%.1f\n",
+                static_cast<double>(state.vision_encoder_->weights_arena_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(state.vision_encoder_->workspace_arena_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(state.vision_encoder_->total_arena_bytes()) / (1024.0 * 1024.0),
+                v_ms);
+        fflush(stderr);
+    }
+
     MemoryPlan final_plan = make_plan(
         state.local_.kv_pool().reserved_bytes(), physical_capacity_tokens);
+    final_plan.workspace += vision_reserve_bytes;
     final_plan.kv_vram_tokens =
         (state.local_.kv_pool().vram_num_pages() > 0u
              ? state.local_.kv_pool().vram_num_pages() - 1u
@@ -777,19 +799,6 @@ Status ComputeSession::initialize_single_gpu_runtime(uint32_t effective_loop_dep
                       state.prefix_cache_.has_value() ? state.prefix_cache_->reserved_bytes() : 0u,
                       state.local_.kv_pool().host_reserved_bytes());
 
-    if (std::getenv("SHELF_BATCH_TRACE") != nullptr) {
-        const std::size_t left = state.arena_->capacity() - state.arena_->used();
-        fprintf(stderr,
-                "SHELF_ARENA_PLAN capacity=%zu weights=%zu pools=%zu kv=%zu "
-                "kv_tokens=%u prefix_est=%zu rest=%zu left=%zu reserve=%zu\n",
-                state.arena_->capacity(), used_after_weights,
-                used_after_pools - used_after_weights, used_after_kv - used_after_pools,
-                physical_capacity_tokens, prefix_bytes.total() + prefix_capture_bytes,
-                state.arena_->used() - used_after_kv, left,
-                state.config_.working_set_reserve_bytes);
-        fflush(stderr);
-    }
-
     return Status::make_ok();
 }
 
@@ -802,7 +811,7 @@ std::size_t ComputeSession::drafter_reserve_bytes(
         mtp_request.num_drafts =
             state.config_.mtp_drafts == 0u ? state.config_.resolved.mtp_drafts
                                           : state.config_.mtp_drafts;
-        mtp_request.copy_drafts = state.config_.hybrid_copy_drafts();
+        mtp_request.copy_drafts = state.config_.mtp_verify_extra_drafts();
         mtp_request.max_seq_len = state.config_.max_seq_len;
         mtp_request.page_tokens = state.config_.page_tokens;
         mtp_request.max_batch_rows = std::min(
@@ -873,186 +882,24 @@ std::size_t ComputeSession::mtp_batch_requests(uint32_t num_drafts) const {
     return slots == 0u ? 1u : slots;
 }
 
-Status ComputeSession::initialize_pipeline_parallel() {
-    Impl& state = *impl_;
-    auto config_result = qwen_hybrid::read_qwen_hybrid_config(state.config_.model_dir);
-    if (!config_result.ok()) return config_result.status();
-    const qwen_hybrid::QwenHybridConfig& text_config = config_result.value();
-    auto builder_result = models::select_pipeline_stage_model(state.config_.model_dir);
-    if (!builder_result.ok()) return builder_result.status();
-    const auto ranges = runtime::even_stage_ranges(
-        static_cast<std::uint32_t>(text_config.num_hidden_layers),
-        static_cast<std::uint32_t>(state.config_.pipeline_parallel));
-    if (ranges.size() != state.config_.pipeline_parallel) {
-        return Status::invalid_argument(
-            "--pipeline-parallel must not exceed the model layer count",
-            __FILE__, __LINE__);
-    }
-
-    runtime::PipelineParallelConfig pp_config;
-    pp_config.model_dir = state.config_.model_dir;
-    std::vector<int> stage_devices;
-    stage_devices.reserve(state.config_.pipeline_parallel);
-    for (uint32_t stage = 0; stage < state.config_.pipeline_parallel; ++stage) {
-        const uint32_t rank = state.topology_->rank(runtime::ParallelCoord{stage, 0u, 0u});
-        stage_devices.push_back(state.topology_->device(rank));
-    }
-    pp_config.devices = std::move(stage_devices);
-    pp_config.stages = ranges;
-    pp_config.max_batch_rows = state.exec_max_tokens_;
-    pp_config.max_scheduled_requests = state.config_.max_concurrent_requests;
-    pp_config.max_scheduled_output_rows = state.config_.max_scheduled_output_rows;
-    pp_config.max_seq_len = state.config_.max_seq_len;
-    pp_config.allow_auto_shrink_context = can_shrink_context(state.config_);
-    pp_config.page_tokens = state.config_.page_tokens;
-    pp_config.pipeline_hidden_width = models::pipeline_hidden_width(
-        state.config_.model_dir, state.config_.resolved.model_class);
-    pp_config.kv_cache_dtype = state.config_.kv_cache_dtype;
-    pp_config.rotg4_kv_format = state.config_.rotg4_kv_format;
-    pp_config.memory = &*state.memory_;
-    pp_config.working_set_reserve_bytes = state.config_.working_set_reserve_bytes;
-    pp_config.kv_vram_tokens = state.config_.kv_vram_tokens;
-    pp_config.kv_vram_sink_tokens = state.config_.kv_vram_sink_tokens;
-    pp_config.kv_l2_cache = state.config_.kv_l2_cache;
-    if (state.config_.rope_profile.has_value()) {
-        pp_config.rope_profile = *state.config_.rope_profile;
-    }
-    pp_config.load_options.verify_quantized_payload_crc = state.config_.verify_weights;
-    pp_config.build_stage_model = builder_result.value();
-
-    if (state.config_.tp > 1u || state.config_.expert_parallel > 1u) {
-        pp_config.stage_tp.resize(state.config_.pipeline_parallel);
-        for (std::uint32_t stage = 0; stage < state.config_.pipeline_parallel; ++stage) {
-            runtime::TpCoordinatorConfig tp;
-            tp.model_dir = state.config_.model_dir;
-            tp.pipeline_hidden_width = pp_config.pipeline_hidden_width;
-            tp.tensor_parallel = state.config_.tp;
-            tp.expert_parallel = state.config_.expert_parallel;
-            tp.backbone_tp_size = state.config_.backbone_tp;
-            const std::vector<std::uint32_t> stage_ranks = state.topology_->stage_ranks(stage);
-            tp.devices.reserve(stage_ranks.size());
-            for (std::uint32_t rank : stage_ranks) {
-                tp.devices.push_back(state.topology_->device(rank));
-            }
-            tp.max_batch_rows = state.exec_max_tokens_;
-            tp.max_scheduled_requests = state.config_.max_concurrent_requests;
-            tp.max_scheduled_output_rows = state.config_.max_scheduled_output_rows;
-            tp.max_seq_len = state.config_.max_seq_len;
-            tp.allow_auto_shrink_context = pp_config.allow_auto_shrink_context;
-            tp.page_tokens = state.config_.page_tokens;
-            tp.kv_cache_dtype = state.config_.kv_cache_dtype;
-            tp.rotg4_kv_format = state.config_.rotg4_kv_format;
-            tp.memory = &*state.memory_;
-            tp.working_set_reserve_bytes = state.config_.working_set_reserve_bytes;
-            tp.kv_vram_tokens = state.config_.kv_vram_tokens;
-            tp.kv_vram_sink_tokens = state.config_.kv_vram_sink_tokens;
-            tp.kv_l2_cache = state.config_.kv_l2_cache;
-            tp.prefix_cache = state.config_.prefix_cache;
-            tp.prefix_checkpoints = state.config_.prefix_cache_checkpoints;
-            tp.prefix_spec_ring_bytes = state.config_.prefix_cache_spec_ring_bytes;
-            tp.prefix_strategy = state.config_.prefix_cache_strategy;
-            tp.prefix_policy = state.config_.prefix_cache_policy;
-            tp.prefix_slot_count = state.config_.prefix_cache_slot_count;
-            tp.prefix_save_interval = state.config_.prefix_cache_save_interval;
-            tp.tp_combine_f32 = state.config_.tp_combine_f32;
-            tp.load_options.verify_quantized_payload_crc = state.config_.verify_weights;
-            tp.pipeline_stage.enabled = true;
-            tp.pipeline_stage.layers = ranges[stage];
-            if (const char* env = std::getenv("SHELF_KV_POOL_PAGES")) {
-                tp.kv_pool_pages = static_cast<std::uint32_t>(std::strtoul(env, nullptr, 10));
-            }
-            if (state.config_.rope_profile.has_value()) {
-                tp.rope_profile = *state.config_.rope_profile;
-            }
-            Status selected = models::select_tp_rank_model(tp);
-            if (!selected.ok()) return selected;
-            pp_config.stage_tp[stage] = std::move(tp);
-        }
-    }
-
-    const auto t_load_start = std::chrono::steady_clock::now();
-    auto coordinator_result =
-        runtime::PipelineParallelCoordinator::create(pp_config);
-    if (!coordinator_result.ok()) return coordinator_result.status();
-    state.pp_coordinator_ = coordinator_result.release();
-    const auto t_load_end = std::chrono::steady_clock::now();
-    state.model_load_ms_ =
-        std::chrono::duration<double, std::milli>(t_load_end - t_load_start).count();
-
-    runtime::PipelineStageRuntime& stage0 = state.pp_coordinator_->stage(0);
-    const shelf::runtime::TpRankModel* tp_rank_model =
-        stage0.tp() != nullptr ? stage0.tp()->rank(0).rank_model() : nullptr;
-    const shelf::models::TpRankModel* concrete_rank =
-        shelf::models::as_model_tp_rank(tp_rank_model);
-    const auto* concrete_stage =
-        dynamic_cast<const shelf::models::PipelineStageModel*>(&stage0.model());
-    if (concrete_rank == nullptr && concrete_stage == nullptr) {
-        return Status::invalid_state("pipeline stage 0 model is unavailable", __FILE__,
-                                     __LINE__);
-    }
-    state.pp_model_ = std::make_unique<models::LoadedModel>(
-        concrete_rank != nullptr
-            ? models::LoadedModel::borrow_rank_model(*concrete_rank)
-            : models::LoadedModel::borrow_stage_model(*concrete_stage));
-    fprintf(stderr,
-            "MEMORY_PLAN mode=%s pipeline=%u arena=%s used=%s available=%s\n",
-            state.auto_arena_ ? "auto" : "fixed",
-            static_cast<unsigned>(state.config_.pipeline_parallel),
-            gpu::format_gib(stage0.arena().capacity()).c_str(),
-            gpu::format_gib(stage0.arena().used()).c_str(),
-            gpu::format_gib(state.startup_available_bytes_).c_str());
-    fflush(stderr);
-    std::fprintf(stderr, "%s", state.pp_coordinator_->debug_report().c_str());
-
-    std::vector<std::size_t> host_embeddings;
-    host_embeddings.reserve(state.pp_coordinator_->stage_count());
-    for (std::size_t index = 0; index < state.pp_coordinator_->stage_count(); ++index) {
-        host_embeddings.push_back(state.pp_coordinator_->stage(index).host_pinned_bytes());
-    }
-    std::size_t pp_host_kv = 0u;
-    for (std::size_t index = 0; index < state.pp_coordinator_->stage_count(); ++index) {
-        auto& st = state.pp_coordinator_->stage(index);
-        if (st.tp() != nullptr) {
-            for (int r = 0; r < st.tp()->tp_size(); ++r) {
-                pp_host_kv += st.tp()->rank(static_cast<std::size_t>(r)).kv_pool().host_reserved_bytes();
-            }
-        } else {
-            pp_host_kv += st.kv_pool().host_reserved_bytes();
-        }
-    }
-    char host_scope[32];
-    std::snprintf(host_scope, sizeof(host_scope), " pipeline=%u",
-                  static_cast<unsigned>(state.config_.pipeline_parallel));
-    print_host_memory(host_embeddings, 0u, 0u, 0u, pp_host_kv, host_scope, "stage");
-
-    Status fit = fit_auto_context(state.config_, state.pp_coordinator_->usable_tokens());
-    if (!fit.ok()) return fit;
-
-    runtime::ContinuousBatcherConfig batcher_config;
-    batcher_config.max_num_batched_tokens = state.exec_max_tokens_;
-    batcher_config.max_scheduled_requests = state.config_.max_concurrent_requests;
-    batcher_config.max_seq_len = state.config_.max_seq_len;
-    batcher_config.page_tokens = state.config_.page_tokens;
-    batcher_config.sampled_ids_only = state.config_.sampled_ids_only && !state.config_.require_exact_logits;
-    batcher_config.prefill_decode_interval = state.config_.prefill_decode_interval;
-    batcher_config.eos_token_ids = stage0.stop_tokens();
-    batcher_config.ngram = state.config_.ngram;
-
-    state.batcher_ = std::make_unique<runtime::ContinuousBatcher>(
-        stage0.executor(), stage0.sequence_pool(), stage0.gdn_pool(), stage0.kv_pool(),
-        batcher_config, stage0.stream());
-    state.batcher_->set_tp_batch_hook(state.pp_coordinator_.get());
-    return Status::make_ok();
-}
-
 Status ComputeSession::initialize_tensor_parallel() {
     Impl& state = *impl_;
     runtime::TpCoordinatorConfig tp_config;
+    uint32_t vision_hidden_size = 0u;
+    const bool tp_vision_requested = state.borrowed_model_ == nullptr &&
+        state.config_.enable_vision;
+    if (tp_vision_requested) {
+        auto vision_plan = models::VisionEncoderSession::plan_reserve(state.config_.model_dir);
+        if (!vision_plan.ok()) return vision_plan.status();
+        tp_config.enable_vision = vision_plan.value().enabled;
+        state.vision_available_ = tp_config.enable_vision;
+        state.vision_uses_mrope_ = vision_plan.value().uses_mrope;
+        vision_hidden_size = vision_plan.value().out_hidden_size;
+        if (!state.config_.vision_cpu) tp_config.vision_reserve_bytes = vision_plan.value().reserve_bytes;
+    }
     tp_config.model_dir = state.config_.model_dir;
     tp_config.devices = state.config_.devices;
     tp_config.tensor_parallel = state.config_.tp;
-    tp_config.expert_parallel = state.config_.expert_parallel;
-    tp_config.backbone_tp_size = state.config_.backbone_tp;
     tp_config.max_batch_rows = state.exec_max_tokens_;
     tp_config.max_scheduled_requests = state.config_.max_concurrent_requests;
     tp_config.max_scheduled_output_rows = state.config_.max_scheduled_output_rows;
@@ -1093,11 +940,15 @@ Status ComputeSession::initialize_tensor_parallel() {
         tp_config.drafter_weights_bytes = state.config_.draft_bytes;
         tp_config.drafter_drafts =
             state.config_.dflash2_drafts == 0u ? 7u : state.config_.dflash2_drafts;
+        tp_config.drafter_copy_drafts = state.config_.hybrid_copy_drafts();
+        tp_config.drafter_tree = state.config_.dflash2_tree;
+        tp_config.drafter_tree_extra = state.config_.dflash2_tree_extra;
+        tp_config.drafter_tree_budget = state.config_.dflash2_tree_budget;
         tp_config.drafter_sessions = state.config_.dflash2_sessions();
         tp_config.drafter_prefill_rows = state.config_.dflash2_prefill_rows;
     }
-    const bool stage_parallel = state.config_.tp > 1u || state.config_.expert_parallel > 1u;
-    if (stage_parallel && state.config_.private_target_weights) {
+    const bool tensor_parallel = state.config_.tp > 1u;
+    if (tensor_parallel && state.config_.private_target_weights) {
         const bool load_lm_head = state.config_.private_target_lm_head;
         const std::string model_dir = state.config_.model_dir;
         tp_config.load_private_weights =
@@ -1119,7 +970,7 @@ Status ComputeSession::initialize_tensor_parallel() {
     }
     tp_config.load_options.verify_quantized_payload_crc = state.config_.verify_weights;
     tp_config.load_mtp_layers = state.config_.mtp;
-    tp_config.mtp_split = state.config_.mtp && stage_parallel;
+    tp_config.mtp_split = state.config_.mtp && tensor_parallel;
     if (state.config_.mtp) {
         const uint32_t num_drafts =
             state.config_.mtp_drafts == 0u ? state.config_.resolved.mtp_drafts
@@ -1176,6 +1027,40 @@ Status ComputeSession::initialize_tensor_parallel() {
 
     runtime::TpRankRuntime& rank0 = state.tp_coordinator_->rank(0);
     state.borrowed_local_ = &rank0.local();
+    if (tp_config.enable_vision && vision_hidden_size != rank0.geometry().hidden_size) {
+        return Status::unsupported("vision output width differs from text hidden size", __FILE__, __LINE__);
+    }
+    if (tp_config.enable_vision && !state.config_.vision_cpu) {
+        auto device_scope = shelf::gpu::ScopedDevice::create(rank0.device_id());
+        if (!device_scope.ok()) return device_scope.status();
+        const auto v_t0 = std::chrono::steady_clock::now();
+        auto venc_res = models::VisionEncoderSession::create(
+            state.config_.model_dir, rank0.arena(), rank0.stream(),
+            rank0.geometry().hidden_size);
+        if (!venc_res.ok()) return venc_res.status();
+        state.vision_encoder_ = venc_res.release();
+        if (state.batcher_ != nullptr) {
+            models::VisionEncoderSession* enc = state.vision_encoder_.get();
+            state.batcher_->set_vision_encoder(
+                [enc](const bf16_t* pixel_values_host, uint32_t num_patches,
+                      const uint32_t* grid_thw_host, uint32_t num_images,
+                      bf16_t* out_embeds_dev, uint32_t out_embed_rows,
+                      hipStream_t stream, double* encode_ms_out) -> Status {
+                    return enc->encode(
+                        pixel_values_host, num_patches, grid_thw_host, num_images,
+                        out_embeds_dev, out_embed_rows, stream, encode_ms_out);
+                });
+        }
+        const auto v_t1 = std::chrono::steady_clock::now();
+        const double v_ms = std::chrono::duration<double, std::milli>(v_t1 - v_t0).count();
+        fprintf(stderr,
+                "VISION_GPU_READY rank=0 weights_mib=%.2f workspace_mib=%.2f total_mib=%.2f load_ms=%.1f\n",
+                static_cast<double>(state.vision_encoder_->weights_arena_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(state.vision_encoder_->workspace_arena_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(state.vision_encoder_->total_arena_bytes()) / (1024.0 * 1024.0),
+                v_ms);
+        fflush(stderr);
+    }
 
     for (int r = 0; r < state.tp_coordinator_->tp_size(); ++r) {
         runtime::TpRankRuntime& rank =
@@ -1310,7 +1195,7 @@ Status ComputeSession::initialize_parallel_requests() {
 Result<uint64_t> ComputeSession::submit(
     std::vector<int32_t> input_ids,
     uint32_t max_new_tokens,
-    const runtime::SamplingConfig& sampling) {
+    const scheduling::SamplingConfig& sampling) {
     return submit(std::move(input_ids), max_new_tokens, sampling,
                   runtime::ThinkingBudget{});
 }
@@ -1318,9 +1203,9 @@ Result<uint64_t> ComputeSession::submit(
 Result<uint64_t> ComputeSession::submit(
     std::vector<int32_t> input_ids,
     uint32_t max_new_tokens,
-    const runtime::SamplingConfig& sampling,
+    const scheduling::SamplingConfig& sampling,
     const runtime::ThinkingBudget& thinking,
-    const runtime::PostThinkingSampling& post_thinking) {
+    const scheduling::PostThinkingSampling& post_thinking) {
     Impl& state = *impl_;
     runtime::ScopedJaLangMixTables langmix(state.langmix_);
     runtime::ScopedLogitBiasTables logit_bias(state.logit_bias_);
@@ -1340,9 +1225,9 @@ Result<uint64_t> ComputeSession::submit(
 
 Result<uint64_t> ComputeSession::submit_unconstrained_decode(
     std::vector<int32_t> input_ids, uint32_t max_new_tokens,
-    const runtime::SamplingConfig& sampling,
+    const scheduling::SamplingConfig& sampling,
     const runtime::ThinkingBudget& thinking,
-    const runtime::PostThinkingSampling& post_thinking) {
+    const scheduling::PostThinkingSampling& post_thinking) {
     Impl& state = *impl_;
     runtime::ScopedJaLangMixTables langmix(state.langmix_);
     runtime::ScopedLogitBiasTables logit_bias(state.logit_bias_);
@@ -1364,9 +1249,9 @@ Status ComputeSession::set_token_bitmask(uint64_t id, const uint32_t* mask,
 
 Result<uint64_t> ComputeSession::submit_structured_dflash(
     std::vector<int32_t> input_ids, uint32_t max_new_tokens,
-    const runtime::SamplingConfig& sampling,
+    const scheduling::SamplingConfig& sampling,
     const runtime::ThinkingBudget& thinking,
-    const runtime::PostThinkingSampling& post_thinking) {
+    const scheduling::PostThinkingSampling& post_thinking) {
     Impl& state = *impl_;
     runtime::ScopedJaLangMixTables langmix(state.langmix_);
     runtime::ScopedLogitBiasTables logit_bias(state.logit_bias_);
@@ -1464,6 +1349,17 @@ Status ComputeSession::set_prefix_cache_save_hint(uint64_t id, uint32_t hint_pos
     return state.batcher_->set_prefix_cache_save_hint(id, hint_position);
 }
 
+Status ComputeSession::set_multimodal_prefill(
+    uint64_t id,
+    std::shared_ptr<runtime::MultimodalPrefillState> mm,
+    int32_t mrope_delta) {
+    Impl& state = *impl_;
+    if (state.batcher_ == nullptr) {
+        return Status::invalid_state("runtime not initialized", __FILE__, __LINE__);
+    }
+    return state.batcher_->set_multimodal_prefill(id, std::move(mm), mrope_delta);
+}
+
 Status ComputeSession::cancel_all() {
     if (impl_->batcher_ == nullptr) {
         return Status::make_ok();
@@ -1494,6 +1390,7 @@ Status ComputeSession::release_requests() {
         Status st = state.batcher_->cancel_all();
         if (!st.ok() && first_error.ok()) first_error = st;
         state.batcher_->set_prefix_cache(nullptr);
+        state.batcher_->set_vision_encoder({});
     }
 
     if (state.prefix_cache_.has_value()) {
@@ -1519,6 +1416,8 @@ Status ComputeSession::shutdown() {
         if (!st.ok()) return st;
     }
     first_error = release_requests();
+    state.vision_encoder_.reset();
+    state.vision_available_ = false;
 
     if (state.tp_coordinator_ != nullptr) {
         for (int r = 0; r < state.tp_coordinator_->tp_size(); ++r) {
@@ -1550,10 +1449,6 @@ Status ComputeSession::shutdown() {
         state.tp_coordinator_ = nullptr;
         state.borrowed_local_ = nullptr;
         state.tp_group_.reset();
-    }
-    if (state.pp_coordinator_ != nullptr) {
-        state.pp_model_ = nullptr;
-        state.pp_coordinator_.reset();
     }
     if (state.local_.kv_pool_ready() && state.local_.kv_pool().has_far_lru()) {
         const auto lru_res = state.local_.kv_pool().read_far_lru_stats(state.stream_);
@@ -1689,7 +1584,7 @@ std::string ComputeSession::prefix_cache_error() const {
     return impl_->prefix_cache_error_;
 }
 
-runtime::KVCapacitySnapshot ComputeSession::kv_capacity_snapshot() const {
+scheduling::KVCapacitySnapshot ComputeSession::kv_capacity_snapshot() const {
     if (impl_->batcher_ == nullptr) {
         return {};
     }
@@ -1731,6 +1626,10 @@ std::size_t ComputeSession::queued_request_count() const noexcept {
 
 bool ComputeSession::systemone_active() const noexcept {
     return impl_->clef_head_ != nullptr;
+}
+
+bool ComputeSession::vision_gpu_active() const noexcept {
+    return impl_->vision_encoder_ != nullptr;
 }
 
 uint32_t ComputeSession::clef_max_prompt_tokens() const noexcept {
@@ -1907,7 +1806,6 @@ PoolUsage ComputeSession::pool_usage() const {
     usage.arena_used_bytes = state.arena().used();
     usage.arena_committed_bytes = state.arena().committed();
     usage.arena_capacity_bytes = state.arena().capacity();
-    usage.arena_vmm = state.arena().is_vmm();
     usage.kv_reserved_bytes = state.kv_pool().reserved_bytes();
     usage.kv_used_pages = state.kv_pool().num_used_pages();
     usage.kv_total_pages = state.kv_pool().num_pages();
@@ -1922,26 +1820,8 @@ MemoryDebugInfo ComputeSession::memory_debug() {
     info.has_dense_weight_view = models::has_dense_weight_view(state.model());
     info.dense_weights = models::dense_weight_bytes(state.model());
     runtime::Executor& executor = state.executor();
-    info.row_bucket_workspace_bytes.reserve(runtime::ProgramSet::kRowBucketCount);
-    for (std::size_t bucket = 0; bucket < runtime::ProgramSet::kRowBucketCount; ++bucket) {
-        const auto& program = executor.program_set.programs[bucket];
-        info.row_bucket_workspace_bytes.push_back(program.workspace.total_bytes);
-        info.staging_dispatch_count += program.dispatches.size();
-        const uint64_t slot_base =
-            executor.staging_pool.slot(static_cast<uint32_t>(bucket), 0);
-        for (std::size_t index = 0; index < program.dispatches.size(); ++index) {
-            const uint64_t slot = slot_base + index;
-            if (slot < executor.staging_pool.bytes.size()) {
-                const uint64_t image = executor.staging_pool.bytes[slot];
-                if (image > info.staging_max_image_bytes) info.staging_max_image_bytes = image;
-            }
-        }
-        if (bucket < executor.program_staging_meta.size()) {
-            info.staging_shared_program_bytes +=
-                executor.program_staging_meta[bucket].device_bytes;
-        }
-    }
-    info.staging_device_bytes = executor.staging_pool.pool_bytes;
+    info.row_bucket_workspace_bytes.assign(runtime::kRowBucketCount, executor.direct_workspace_bytes);
+    info.staging_device_bytes = 0u;
     info.staging_host_bytes = executor.dispatch_staging_bytes;
     info.execution_workspace_bytes = executor.execution_workspace.allocation_bytes();
     info.gdn_state_bytes = state.gdn_pool().reserved_bytes();
@@ -2029,7 +1909,7 @@ Status ComputeSession::copy_logits(std::vector<float>& out, std::size_t& rows,
     if (impl_->config_.sampled_ids_only)
         return Status::invalid_state("session returns sampled IDs only", __FILE__, __LINE__);
     const auto& logits = impl_->executor().logits;
-    const std::size_t vocab = impl_->model().hybrid_config().vocab_size;
+    const std::size_t vocab = impl_->model().runtime_info().vocab_size;
     const std::size_t logits_stride = logits.ndim() == 2 ? logits.strides_data()[0] : 0;
     if (logits.ndim() != 2 || logits.dim(1) < vocab || logits_stride < vocab ||
         logits.element_size() != sizeof(float)) {

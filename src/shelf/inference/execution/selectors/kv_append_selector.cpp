@@ -17,8 +17,16 @@ constexpr uint32_t kMeasuredMaxRows = kOptimizedMaxRows;
 
 constexpr KvAppendRule kKvAppendRules[] = {
     { ::shelf::kernel::KVCacheDType::BF16, 1, 128, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::BF16, 2, 128, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::FP8_E4M3, 2, 128, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::ROTG4, 2, 128, 16, 1, kMeasuredMaxRows },
     { ::shelf::kernel::KVCacheDType::BF16, 4, 128, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::FP8_E4M3, 4, 128, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::ROTG4, 4, 128, 16, 1, kMeasuredMaxRows },
     { ::shelf::kernel::KVCacheDType::BF16, 8, 128, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::FP8_E4M3, 1, 128, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::FP8_E4M3, 4, 128, 16, 1, kMeasuredMaxRows },
+    { ::shelf::kernel::KVCacheDType::FP8_E4M3, 8, 128, 16, 1, kMeasuredMaxRows },
     { ::shelf::kernel::KVCacheDType::ROTG4, 4, 256, 16, 1, kMeasuredMaxRows },
     { ::shelf::kernel::KVCacheDType::ROTG4, 2, 256, 16, 1, kMeasuredMaxRows },
     { ::shelf::kernel::KVCacheDType::ROTG4, 1, 256, 16, 1, kMeasuredMaxRows },
@@ -26,7 +34,7 @@ constexpr KvAppendRule kKvAppendRules[] = {
     { ::shelf::kernel::KVCacheDType::FP8_E4M3, 4, 256, 16, 1, kMeasuredMaxRows },
     { ::shelf::kernel::KVCacheDType::BF16, 2, 256, 16, 1, kMeasuredMaxRows },
     { ::shelf::kernel::KVCacheDType::FP8_E4M3, 2, 256, 16, 1, kMeasuredMaxRows },
-    // Qwen3.6-35B-A3B MoE at tp_size 2: one KV head per rank.
+    // Hybrid MoE at tp_size 2: one KV head per rank.
     { ::shelf::kernel::KVCacheDType::BF16, 1, 256, 16, 1, kMeasuredMaxRows },
     { ::shelf::kernel::KVCacheDType::FP8_E4M3, 1, 256, 16, 1, kMeasuredMaxRows },
 };

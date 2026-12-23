@@ -3,7 +3,7 @@
 #include <shelf/core/memory/types.h>
 #include <shelf/runtime/dflash2/executor.h>
 #include <shelf/quantization/exl3/exl3_int8.h>
-#include <shelf/runtime/program/int8_activation_workspace.h>
+#include <shelf/runtime/execution/int8_activation_workspace.h>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -57,6 +57,7 @@ int check_head() {
     executor.target_lm_head = &weight;
     executor.max_rows = rows;
     executor.local_vocab = n;
+    executor.lm_head_rows = weight.rows;
     executor.draft_rows = rows;
     executor.initialized = true;
     auto layout = shelf::runtime::Int8ActivationWorkspaceLayout::make(k, rows);

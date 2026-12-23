@@ -4,7 +4,7 @@
 
 #include <shelf/inference/state/paged_kv_pool.h>
 #include <shelf/inference/state/rotg4_far_lru.h>
-#include <shelf/runtime/speculative_budget.h>
+#include <shelf/components/spec/speculative_budget.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -59,6 +59,7 @@ struct ServeCaseOptions {
     double min_tok_s_per_user = 0.0;
     float temperature = 0.0f;
     float top_p = 1.0f;
+    float min_p = 0.0f;
     int top_k = 0;
     uint64_t seed = 0;
     bool ignore_eos = false;
@@ -83,7 +84,7 @@ struct ServeCaseOptions {
     int ngram_max_match = 32;
     std::string dflash2_model_dir;
     int dflash2_drafts = 7;
-    bool dflash2_adaptive = false;
+    bool dflash2_adaptive = true;
     int dflash2_max_sessions = 0;
     std::string dfly_dir;
     int dfly_drafts = 0;
@@ -135,7 +136,7 @@ struct ServeResult {
     int mtp_drafts = 0;
     bool ngram = false;
     int dflash2_drafts = 0;
-    bool dflash2_adaptive = false;
+    bool dflash2_adaptive = true;
     int dfly_drafts = 0;
     bool dfly_adaptive = false;
     int spec_verify_budget = 0;
@@ -158,8 +159,6 @@ struct SuiteCliFlags {
     bool model_dir = false;
     bool devices = false;
     bool tp = false;
-    bool ep = false;
-    bool backbone_tp = false;
     bool arena_gib = false;
     bool page_tokens = false;
     bool kv_cache_dtype = false;
@@ -167,10 +166,6 @@ struct SuiteCliFlags {
     bool tokens_file = false;
     bool tokens_offset = false;
     bool decode_backend = false;
-    bool loop_adapter = false;
-    bool loop_depth = false;
-    bool loop_gate = false;
-    bool loop_cd_alpha = false;
     bool prefill_chunk = false;
     bool max_seq_len = false;
     bool max_num_batched_tokens = false;
@@ -179,7 +174,6 @@ struct SuiteCliFlags {
     bool prefix_cache = false;
     bool ple_dir = false;
     bool mtp = false;
-    bool mtp_dir = false;
     bool mtp_drafts = false;
     bool mtp_window = false;
     bool mtp_sink = false;
@@ -208,8 +202,6 @@ struct SuiteOptions {
     std::string model_dir;
     std::vector<int> devices = {0};
     int tp = 1;
-    int ep = 1;
-    int backbone_tp = 0;
     double arena_gib = 0.0;
     bool arena_auto = true;
     int page_tokens = 16;
@@ -223,10 +215,6 @@ struct SuiteOptions {
     int tokens_offset = 0;
     shelf::runtime::DecodeBackend decode_backend =
         shelf::runtime::DecodeBackend::Hip;
-    std::string loop_adapter;
-    int loop_depth = 0;
-    std::string loop_gate = "think";
-    double loop_cd_alpha = -1.0;
     int prefill_chunk = 0;
     int max_seq_len = 0;
     int max_num_batched_tokens = 2048;
@@ -235,7 +223,6 @@ struct SuiteOptions {
     bool prefix_cache = true;
     std::string ple_dir;
     bool mtp = false;
-    std::string mtp_dir;
     int mtp_drafts = 0;
     int mtp_window = 4096;
     int mtp_sink = 64;
@@ -245,7 +232,7 @@ struct SuiteOptions {
     int ngram_max_match = 32;
     std::string dflash2_model_dir;
     int dflash2_drafts = 7;
-    bool dflash2_adaptive = false;
+    bool dflash2_adaptive = true;
     int dflash2_max_sessions = 0;
     std::string engram_dir;
     std::string placement;
@@ -259,7 +246,8 @@ struct SuiteOptions {
     std::string spec_path;
     std::string json_out;
     std::vector<std::string> cli_cases;
-    std::vector<std::pair<std::string, std::string>> env_overrides;
+    bool moe_cpu = false;
+    std::uint32_t moe_host_experts = 0u;
     SuiteCliFlags cli_set{};
     std::vector<SuiteCaseSpec> cases;
 };
@@ -283,8 +271,6 @@ struct SuiteReport {
     std::string model_dir;
     std::vector<int> devices;
     int tp = 1;
-    int ep = 1;
-    int backbone_tp = 0;
     int model_loads = 1;
     double model_load_ms = 0.0;
     double total_wall_ms = 0.0;

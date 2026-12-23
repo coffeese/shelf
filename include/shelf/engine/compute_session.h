@@ -5,15 +5,23 @@
 #include <shelf/inference/state/rotg4_far_lru.h>
 #include <shelf/models/model_info.h>
 #include <shelf/models/model_policy.h>
-#include <shelf/runtime/clef_types.h>
-#include <shelf/runtime/dflash2_config.h>
+#include <shelf/models/clef_head.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
 #include <shelf/runtime/decode_backend.h>
-#include <shelf/runtime/loop_gate.h>
-#include <shelf/runtime/online_ngram.h>
+#include <shelf/runtime/spec/online_ngram.h>
 #include <shelf/runtime/rope_profile.h>
-#include <shelf/runtime/scheduling_types.h>
-#include <shelf/runtime/speculative_budget.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
+#include <shelf/components/spec/speculative_budget.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/kernels/types/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/runtime/runtime_request.h>
 #include <shelf/runtime/prefix_cache.h>
 
@@ -78,22 +86,41 @@ struct ComputeConfig {
     uint32_t dflash2_prefill_rows = 0;
     bool dflash2_host_token_ids = false;
     bool mtp = false;
-    std::string mtp_dir;
+    bool mtp_auto = false;
     bool mtp_serve = false;
     uint32_t mtp_drafts = 0;
+    bool mtp_drafts_explicit = false;
     uint32_t mtp_window = 4096;
     uint32_t mtp_sink = 64;
     uint32_t spec_verify_budget = 0;
     runtime::SpecBudgetPolicy spec_budget_policy = runtime::SpecBudgetPolicy::Auto;
     runtime::OnlineNgramConfig ngram{};
     uint32_t hybrid_copy_drafts() const noexcept {
-        if (!ngram.enabled || tp != 1u || expert_parallel != 1u ||
-            pipeline_parallel != 1u || dflash2_tree || dflash2_tree_budget || dflash2_tree_budget_auto)
-            return 0u;
-        return ngram.num_drafts == 0u || ngram.num_drafts > 15u ? 15u : ngram.num_drafts;
+        if (!ngram.enabled || tp == 0u) return 0u;
+        const bool dflash_active = !dflash2_model_dir.empty();
+        if (tp != 1u && !(dflash_active && tp == 2u)) return 0u;
+        if (dflash2_tree_budget_auto) return 0u;
+        if (dflash2_tree || dflash2_tree_budget != 0u) {
+            if (!dflash_active || dflash2_tree_budget <= 1u) return 0u;
+            const uint32_t limit = dflash2_tree_budget - 1u > 31u ? 31u : dflash2_tree_budget - 1u;
+            return ngram.num_drafts == 0u || ngram.num_drafts > limit ? limit : ngram.num_drafts;
+        }
+        const uint32_t cap = (dflash_active && tp == 2u) ? 31u : 15u;
+        return ngram.num_drafts == 0u || ngram.num_drafts > cap ? cap : ngram.num_drafts;
+    }
+    bool mtp_c1_auto_candidate() const noexcept {
+        // モデル既定の 2 と、呼び出し側が明示した 2 を区別する。
+        return mtp && !mtp_drafts_explicit && requested.mtp_drafts == 0u &&
+               resolved.mtp_drafts == 2u && (mtp_drafts == 0u || mtp_drafts == 2u) &&
+               tp == 1u;
+    }
+    uint32_t mtp_verify_extra_drafts() const noexcept {
+        const uint32_t extra = hybrid_copy_drafts();
+        return mtp_c1_auto_candidate() && extra < 4u ? 4u : extra;
     }
     uint32_t max_seq_len = 512;
     bool max_seq_len_auto = false;
+    bool max_seq_len_requested_auto = false;
     uint32_t max_num_batched_tokens = 0;
     uint32_t max_concurrent_requests = 4;
     uint32_t prefill_decode_interval = 1;
@@ -108,11 +135,9 @@ struct ComputeConfig {
     uint32_t page_tokens = 16;
     std::vector<int> devices = {0};
     uint32_t tp = 1;
-    uint32_t expert_parallel = 1;
-    uint32_t backbone_tp = 0;
-    uint32_t pipeline_parallel = 1;
     kernel::KVCacheDType kv_cache_dtype = kernel::KVCacheDType::BF16;
     kernel::RotG4KVCacheFormat rotg4_kv_format{};
+    bool kv_cache_dtype_auto = false;
     uint32_t kv_vram_tokens = state::kv_vram_tokens_override();
     uint32_t kv_vram_sink_tokens = state::kDefaultVramSinkTokens;
     state::FarLruConfig kv_l2_cache = state::default_kv_l2_cache_config();
@@ -123,6 +148,8 @@ struct ComputeConfig {
     uint32_t tp_combine_f32 = 0;
     ::shelf::runtime::DecodeBackend decode_backend =
         ::shelf::runtime::DecodeBackend::Hip;
+    bool enable_vision = false;
+    bool vision_cpu = false;
     bool prefix_cache = true;
     uint32_t prefix_cache_checkpoints = 0;
     uint32_t prefix_cache_spec_ring_bytes = 0;
@@ -142,10 +169,6 @@ struct ComputeConfig {
     std::shared_ptr<runtime::KvTierAdapter> shared_kv_tier;
     std::size_t working_set_reserve_bytes = 4ull * 1024ull * 1024ull * 1024ull;
     std::optional<runtime::EffectiveRopeProfile> rope_profile;
-    std::string loop_adapter;
-    uint32_t loop_depth = 0;
-    runtime::LoopGateMode loop_gate = runtime::LoopGateMode::Think;
-    float loop_cd_alpha = -1.0f;
     bool ja_langmix_guard = false;
     std::string logit_bias_file;
 };
@@ -178,7 +201,6 @@ struct PoolUsage {
     uint64_t arena_used_bytes = 0;
     uint64_t arena_committed_bytes = 0;
     uint64_t arena_capacity_bytes = 0;
-    bool arena_vmm = false;
     uint64_t kv_reserved_bytes = 0;
     uint32_t kv_used_pages = 0;
     uint32_t kv_total_pages = 0;
@@ -215,26 +237,26 @@ class ComputeSession {
     Result<uint64_t> submit(
         std::vector<int32_t> input_ids,
         uint32_t max_new_tokens,
-        const runtime::SamplingConfig& sampling);
+        const scheduling::SamplingConfig& sampling);
 
     Result<uint64_t> submit(
         std::vector<int32_t> input_ids,
         uint32_t max_new_tokens,
-        const runtime::SamplingConfig& sampling,
+        const scheduling::SamplingConfig& sampling,
         const runtime::ThinkingBudget& thinking,
-        const runtime::PostThinkingSampling& post_thinking = {});
+        const scheduling::PostThinkingSampling& post_thinking = {});
 
     Result<uint64_t> submit_unconstrained_decode(
         std::vector<int32_t> input_ids, uint32_t max_new_tokens,
-        const runtime::SamplingConfig& sampling,
+        const scheduling::SamplingConfig& sampling,
         const runtime::ThinkingBudget& thinking,
-        const runtime::PostThinkingSampling& post_thinking = {});
+        const scheduling::PostThinkingSampling& post_thinking = {});
 
     Result<uint64_t> submit_structured_dflash(
         std::vector<int32_t> input_ids, uint32_t max_new_tokens,
-        const runtime::SamplingConfig& sampling,
+        const scheduling::SamplingConfig& sampling,
         const runtime::ThinkingBudget& thinking,
-        const runtime::PostThinkingSampling& post_thinking = {});
+        const scheduling::PostThinkingSampling& post_thinking = {});
 
     Status set_token_bitmask(uint64_t id, const uint32_t* mask, bool waiting);
     Status set_structured_dflash(uint64_t id, bool delayed, int32_t close_token);
@@ -251,6 +273,10 @@ class ComputeSession {
     Status set_external_request_id(uint64_t id, int64_t external_request_id);
     Status set_ignore_eos(uint64_t id, bool ignore_eos);
     Status set_prefix_cache_save_hint(uint64_t id, uint32_t hint_position);
+    Status set_multimodal_prefill(
+        uint64_t id,
+        std::shared_ptr<runtime::MultimodalPrefillState> mm,
+        int32_t mrope_delta = 0);
     Status cancel(uint64_t id);
     Status retire(uint64_t id);
     Status cancel_all();
@@ -275,11 +301,12 @@ class ComputeSession {
     runtime::PrefixCacheStats prefix_cache_stats() const;
     runtime::OnlineNgramStats ngram_stats() const noexcept;
     std::string prefix_cache_error() const;
-    runtime::KVCapacitySnapshot kv_capacity_snapshot() const;
+    scheduling::KVCapacitySnapshot kv_capacity_snapshot() const;
     Result<state::FarLruStats> far_lru_stats() const;
     bool far_lru_active() const noexcept;
     std::size_t queued_request_count() const noexcept;
     bool systemone_active() const noexcept;
+    bool vision_gpu_active() const noexcept;
     uint32_t clef_max_prompt_tokens() const noexcept;
     Result<runtime::ClefDecideResult> clef_decide(
         const runtime::ClefDecideRequest& request);
@@ -314,9 +341,8 @@ class ComputeSession {
                       hipStream_t borrowed_stream = nullptr);
     Status initialize_parallel_requests();
     Status release_requests();
-    Status initialize_single_gpu_runtime(uint32_t effective_loop_depth);
+    Status initialize_single_gpu_runtime();
     Status initialize_tensor_parallel();
-    Status initialize_pipeline_parallel();
     std::size_t drafter_reserve_bytes(const ::shelf::state::GdnStatePoolLayout& layout,
                                      const runtime::ExecutorPlan& target_plan) const;
     std::size_t mtp_batch_requests(uint32_t num_drafts) const;

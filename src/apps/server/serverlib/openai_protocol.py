@@ -19,6 +19,7 @@ from typing import Any
 from shelf_chat.codec import DEFAULT_REASONING_EFFORT, REASONING_EFFORTS
 
 from .compute_client import new_random_seed
+from .vision_encoder import parse_data_url_image, validate_data_url_image_syntax
 
 CHAT_TEMPLATE_KWARGS = ("enable_thinking", "preserve_thinking")
 TRANSLATION_TEMPLATE_KWARGS = ("target_lang", "source_lang", "context", "glossary", "form")
@@ -103,6 +104,7 @@ class ChatRequest:
     effort_given: bool = False
     post_thinking: PostThinkingSampling | None = None
     post_thinking_presence_penalty_given: bool = False
+    response_format: dict | None = None
 
 
 def error_body(message: str, *, param: str | None = None,
@@ -136,7 +138,8 @@ def reject_unsupported(body: dict) -> None:
     allowed = {
         "model", "messages", "tools", "tool_choice", "stream", "stream_options",
         "max_tokens", "max_completion_tokens", "temperature", "top_p", "min_p",
-        "top_k", "seed", "post_thinking", "chat_template_kwargs", "reasoning_effort",
+        "top_k", "seed", "post_thinking", "chat_template_kwargs", "enable_thinking",
+        "reasoning_effort",
         "reserve_answer_tokens", "reasoning_budget_tokens", "answer_reserve_tokens",
         "reasoning_close_mode", "n",
         "user", "store", "metadata", "service_tier", "parallel_tool_calls",
@@ -248,7 +251,7 @@ def parse_reasoning_close_mode(body: dict) -> str | None:
     return value
 
 
-def parse_tool_choice(value) -> tuple[str, str | None]:
+def parse_tool_choice(value, *, allow_namespaces: bool = False) -> tuple[str, str | None]:
     if value is None:
         return "auto", None
     if isinstance(value, str) and value in ("auto", "none", "required"):
@@ -256,74 +259,87 @@ def parse_tool_choice(value) -> tuple[str, str | None]:
     if isinstance(value, dict) and set(value) == {"type", "function"} and value.get("type") == "function":
         function = value.get("function")
         if isinstance(function, dict) and set(function) == {"name"} and isinstance(function["name"], str) and function["name"]:
-            return "named", function["name"]
+            name = function["name"]
+            pattern = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*" if allow_namespaces else r"[A-Za-z0-9_-]{1,64}"
+            if re.fullmatch(pattern, name):
+                return "named", name
     raise OpenAIProtocolError("invalid tool_choice", param="tool_choice")
 
 
-def normalize_tools(raw_tools, *, required=False) -> list[dict] | None:
+def tool_function_entries(tools) -> list[tuple[str, dict]]:
+    entries = []
+    for tool in tools or []:
+        if tool.get("type") == "namespace":
+            for member in tool.get("tools") or []:
+                function = member.get("function") if isinstance(member, dict) and "function" in member else member
+                if isinstance(function, dict) and isinstance(function.get("name"), str):
+                    entries.append((f"{tool.get('name', '')}.{function['name']}", function))
+        elif isinstance(tool.get("function"), dict) and isinstance(tool["function"].get("name"), str):
+            entries.append((tool["function"]["name"], tool["function"]))
+    return entries
+
+
+def _normalize_function(tool, index: int, *, namespaces: bool = False):
+    fn = tool.get("function") if isinstance(tool, dict) and "function" in tool else tool
+    if fn is tool and isinstance(fn, dict):
+        fn = {key: value for key, value in fn.items() if key != "type"}
+    if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
+        raise OpenAIProtocolError("tool function name is required", param=f"tools[{index}].function.name")
+    if fn.get("strict") is not None and not isinstance(fn.get("strict"), bool):
+        raise OpenAIProtocolError("strict must be a boolean", param=f"tools[{index}].function.strict",
+                                  code="unsupported_parameter")
+    normalized = {"type": "function", "function": dict(fn)}
+    if fn.get("strict") is True:
+        from .structured_output import validate_tool_schema
+        pattern = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*" if namespaces else r"[A-Za-z0-9_-]{1,64}"
+        if re.fullmatch(pattern, fn["name"]) is None:
+            raise OpenAIProtocolError("invalid function name", param=f"tools[{index}].function.name")
+        validate_tool_schema(fn.get("parameters"), f"tools[{index}].function.parameters")
+    else:
+        normalized["function"].pop("strict", None)
+    return normalized
+
+
+def normalize_tools(raw_tools, *, required=False, allow_namespaces: bool = False) -> list[dict] | None:
     if raw_tools is None:
         return None
-
     if not isinstance(raw_tools, list):
-        raise OpenAIProtocolError(
-            "tools must be an array",
-            param="tools",
-        )
-
+        raise OpenAIProtocolError("tools must be an array", param="tools")
     result = []
-
     for index, tool in enumerate(raw_tools):
         if not isinstance(tool, dict):
-            raise OpenAIProtocolError(
-                "tool must be an object",
-                param=f"tools[{index}]",
-            )
-
+            raise OpenAIProtocolError("tool must be an object", param=f"tools[{index}]")
+        if tool.get("type") == "namespace" and allow_namespaces:
+            name = tool.get("name")
+            members = tool.get("tools")
+            if not isinstance(name, str) or not name or not isinstance(members, list) or not members:
+                raise OpenAIProtocolError("invalid namespace tool", param=f"tools[{index}]")
+            if tool.get("description") is not None and not isinstance(tool["description"], str):
+                raise OpenAIProtocolError("namespace description must be a string", param=f"tools[{index}].description")
+            if tool.get("defer_loading") is not None and not isinstance(tool["defer_loading"], bool):
+                raise OpenAIProtocolError("defer_loading must be a boolean", param=f"tools[{index}].defer_loading")
+            normalized_members = []
+            for member in members:
+                if not isinstance(member, dict):
+                    raise OpenAIProtocolError("namespace member must be an object", param=f"tools[{index}].tools")
+                normalized_members.append(_normalize_function(member, index, namespaces=True))
+            normalized = {"type": "namespace", "name": name, "tools": normalized_members}
+            for key in ("description", "defer_loading"):
+                if key in tool:
+                    normalized[key] = tool[key]
+            result.append(normalized)
+            continue
         if tool.get("type") != "function":
-            raise OpenAIProtocolError(
-                "only function tools are supported",
-                param=f"tools[{index}].type",
-            )
-
-        fn = tool.get("function")
-        if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
-            raise OpenAIProtocolError(
-                "tool function name is required",
-                param=f"tools[{index}].function.name",
-            )
-
-        if fn.get("strict") is not None and not isinstance(fn.get("strict"), bool):
-            raise OpenAIProtocolError(
-                "strict must be a boolean",
-                param=f"tools[{index}].function.strict",
-                code="unsupported_parameter",
-            )
-
-        normalized = {
-            "type": "function",
-            "function": dict(fn),
-        }
-        if fn.get("strict") is True:
-            from .structured_output import validate_tool_schema
-            name = fn["name"]
-            if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) is None:
-                raise OpenAIProtocolError("invalid function name", param=f"tools[{index}].function.name")
-            validate_tool_schema(fn.get("parameters"), f"tools[{index}].function.parameters")
-        else:
-            normalized["function"].pop("strict", None)
-        result.append(normalized)
-
+            raise OpenAIProtocolError("only function tools are supported", param=f"tools[{index}].type")
+        result.append(_normalize_function(tool, index))
     if not result:
-        raise OpenAIProtocolError(
-            "tools must not be empty",
-            param="tools",
-        )
-
-    if required or any(t["function"].get("strict") for t in result):
-        names = [t["function"]["name"] for t in result]
-        if (any(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) is None for name in names)
-                or len(set(names)) != len(names)):
-            raise OpenAIProtocolError("function names must be unique and match [A-Za-z0-9_-]{1,64}", param="tools", code="unsupported_parameter")
+        raise OpenAIProtocolError("tools must not be empty", param="tools")
+    entries = tool_function_entries(result)
+    if required or any(function.get("strict") for _, function in entries):
+        pattern = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*" if allow_namespaces else r"[A-Za-z0-9_-]{1,64}"
+        names = [name for name, _ in entries]
+        if any(re.fullmatch(pattern, name) is None for name in names) or len(set(names)) != len(names):
+            raise OpenAIProtocolError("function names must be unique and valid", param="tools", code="unsupported_parameter")
     return result
 
 
@@ -433,6 +449,7 @@ def parse_post_thinking(
 def parse_reasoning_effort(
     body: dict,
     supported_efforts: tuple[str, ...] = REASONING_EFFORTS,
+    default_effort: str = DEFAULT_REASONING_EFFORT,
 ) -> tuple[str, bool]:
     """Return ``(effort, explicitly_requested)``.
 
@@ -440,7 +457,7 @@ def parse_reasoning_effort(
     """
     value = body.get("reasoning_effort")
     if value is None:
-        return DEFAULT_REASONING_EFFORT, False
+        return default_effort, False
     expected = ", ".join(supported_efforts)
     if isinstance(value, bool) or not isinstance(value, str):
         raise OpenAIProtocolError(
@@ -462,11 +479,20 @@ def parse_chat_template_kwargs(body: dict) -> tuple[bool, bool]:
     """Return ``(enable_thinking, preserve_thinking)``.
 
     ``chat_template_kwargs`` is an explicit allow-list: a key that the server
-    would ignore is rejected instead of silently dropped.
+    would ignore is rejected instead of silently dropped.  A top-level boolean
+    ``enable_thinking`` is also accepted and must not conflict with
+    ``chat_template_kwargs.enable_thinking``.
     """
+    top_enable = body.get("enable_thinking")
+    if top_enable is not None and not isinstance(top_enable, bool):
+        raise OpenAIProtocolError(
+            "enable_thinking must be a boolean",
+            param="enable_thinking",
+        )
+
     raw = body.get("chat_template_kwargs")
     if raw is None:
-        return True, True
+        return (True if top_enable is None else top_enable), True
     if not isinstance(raw, dict):
         raise OpenAIProtocolError(
             "chat_template_kwargs must be an object",
@@ -481,12 +507,21 @@ def parse_chat_template_kwargs(body: dict) -> tuple[bool, bool]:
                 code="unsupported_parameter",
             )
 
-    enable_thinking = raw.get("enable_thinking", True)
-    if not isinstance(enable_thinking, bool):
-        raise OpenAIProtocolError(
-            "chat_template_kwargs.enable_thinking must be a boolean",
-            param="chat_template_kwargs.enable_thinking",
-        )
+    if "enable_thinking" in raw:
+        raw_enable = raw["enable_thinking"]
+        if not isinstance(raw_enable, bool):
+            raise OpenAIProtocolError(
+                "chat_template_kwargs.enable_thinking must be a boolean",
+                param="chat_template_kwargs.enable_thinking",
+            )
+        if top_enable is not None and top_enable is not raw_enable:
+            raise OpenAIProtocolError(
+                "enable_thinking conflicts with chat_template_kwargs.enable_thinking",
+                param="enable_thinking",
+            )
+        enable_thinking = raw_enable
+    else:
+        enable_thinking = True if top_enable is None else top_enable
 
     preserve_thinking = raw.get("preserve_thinking", True)
     if not isinstance(preserve_thinking, bool):
@@ -564,7 +599,11 @@ def parse_chat_request(body: Any,
                        *,
                        inference_budget_tokens: int = DEFAULT_MAX_NEW_TOKENS,
                        supported_efforts: tuple[str, ...] = REASONING_EFFORTS,
-                       default_presence_penalty: float = 0.0) -> ChatRequest:
+                       default_presence_penalty: float = 0.0,
+                       default_min_p: float = 0.0,
+                       default_temperature: float = 0.0,
+                       default_reasoning_effort: str = DEFAULT_REASONING_EFFORT,
+                       allow_namespaces: bool = False) -> ChatRequest:
     if not isinstance(body, dict):
         raise OpenAIProtocolError("request body must be a JSON object")
 
@@ -587,7 +626,10 @@ def parse_chat_request(body: Any,
                 f"unsupported message role: {role!r}",
                 param=f"messages[{index}].role",
             )
-        content_to_text(message.get("content"))
+        if role == "user":
+            parse_user_content(message.get("content"), param="messages", decode_images=False)
+        else:
+            content_to_text(message.get("content"))
         if role == "assistant":
             _validate_message_tool_calls(message)
 
@@ -595,21 +637,23 @@ def parse_chat_request(body: Any,
     if not isinstance(stream, bool):
         raise OpenAIProtocolError("stream must be a boolean", param="stream")
 
-    tool_choice, forced_tool_name = parse_tool_choice(body.get("tool_choice"))
-    tools = normalize_tools(body.get("tools"), required=tool_choice == "required")
+    tool_choice, forced_tool_name = parse_tool_choice(body.get("tool_choice"), allow_namespaces=allow_namespaces)
+    tools = normalize_tools(body.get("tools"), required=tool_choice == "required", allow_namespaces=allow_namespaces)
     if tool_choice in ("required", "named"):
-        if not tools or (forced_tool_name is not None and forced_tool_name not in {tool["function"]["name"] for tool in tools}):
+        available_names = {name for name, _ in tool_function_entries(tools)}
+        if not tools or (forced_tool_name is not None and forced_tool_name not in available_names):
             raise OpenAIProtocolError("tool_choice requires a matching function in tools", param="tool_choice", code="unsupported_parameter")
         if forced_tool_name is not None:
-            if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", forced_tool_name) is None:
+            pattern = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*" if allow_namespaces else r"[A-Za-z0-9_-]{1,64}"
+            if re.fullmatch(pattern, forced_tool_name) is None:
                 raise OpenAIProtocolError("invalid function name", param="tool_choice")
     max_new_tokens = _max_new_tokens(body, inference_budget_tokens)
 
-    temperature = _number(body, "temperature", 0.0, low=0.0)
+    temperature = _number(body, "temperature", default_temperature, low=0.0)
     top_p = _number(body, "top_p", 1.0, low=0.0, high=1.0)
     if top_p == 0.0:
         raise OpenAIProtocolError("top_p must be > 0", param="top_p")
-    min_p = _number(body, "min_p", 0.0, low=0.0, high=1.0)
+    min_p = _number(body, "min_p", default_min_p, low=0.0, high=1.0)
     presence_penalty_given = "presence_penalty" in body and body["presence_penalty"] is not None
     presence_penalty = _presence_penalty(body, default_presence_penalty)
     top_k = _integer(body, "top_k", 0, low=0, high=(1 << 32) - 1)
@@ -671,7 +715,9 @@ def parse_chat_request(body: Any,
     )
     reasoning_close_mode = parse_reasoning_close_mode(body)
     reasoning_effort, effort_given = parse_reasoning_effort(
-        body, supported_efforts=supported_efforts)
+        body,
+        supported_efforts=supported_efforts,
+        default_effort=default_reasoning_effort)
     if effort_given and not enable_thinking:
         raise OpenAIProtocolError(
             "reasoning_effort cannot be combined with "
@@ -721,6 +767,7 @@ def parse_chat_request(body: Any,
         preserve_thinking=preserve_thinking,
         response_schema=response_schema,
         template_kwargs=template_kwargs,
+        response_format=fmt,
     )
 
 
@@ -752,6 +799,91 @@ def content_to_text(content: Any) -> str:
     )
 
 
+def _parse_user_content_impl(
+    content: Any,
+    *,
+    param: str = "messages",
+    decode_images: bool = True,
+) -> tuple[str | list[dict[str, Any]], list[tuple[str, bytes]]]:
+    if content is None:
+        return "", []
+    if isinstance(content, str):
+        return content, []
+    if isinstance(content, list):
+        parts: list[dict[str, Any]] = []
+        images: list[tuple[str, bytes]] = []
+        has_images = False
+        for item in content:
+            if not isinstance(item, dict):
+                raise OpenAIProtocolError(
+                    "only text and image_url message content are supported",
+                    param=param,
+                )
+            item_type = item.get("type")
+            if item_type == "image_url" or (item_type is None and "image_url" in item):
+                img_spec = item.get("image_url")
+                if isinstance(img_spec, dict):
+                    url = img_spec.get("url")
+                elif isinstance(img_spec, str):
+                    url = img_spec
+                else:
+                    raise OpenAIProtocolError(
+                        "image_url must be an object with a base64 data url",
+                        param=param,
+                    )
+                try:
+                    if decode_images:
+                        media_type, raw_bytes = parse_data_url_image(url)
+                        images.append((media_type, raw_bytes))
+                    else:
+                        validate_data_url_image_syntax(url)
+                except ValueError as exc:
+                    raise OpenAIProtocolError(str(exc), param=param) from exc
+                has_images = True
+                parts.append({"type": "image"})
+            elif item_type in ("video", "input_video", "video_url") or (
+                item_type is None and "video_url" in item
+            ):
+                raise OpenAIProtocolError(
+                    "video input is not supported",
+                    param=param,
+                    code="unsupported_parameter",
+                )
+            elif "text" in item and item_type in (None, "text", "input_text"):
+                text = item["text"]
+                if not isinstance(text, str):
+                    raise OpenAIProtocolError(
+                        "message content part text must be a string",
+                        param=param,
+                    )
+                parts.append({"type": "text", "text": text})
+            else:
+                raise OpenAIProtocolError(
+                    "only text and image_url message content are supported",
+                    param=param,
+                )
+        if not has_images:
+            return "".join(p["text"] for p in parts), []
+        return parts, images
+    raise OpenAIProtocolError(
+        "message content must be a string or an array of text parts",
+        param=param,
+    )
+
+
+def parse_user_content(
+    content: Any,
+    *,
+    param: str = "messages",
+    decode_images: bool = True,
+) -> tuple[str | list[dict[str, Any]], list[bytes]]:
+    """Parse OpenAI user content supporting text/input_text and base64 ``image_url`` parts."""
+    normalized, typed_images = _parse_user_content_impl(
+        content, param=param, decode_images=decode_images
+    )
+    return normalized, [raw for _, raw in typed_images]
+
+
 def _assistant_reasoning(message: dict) -> str | None:
     """Normalize an assistant history reasoning field.
 
@@ -778,9 +910,12 @@ def _assistant_reasoning(message: dict) -> str | None:
     return primary if primary is not None else alias
 
 
-def openai_messages_to_hf(messages: list[dict]) -> list[dict]:
+def openai_messages_to_hf_multimodal_with_types(
+    messages: list[dict],
+) -> tuple[list[dict], list[tuple[str, bytes]]]:
     result = []
     system_parts = []
+    raw_images: list[tuple[str, bytes]] = []
 
     tool_names: dict[str, str] = {}
 
@@ -792,6 +927,17 @@ def openai_messages_to_hf(messages: list[dict]) -> list[dict]:
                 f"unsupported message role: {role!r}",
                 param="messages",
             )
+
+        if role == "user":
+            user_content, msg_images = _parse_user_content_impl(
+                message.get("content"), param="messages", decode_images=True
+            )
+            raw_images.extend(msg_images)
+            result.append({
+                "role": "user",
+                "content": user_content,
+            })
+            continue
 
         content = content_to_text(message.get("content"))
 
@@ -881,7 +1027,17 @@ def openai_messages_to_hf(messages: list[dict]) -> list[dict]:
             "content": "\n\n".join(system_parts),
         })
 
-    return result
+    return result, raw_images
+
+
+def openai_messages_to_hf_multimodal(messages: list[dict]) -> tuple[list[dict], list[bytes]]:
+    hf_messages, typed_images = openai_messages_to_hf_multimodal_with_types(messages)
+    return hf_messages, [raw for _, raw in typed_images]
+
+
+def openai_messages_to_hf(messages: list[dict]) -> list[dict]:
+    hf_messages, _ = openai_messages_to_hf_multimodal_with_types(messages)
+    return hf_messages
 
 
 def wire_tool_calls(calls: list[dict]) -> list[dict]:
@@ -918,7 +1074,7 @@ def encode_chat_completion(request: ChatRequest, result,
                            created: int | None = None) -> dict:
     message: dict[str, Any] = {"role": "assistant"}
     if result.tool_calls:
-        message["content"] = (result.content if request.stop and result.finish_reason == "stop" else None)
+        message["content"] = result.content or None
         message["tool_calls"] = wire_tool_calls(result.tool_calls)
     else:
         message["content"] = result.content

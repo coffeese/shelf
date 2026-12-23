@@ -19,9 +19,9 @@ Shelf の EXL3-INT8 ランタイムおよび `tools/quantize/validate_exl3.py` �
 
 Linux 環境で、R9700（gfx1201 / ROCm + ROCm 対応 PyTorch）または NVIDIA CUDA GPU（Turing `sm_75` 以降 + CUDA 対応 PyTorch）を用意する。Python 3.10.11 以降と、`tools/quantize/exl3_int8/pyproject.toml` に記載された Python 依存パッケージが必要である。`distill` サブコマンドによる KL 蒸留には `transformers`、品質確認用 `bench` ビルドには [build.md](build.md) の手順が必要である。
 
-対応モデル系統には Qwen3.5 / Qwen3.8 系、Qwen4-35B-A3B（`Qwen4MoeForConditionalGeneration`）、Hy-MT3（`HunYuanDenseV1ForCausalLM`、post-RoPE QK norm および `ntk_alpha` / `dynamic` RoPE 対応）、Inkling-2-Mini 等が含まれる。
+対応モデル系統には Qwen3.5 / Qwen3.8 系、Qwen4-35B-A3B（`Qwen4MoeForConditionalGeneration`）、Hy-MT3（`HunYuanDenseV1ForCausalLM`、post-RoPE QK norm および `ntk_alpha` / `dynamic` RoPE 対応）、Inkling-2-Mini、Mistral 5（`Mistral5ForCausalLM` / `params.json` + オンザフライ MXFP4 復元）等が含まれる。
 
-ROCm 環境では使用する GPU を `rocm-smi --showproductname --showuniqueid` と `rocminfo` で確認し、他の GPU を除外する。以下の UUID は使用する R9700 の値に置き換える。ROCr と `rocm-smi` の番号は同じとは限らない。
+ROCm 環境では、使用する GPU の UUID を `rocminfo` で確認する。以下の UUID は使用する R9700 の値に置き換える。
 
 ```bash
 export ROCR_VISIBLE_DEVICES=GPU-<R9700のUUID>
@@ -45,6 +45,20 @@ python tools/quantize/shelf_quantize.py convert \
 ```bash
 python tools/quantize/shelf_quantize.py validate /path/to/output
 ```
+
+### 中断した変換を再開する
+
+新規の変換では専用の作業ディレクトリを指定する。中断後は、同じ `--work` に保存された `args.json` とチェックポイントから、最後に保存したモジュールの続きに戻れる。最初のチェックポイントでは校正からやり直す。
+
+```bash
+python tools/quantize/shelf_quantize.py convert --resume --work /path/to/work
+```
+
+`--model`、`--output`、`--bpw`、`--seed` などは省略できる。入力モデル、ビット幅、出力層や埋め込みの形式、校正条件、Cholesky 分解の精度、シードを変更する場合は新しい作業ディレクトリを使う。GPU 構成は `--devices` で変更できる。変更時に `--device-ratios` を省略すると以前の比率は解除される。作業中に入力ファイルの内容を変更しないこと。
+
+`--no-checkpoint` で始めた変換、ラッパーの設定を保存していない旧形式のジョブ、`--low-disk` で既に正常終了した変換は、このコマンドでは再開できない。
+
+出力先には専用のディレクトリを指定し、作業ディレクトリをその中に置かない。出力先の親ディレクトリに新しいモデルを組み立て、検証とレポート作成が成功してから出力先と切り替える。既存の出力がある場合は新旧両方を保持できる空き容量と、Linux の `renameat2(RENAME_EXCHANGE)` に対応するファイルシステムが必要になる。出力先の直下にシンボリックリンクや `tokenizer-compat` 以外のディレクトリがある場合は別の出力先を使う。旧モデルのシャードや連番付きの INT8 シャードは引き継がない。
 
 ### 複数 GPU で変換する
 
@@ -127,7 +141,13 @@ python tools/quantize/shelf_quantize.py convert \
 - `--reuse-exl3 <dir>` には、同じ元チェックポイントから作成した EXL3-INT8（mul24）を指定する。入力・作業・出力とは別のディレクトリを使う。テンソル名と形状だけでは元モデルのリビジョンを識別できない。変換器はアダプターの併用と、再利用元にアダプターの適用記録がある場合を拒否する。
 - 再利用元に記録された `out_scales` が今回の設定（既定は `always`）と一致することが必要。ビット幅、格納形式、スケールの形状・型、バイアスが適合し、スケールとバイアスがすべて有限の行列をそのままコピーし、ほかの行列を元モデルから量子化する。校正には両方を組み合わせた層の出力を使う。複数シャードを出力した場合は `model.safetensors.index.json` も生成する。
 - 既定の校正データは同梱のウェブ文書、コード、多言語文書、技術文書、百科事典、物語から指定行数・列数を切り出す。Qwen4 の MoE は各 expert に割り当てたトークンで down 射影を校正する。有効行数が 1,024 未満のときは、不足する行数に応じて同じ層の全 expert の平均 Gram 行列を加える。
-- Hessian の対角減衰係数は `--sigma-reg 0.025` が既定で、`0.01` も指定できる。Cholesky 分解に失敗した場合は対角減衰を増やして再試行する。
+- Hessian の対角減衰係数は `--sigma-reg 0.025` が既定で、`0.01` も指定できる。入力側のブロック LDL 分解では既定で FP64 を使う。分解に失敗するか Cholesky 因子の対角要素の最大値と最小値の比が大きすぎると、減衰を増やして再試行する。従来の計算に戻すには `--cholesky-precision fp32 --no-svh-refit` を指定する。
+- 出力スケールを使う場合、既定で量子化後に `svh` を再計算する。FP16 で保存する `suh` と `svh` を使い、重み付き二乗誤差の増えない候補を採用する。無効にするには `--no-svh-refit` を指定する。
+- `--h-out <path>` には、射影の完全名または層名（例 `model.layers.2`、`layers.2`）をキーとする safetensors を渡す。各値は出力次元に合わせた正方行列で、同じ層の射影で共有できる。入力側の校正が有効でキーの一致した射影に両側 LDLQ を適用する。`--two-sided-targets` は `down`、`dense_out`、`down_and_dense_out`（既定）、`all` から選ぶ。出力側の減衰は `--sigma-reg` と同じで、`--h-out-sigma-reg` で 0 以上の値を指定できる。`--rowblk-mixed` との併用はできない。
+- `--pack-mode single-doc` は文書をまたがず、短い行の末尾を埋め、埋めた位置を集計から除く。`--calibration` と `--self-calib` は、整形済みの `input_ids` を持つ safetensors または JSON 配列・JSONL（`messages`、`prompt` と `response`、または `text`）を受け付ける。整形済みの行はそのまま使う。`--self-calib-ratio` は自己生成した行の割合で、既定は 0.25。指定行数に掛けて最も近い整数に丸め、最低 1 行を採用する。
+- `--assistant-only` は会話の応答位置だけを集計する。整形済みの入力には `kl_mask`、`assistant_mask`、`loss_mask` のいずれか、または外部マスクを用意する。`--kl-mask <path>` は混合後の行順に合わせた非負の重み（行数 × 列数の safetensors または `.pt`）で、既存のマスクに掛け合わせる。同梱文書には応答の区別がないため、応答限定時は外部マスクのない同梱行を集計しない。全行で有効な位置が 0 件なら停止する。
+- `--sensitivity-file <path>` には、射影または expert の完全名をキー、感度または `{"kl_probe": 0.12, "kl_base": 0.04, "probe_bpw": 3, "base_bpw": 4}` を値とする JSON オブジェクトを渡す。2 点の KL 差から一定の誤差成分を除き、1 ビットあたりの期待 KL 改善量が大きい順に配分する。`--alloc-mode optimal` を指定すると `--heat-alloc` または `--expert-heat` にも同じ方法を使える。感度と頻度は併用できない。保護対象を含む最小ビット数が予算を超える場合は停止する。
+- `--dense-w8` は主幹の Dense 射影を 8 bpw に保護する。ルーティング対象の expert と indexer は除く。`--dense-head-w8` はさらに `--head-bits` 未指定時の出力層を 8 bpw にする。`--ple-q8` は PLE テーブルについて `--ngram ngram8` と同じ行単位の 8 ビット量子化を選択する。
 - `--rowblk-mixed` は半ビット指定で出力が 512 行以上の dense 射影を 128 出力行ずつに分ける。入力方向の標本で上下の整数レートの再構成誤差を比較し、改善量の大きい順に上位 4 分の 1 を高レート、同数の下位ブロックを低レートにする。残りは指定レートを使う。
 - `--expert-heat heat.json` は、例えば `model.layers.0.mlp.experts.3` のような各 expert の完全名をキー、観測回数を値とした JSON オブジェクトを読み込む。頻度ファイルを持たないときは `--heat-alloc` を指定すると、校正時にルーターが選んだ回数を使う。各層・射影で頻度順にビットを配分する。基準が 3.5 bpw のときは低頻度側を 3 bpw、高頻度側を 4 bpw とし、expert 数が奇数なら中央は 3.5 bpw とする。
 
@@ -137,7 +157,7 @@ python tools/quantize/shelf_quantize.py convert \
 
 `convert` サブコマンドは次の省ディスク / クラウド向けオプションをサポートする。
 
-- `--low-disk`: 使用済み作業 `qtensors` / checkpoint を段階的に解放し、出力時に GDN テンソルを正規化する。`--reuse-exl3` で再開用チェックポイントを有効にした場合は、コンパイル成功まで作業テンソルとチェックポイントを保持する。
+- `--low-disk` は出力時に GDN テンソルを正規化し、出力の切り替え後に作業テンソルとチェックポイントを削除する。`--no-checkpoint` を併用すると、シャードの書き出しに合わせて使用済みの作業テンソルを順次削除する。
 - `--hf-repo <repo_id>` / `--hf-revision <rev>`: Hugging Face Hub から shard をオンデマンド取得し、最終使用モジュール通過後にローカルキャッシュから自動解放する（`--ngram` との同時指定は不可。ローカル展開後に `ngram_quantize.py` を使用する）。
 - `--adapter <path_or_repo>` / `--adapter-revision <rev>`: PEFT LoRA アダプター（`lora_A`/`lora_B`/`modules_to_save`）を量子化前にベース重みへオンザフライ合成する。
 - `--checkpoint-dtype fp32|bf16|fp16`: 中間再開 checkpoint の保存 dtype（`--low-disk` 時は既定 `bf16`、通常時は `fp32`）。
@@ -200,6 +220,25 @@ python tools/hy4_flash/quantize.py \
   --output /path/to/Hy4-flash-EXL3-INT8-4bpw-protected \
   --bpw 4 --cal-rows 128 --cal-cols 1024 --seed 0
 ```
+
+### Mistral 5（`NemoChonk-Nano-95B-A7B-Preview` / `Mistral5ForCausalLM`）の EXL3-INT8 量子化
+
+`params.json` + `consolidated.safetensors.index.json` + `PackMxfp4RoutedExperts: true`（`U8` E2M1 + `UE8M0` `weight_scale`）形式の Mistral 5 チェックポイントを、中間 BF16 展開（約 180 GiB）なしで 1 層単位にオンザフライ復元しながら EXL3-INT8（mul24）へ直接変換できる。`qscale_weight` を伴う実値 BF16 層（MQA / Shared / Dense / DSA `wq_b` / MTP）は重みにスケールを再適用しない。テキスト本体と MTP を量子化する。画像重みがある場合、`vision_encoder`、`pre_mm_projector_norm`、`patch_merger`、`vision_language_adapter` は元の精度で保存する。画像設定は `params.json` と `config.json` の `mistral5_params` に残る。画像重みを含まない既存の出力はテキスト専用で使える。校正時には専門家ごとの行列をホストに退避するため、ホストの空きメモリに注意する。既定の 250 行 × 2048 トークンでは、単一層の専門家 `w2` の入力だけで約 39 GiB を使う。
+
+```bash
+python tools/quantize/shelf_quantize.py convert \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --output /path/to/NemoChonk-Nano-95B-EXL3-INT8-3.25bpw \
+  --work /path/to/work \
+  --bpw 3.25 --devices auto --threads 8
+```
+
+- **推奨ビット配分プロファイル（`--bpw 3.0` / `3.25` / `3.5`）**:
+  - ルーテッド専門家 `experts.<E>.{w1,w2}`（主幹 28 層 + MTP `mtp_layers.0`）: `3.00` は `w1=3, w2=3`、`3.25` は `w1=3, w2=3.5`（厳密平均 `3.25 bpw`・共有 Hessian バッチ量子化）、`3.50` は `w1=3.5, w2=3.5`。
+  - 非ルーテッドトランク（GDP 32 層 `wq/wk/wv/wo/wo_gate`・NoPE MQA 8 層+MTP・Shared Expert・Dense FFN 4 層・`mtp_linear`）: 既定 `6.0 bpw` 保護（`--dense-w8` 指定時は `8.0 bpw`）。
+  - ボトルネック・インデクサ（`routed_expert_{down,up}_proj`・`attention.indexer.wq_b`）および小射影・正規化・Wide Residual ロジット: 原典 BF16 / F32 保護。
+  - 埋め込み（`tok_embeddings`）および出力層（`output`）: 既定で `int8_w32` へ変換。LM Head のみ BF16 比較を行う場合は `--lm-head-quant bf16` を指定する。
+- **ライセンス・設定継承**: 出力ディレクトリへ `params.json`・`tekken.json`・`LICENSE.md`（原本そのまま）および `LICENSE_NOTICE.md`（`2026 - Mistral` 表記・Section 2 の MaaS / 年商 10 億 USD 制限の注意）を自動で同梱し、`config.json`（`Mistral5ForCausalLM` + `quantization_config`）および `quantization_config.json` を生成して `validate_exl3.py` で検証する。
 
 ### Ngram4 / Ngram5 / Ngram6 / Ngram8（PLE）の正規フロー
 

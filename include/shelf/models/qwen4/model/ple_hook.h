@@ -1,9 +1,10 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/kernels/fused/ple_gather.h>
-#include <shelf/models/common/qwen_backbone/ple/input.h>
-#include <shelf/models/common/qwen_backbone/ple/table.h>
+#include <shelf/kernels/arch/ple/ple_gather.h>
+#include <shelf/models/qwen4/ple/input.h>
+#include <shelf/models/qwen4/ple/table.h>
+#include <shelf/models/qwen4/model/ple_prefetch_worker.h>
 #include <shelf/runtime/executor.h>
 
 #include <cstdint>
@@ -19,10 +20,10 @@ namespace qwen4 {
 // rather than in each Definition producer.
 inline void install_ple_input_hook(
     ::shelf::runtime::ModelDefinition& definition,
-    const std::shared_ptr<const ::shelf::qwen_backbone::PleTable>& ple_table,
+    const std::shared_ptr<const PleTable>& ple_table,
     std::uint32_t hidden) {
     definition.post_create = [ple_table, hidden](::shelf::runtime::Executor& ex) -> Status {
-        auto runtime = ::shelf::qwen_backbone::PleInputRuntime::create(ple_table, hidden);
+        auto runtime = PleInputRuntime::create(ple_table, hidden);
         if (runtime == nullptr) {
             return Status::invalid_state("PLE input runtime is empty", __FILE__, __LINE__);
         }
@@ -125,6 +126,12 @@ inline void install_ple_input_hook(
             if (!rows.ok()) return rows.status();
             out = std::move(rows.value());
             return Status::make_ok();
+        };
+        ex.token_prefetch_enabled = &::shelf::qwen4::ple_prefetch_enabled;
+        ex.token_prefetcher_factory =
+            [](::shelf::runtime::TokenPrefetchStatelessFn fn)
+            -> std::unique_ptr<::shelf::runtime::ITokenPrefetcher> {
+            return std::make_unique<::shelf::qwen4::PlePrefetchWorker>(std::move(fn));
         };
         return Status::make_ok();
     };

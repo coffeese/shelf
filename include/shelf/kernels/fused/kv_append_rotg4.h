@@ -1,5 +1,5 @@
 #pragma once
-#include <shelf/inference/state/rotg4_far_lru.h>
+#include <shelf/kernels/types/rotg4_far_lru_view.h>
 
 #include <shelf/kernels/kv_types.h>
 #include <shelf/kernels/optimized/kv_append.h>
@@ -60,7 +60,8 @@ hipError_t launch_rotg4_evict_pages_to_host(
     RotG4KVCacheFormat format,
     const RotG4PageBatch<RotG4EvictPagePair>& pairs,
     uint32_t pair_count,
-    hipStream_t stream);
+    hipStream_t stream,
+    uint32_t head_dim = 256u);
 
 hipError_t launch_rotg4_update_host_epochs(
     uint32_t* d_host_page_epoch,

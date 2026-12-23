@@ -280,8 +280,12 @@ bool run_case(const Config& cfg, const char* label) {
                 keys.push_back(anc_positions[i]);
         } else {
             const uint32_t visible = row_pos[r] + 1;
-            keys.reserve(visible);
-            for (uint32_t p = 0; p < visible; ++p) {
+            const uint32_t min_pos =
+                (cfg.sliding_window != 0u && visible > cfg.sliding_window)
+                    ? (visible - cfg.sliding_window)
+                    : 0u;
+            keys.reserve(visible - min_pos);
+            for (uint32_t p = min_pos; p < visible; ++p) {
                 if (cfg.mask_blocks != 0u && !mask_visible(cfg, mask, r, p)) continue;
                 keys.push_back(p);
             }
@@ -293,7 +297,7 @@ bool run_case(const Config& cfg, const char* label) {
             std::vector<float> qv(cfg.head_dim);
             for (uint32_t d = 0; d < cfg.head_dim; ++d)
                 qv[d] = shelf_test::bf16_to_f32(q[static_cast<size_t>(r) * q_features + qh * cfg.head_dim + d]);
-            if (cfg.fp8 && cfg.prefill) {
+            if (cfg.fp8 && cfg.prefill && cfg.head_dim != 128u) {
                 float q_amax = 0.0f;
                 for (uint32_t d = 0; d < cfg.head_dim; ++d)
                     q_amax = std::fmax(q_amax, std::fabs(qv[d]));
@@ -437,6 +441,7 @@ bool run_case(const Config& cfg, const char* label) {
     c.elems_per_page = epp;
     c.elems_per_layer = epl;
     c.scale = cfg.scale;
+    c.sliding_window = cfg.sliding_window;
     if (cfg.mask_blocks != 0u) {
         c.block_mask = static_cast<const uint8_t*>(d.mask);
         c.mask_stride = mask_stride;
@@ -512,15 +517,35 @@ bool run_case(const Config& cfg, const char* label) {
         return false;
     }
 
+    const auto copy_output = [&](const void* src, std::vector<float>& dst) {
+        if (!cfg.out_bf16)
+            return hipMemcpy(dst.data(), src, q_elems * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess;
+        std::vector<uint16_t> bits(q_elems);
+        if (hipMemcpy(bits.data(), src, q_elems * sizeof(uint16_t), hipMemcpyDeviceToHost) != hipSuccess)
+            return false;
+        for (size_t i = 0; i < q_elems; ++i) dst[i] = shelf_test::bf16_to_f32(bits[i]);
+        return true;
+    };
+    const auto decode_matches = [&](float value, float expected) {
+        if (!std::isfinite(value) || !std::isfinite(expected)) return false;
+        const double delta = 2e-3 * std::fmax(1.0, std::fabs(static_cast<double>(expected)));
+        if (!cfg.out_bf16) return std::fabs(static_cast<double>(value) - expected) <= delta;
+        // 許容範囲の両端を出力と同じ精度に丸める。境界をまたぐと隣の BF16 値になる。
+        return value >= shelf_test::bf16_to_f32(bf16_bits(expected - delta)) &&
+               value <= shelf_test::bf16_to_f32(bf16_bits(expected + delta));
+    };
+
     // A geometry the planner would send down the split path has to agree with the non-split
     // kernel here: the split body and the reduce are separate instantiations per q_per_kv, so
     // only this comparison catches a wrong pairing (the planner cannot).
     if (!cfg.prefill && !cfg.tree && cfg.mask_blocks == 0u
-        && (cfg.fp8 ? ::shelf::kernel::paged_attention_fp8_split_supports(q_per_kv)
-                    : ::shelf::kernel::paged_attention_bf16_split_supports(q_per_kv))) {
-        const uint32_t splits = 16u;
+        && (cfg.fp8 ? ::shelf::kernel::paged_attention_fp8_split_supports(q_per_kv, cfg.head_dim)
+                    : ::shelf::kernel::paged_attention_bf16_split_supports(q_per_kv, cfg.head_dim))) {
+        const bool d128_q16 = cfg.head_dim == 128u && q_per_kv == 16u;
+        const uint32_t splits =
+            d128_q16 ? (cfg.visible_override >= 2048u ? 128u : 32u) : 16u;
         const size_t part_elems = static_cast<size_t>(cfg.rows) * cfg.kv_heads * splits
-            * q_per_kv * (2u + ::shelf::kernel::kPagedAttentionHeadLimit);
+            * q_per_kv * (2u + (d128_q16 ? 128u : ::shelf::kernel::kPagedAttentionHeadLimit));
         bool sok = hipMalloc(&d.partials, part_elems * 4) == hipSuccess
                    && hipMalloc(&d.out_split, q_elems * 4) == hipSuccess;
         if (sok) sok = hipMemset(d.out_split, 0, q_elems * 4) == hipSuccess;
@@ -552,9 +577,7 @@ bool run_case(const Config& cfg, const char* label) {
         }
         c.output = d.out;
         std::vector<float> got_split(q_elems, 0.0f);
-        if (sok)
-            sok = hipMemcpy(got_split.data(), d.out_split, q_elems * 4,
-                            hipMemcpyDeviceToHost) == hipSuccess;
+        if (sok) sok = copy_output(d.out_split, got_split);
         if (sok) {
             double smax = 0.0;
             size_t smm = 0;
@@ -562,7 +585,7 @@ bool run_case(const Config& cfg, const char* label) {
                 const double denom = std::fmax(1.0, std::fabs(static_cast<double>(ref[i])));
                 const double rel = std::fabs(static_cast<double>(got_split[i]) - ref[i]) / denom;
                 if (rel > smax) smax = rel;
-                if (rel > 2e-3) ++smm;
+                if (!decode_matches(got_split[i], ref[i])) ++smm;
             }
             if (smm != 0) std::printf("  (split max_rel=%.3e mm=%zu)\n", smax, smm);
             char split_label[192];
@@ -576,13 +599,7 @@ bool run_case(const Config& cfg, const char* label) {
     }
 
     std::vector<float> got(q_elems);
-    if (cfg.out_bf16) {
-        std::vector<uint16_t> got_bf16(q_elems);
-        if (hipMemcpy(got_bf16.data(), d.out, q_elems * 2, hipMemcpyDeviceToHost) != hipSuccess) ok = false;
-        for (size_t i = 0; i < q_elems; ++i) got[i] = shelf_test::bf16_to_f32(got_bf16[i]);
-    } else {
-        if (hipMemcpy(got.data(), d.out, q_elems * 4, hipMemcpyDeviceToHost) != hipSuccess) ok = false;
-    }
+    if (!copy_output(d.out, got)) ok = false;
     std::vector<float> dec_got;
     if (ok && cfg.compare_decode && cfg.prefill && !cfg.fp8) {
         if (hipMemset(d.out, 0, q_elems * out_elem_bytes) != hipSuccess ||
@@ -624,7 +641,7 @@ bool run_case(const Config& cfg, const char* label) {
             ok = false;
         }
     }
-    if (cfg.prefill && cfg.fp8) {
+    if (cfg.prefill && cfg.fp8 && cfg.head_dim != 128u) {
         double row_rel_sum = 0.0;
         double row_rel_max = 0.0;
         size_t row_count = 0;
@@ -654,12 +671,11 @@ bool run_case(const Config& cfg, const char* label) {
     }
     double max_rel = 0.0;
     size_t mm = 0;
-    const double tol = cfg.prefill ? 1e-2 : 2e-3;
     for (size_t i = 0; i < q_elems; ++i) {
         const double denom = std::fmax(1.0, std::fabs(static_cast<double>(ref[i])));
         const double rel = std::fabs(got[i] - ref[i]) / denom;
         if (rel > max_rel) max_rel = rel;
-        if (rel > tol) ++mm;
+        if (cfg.prefill ? rel > 1e-2 : !decode_matches(got[i], ref[i])) ++mm;
     }
     if (mm != 0) ok = false;
     if (!ok) std::printf("  (max_rel=%.3e mm=%zu nonfinite=%zu)\n", max_rel, mm, nonfinite);

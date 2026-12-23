@@ -6,16 +6,28 @@
 #include "quality_core.h"
 
 #include <shelf/core/memory/arena.h>
+#include <shelf/core/memory/auto_arena_budget.h>
 #include <shelf/core/memory/gpu_memory_manager.h>
 #include <shelf/core/status.h>
+#include <shelf/models/inkling2/checkpoint.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/tp_rank_model.h>
 #include <shelf/runtime/executor.h>
-#include <shelf/runtime/scheduling_types.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
 #include <shelf/models/qwen35/weights/tp_rank_model.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/kernels/types/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/models/qwen35/weights/model_weights.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
 #include <hip/hip_runtime.h>
@@ -45,16 +57,14 @@ void print_usage(FILE* out) {
         "                                (default context+1; must be > context)\n"
         "  --positions N                scored positions (default 0 = to end, max 2048)\n"
         "  --prefill-chunk N            prefill chunk size (default 2048)\n"
-        "  --batch-size N               identical teacher-forced sequences (default 1, max 64)\n"
+        "  --batch-size N               identical teacher-forced sequences (default 1, max 128)\n"
         "  --kv-cache-dtype bf16|fp8|rotg4[:FORMAT] (default bf16; e.g. rotg4, rotg4:k4v4, rotg4:k5v4)\n"
         "  --rope-factor auto | 1 | 2 | 4 (default auto)\n"
         "  --page-tokens N              (default 16)\n"
-        "  --arena-gib N|auto           (default auto = free VRAM minus 0.8 GiB)\n"
-        "  --device LIST                comma separated GPUs, one per --tensor-parallel * --expert-parallel rank\n"
+        "  --arena-gib N|auto           (default auto = free VRAM minus 1.125 GiB)\n"
+        "  --device LIST                comma separated GPUs, one per --tensor-parallel rank\n"
         "                                (default 0; e.g. --device 0,2)\n"
-        "  --tensor-parallel N          1 | 2 | 4 (default 1)\n"
-        "  --expert-parallel N          1 | 2 | 4 (default 1, alias --ep)\n"
-        "  --backbone-tp N              0 | 1 | 2 (default 0 = auto)\n"
+        "  --tensor-parallel N          a power of two (1, 2, 4, 8, ...) (default 1)\n"
         "  --dump-prefill               prefill の各行も dump（batch 1、TP 1）\n"
         "  --dump PATH                  write teacher-forced logits rows\n"
         "  --compare PATH               compare against a baseline dump\n");
@@ -143,7 +153,7 @@ bool parse_args(int argc, char** argv, QualityOptions& opts) {
                 return false;
             }
         } else if (key == "--batch-size") {
-            if (!parse_int(need_value(), opts.batch_size) || opts.batch_size < 1 || opts.batch_size > 64) {
+            if (!parse_int(need_value(), opts.batch_size) || opts.batch_size < 1 || opts.batch_size > 128) {
                 fprintf(stderr, "invalid --batch-size\n");
                 return false;
             }
@@ -172,21 +182,9 @@ bool parse_args(int argc, char** argv, QualityOptions& opts) {
                 return false;
             }
         } else if (key == "--tensor-parallel") {
-            if (!parse_int(need_value(), opts.tp) ||
-                (opts.tp != 1 && opts.tp != 2 && opts.tp != 4)) {
-                fprintf(stderr, "invalid --tensor-parallel (expected 1, 2 or 4)\n");
-                return false;
-            }
-        } else if (key == "--expert-parallel" || key == "--ep") {
-            if (!parse_int(need_value(), opts.ep) ||
-                (opts.ep != 1 && opts.ep != 2 && opts.ep != 4)) {
-                fprintf(stderr, "invalid --expert-parallel (expected 1, 2 or 4)\n");
-                return false;
-            }
-        } else if (key == "--backbone-tp") {
-            if (!parse_int(need_value(), opts.backbone_tp) ||
-                (opts.backbone_tp != 0 && opts.backbone_tp != 1 && opts.backbone_tp != 2)) {
-                fprintf(stderr, "invalid --backbone-tp (expected 0, 1 or 2)\n");
+            if (!parse_int(need_value(), opts.tp) || opts.tp < 1 ||
+                !shelf::runtime::is_power_of_two_degree(static_cast<std::uint32_t>(opts.tp))) {
+                fprintf(stderr, "invalid --tensor-parallel (expected a power of two: 1, 2, 4, 8, ...)\n");
                 return false;
             }
         } else if (key == "--arena-gib") {
@@ -227,14 +225,10 @@ bool parse_args(int argc, char** argv, QualityOptions& opts) {
         fprintf(stderr, "--score-start-position must be greater than --context\n");
         return false;
     }
-    if (opts.backbone_tp > 1 && (opts.tp != 1 || opts.ep % opts.backbone_tp != 0)) {
-        fprintf(stderr, "--backbone-tp 2 requires TP=1 and an even EP size\n");
-        return false;
-    }
-    const int world_size = opts.tp * opts.ep;
+    const int world_size = opts.tp;
     if (opts.devices.size() != static_cast<size_t>(world_size)) {
-        fprintf(stderr, "--device expects %d entries for --tensor-parallel %d --expert-parallel %d, got %zu\n",
-                world_size, opts.tp, opts.ep, opts.devices.size());
+        fprintf(stderr, "--device expects %d entries for --tensor-parallel %d, got %zu\n",
+                world_size, opts.tp, opts.devices.size());
         return false;
     }
     if (opts.batch_size > 1 && world_size != 1) {
@@ -253,11 +247,6 @@ bool parse_args(int argc, char** argv, QualityOptions& opts) {
 
 uint32_t ceil_div(uint32_t a, uint32_t b) {
     return (a + b - 1u) / b;
-}
-
-uint32_t count_attention_layers(const shelf::qwen_hybrid::QwenHybridConfig& tc) {
-    return static_cast<uint32_t>(
-        shelf::qwen_hybrid::count_layer_topology(tc).attention_layers);
 }
 
 std::vector<int32_t> read_token_corpus(const std::string& path) {
@@ -303,7 +292,7 @@ struct PreparedQualityPlan {
 };
 
 int prepare_quality_plan(const QualityOptions& opts, PreparedQualityPlan& plan) {
-    const int world_size = opts.tp * opts.ep;
+    const int world_size = opts.tp;
     std::error_code ec;
     if (!opts.dump_path.empty() && !opts.compare_path.empty() &&
         (opts.dump_path == opts.compare_path ||
@@ -388,7 +377,7 @@ int prepare_quality_plan(const QualityOptions& opts, PreparedQualityPlan& plan) 
 
 int run_quality_with_runtime(const QualityOptions& opts,
                              const PreparedQualityPlan& plan,
-                             const shelf::qwen_hybrid::QwenHybridConfig& tc,
+                             const shelf::models::ModelRuntimeInfo& tc,
                              shelf::state::SequenceSlotPool& seq_pool,
                              shelf::state::GdnStatePool& gdn_pool,
                              shelf::state::PagedKVPool& kv_pool,
@@ -457,7 +446,7 @@ int run_quality_with_runtime(const QualityOptions& opts,
     hipError_t hip_err = hipSuccess;
     while (processed < plan.context) {
         const uint32_t chunk_len = std::min(chunk, plan.context - processed);
-        std::vector<::shelf::runtime::ScheduledRequest> reqs(plan.batch_size);
+        std::vector<::shelf::scheduling::ScheduledRequest> reqs(plan.batch_size);
         std::vector<int32_t> token_ids;
         token_ids.reserve(static_cast<size_t>(plan.batch_size) * chunk_len);
         for (uint32_t i = 0; i < plan.batch_size; ++i) {
@@ -475,7 +464,7 @@ int run_quality_with_runtime(const QualityOptions& opts,
                              plan.corpus.begin() + processed,
                              plan.corpus.begin() + processed + chunk_len);
         }
-        ::shelf::runtime::ScheduledBatch batch;
+        ::shelf::scheduling::ScheduledBatch batch;
         batch.token_ids = token_ids.data();
         batch.requests = reqs;
         batch.num_tokens = chunk_len * plan.batch_size;
@@ -589,7 +578,7 @@ int run_quality_with_runtime(const QualityOptions& opts,
         const int32_t feed_token = plan.corpus[feed_index];
         const int32_t target = plan.corpus[feed_index + 1u];
         std::vector<int32_t> token_ids(plan.batch_size, feed_token);
-        std::vector<::shelf::runtime::ScheduledRequest> reqs(plan.batch_size);
+        std::vector<::shelf::scheduling::ScheduledRequest> reqs(plan.batch_size);
         for (uint32_t i = 0; i < plan.batch_size; ++i) {
             auto& req = reqs[i];
             req.sequence = &sequences[i];
@@ -601,7 +590,7 @@ int run_quality_with_runtime(const QualityOptions& opts,
             req.compute_logits = true;
             req.sample = false;
         }
-        ::shelf::runtime::ScheduledBatch batch;
+        ::shelf::scheduling::ScheduledBatch batch;
         batch.token_ids = token_ids.data();
         batch.requests = reqs;
         batch.num_tokens = plan.batch_size;
@@ -777,10 +766,10 @@ int run_quality_loaded(const QualityOptions& opts,
     const int prep_rc = prepare_quality_plan(opts, plan);
     if (prep_rc != 0) return prep_rc;
 
-    const auto& tc = model.hybrid_config();
-    const uint32_t kv_heads = static_cast<uint32_t>(tc.num_key_value_heads);
-    const uint32_t head_dim = static_cast<uint32_t>(tc.attention_head_dim);
-    const uint32_t num_attn_layers = count_attention_layers(tc);
+    const auto& tc = model.runtime_info();
+    const uint32_t kv_heads = tc.num_kv_heads;
+    const uint32_t head_dim = tc.head_dim;
+    const uint32_t num_attn_layers = tc.num_full_attention_layers;
 
     auto seq_pool_result =
         shelf::state::SequenceSlotPool::create(arena, plan.batch_size, plan.pages_per_sequence);
@@ -792,7 +781,7 @@ int run_quality_loaded(const QualityOptions& opts,
     auto seq_pool = std::make_unique<shelf::state::SequenceSlotPool>(seq_pool_result.release());
 
     auto gdn_pool_result = shelf::state::GdnStatePool::create(
-        arena, plan.batch_size, shelf::qwen35::make_qwen35_gdn_state_layout(tc));
+        arena, plan.batch_size, model.gdn_state_layout());
     if (!gdn_pool_result.ok()) {
         fprintf(stderr, "GdnStatePool::create failed: %s\n",
                 gdn_pool_result.status().message().c_str());
@@ -849,7 +838,7 @@ int run_quality_loaded_tp(const QualityOptions& opts,
     const int prep_rc = prepare_quality_plan(opts, plan);
     if (prep_rc != 0) return prep_rc;
     hipStream_t stream = tp_coordinator.rank(0).stream();
-    const auto tc = *shelf::models::rank_hybrid_config(tp_coordinator.rank(0).rank_model());
+    const auto tc = *shelf::models::rank_runtime_info(tp_coordinator.rank(0).rank_model());
     return run_quality_with_runtime(
         opts, plan, tc,
         tp_coordinator.rank(0).sequence_pool(),
@@ -869,17 +858,12 @@ int run_quality(int argc, char** argv) {
         return 2;
     }
 
-    const auto backbone = shelf::models::validate_backbone_tp(opts.model_dir, opts.backbone_tp);
-    if (!backbone.ok()) {
-        fprintf(stderr, "%s\n", backbone.message().c_str());
-        return 2;
-    }
     const auto inkling = shelf::inkling2::probe_config(opts.model_dir);
     if (!inkling.ok()) {
         fprintf(stderr, "%s\n", inkling.status().message().c_str());
         return 1;
     }
-    const int world_size = opts.tp * opts.ep;
+    const int world_size = opts.tp;
     if (inkling.value()) {
         if (world_size != 1 || opts.batch_size != 1 || opts.kv_dtype != shelf::kernel::KVCacheDType::BF16 ||
             opts.rope_factor != "auto" || opts.dump_prefill || opts.prefill_chunk != 2048 ||
@@ -914,12 +898,12 @@ int run_quality(int argc, char** argv) {
             fprintf(stderr, "hipMemGetInfo failed: %s\n", hipGetErrorString(hip_err));
             return 1;
         }
-        const std::size_t margin = 820ull * 1024ull * 1024ull;
-        arena_bytes = free_bytes > margin ? free_bytes - margin : free_bytes / 2u;
-        if (arena_bytes == 0) {
-            fprintf(stderr, "no VRAM available for the arena\n");
+        auto cap = shelf::gpu::compute_auto_arena_capacity(free_bytes);
+        if (!cap.ok()) {
+            fprintf(stderr, "%s\n", cap.status().message().c_str());
             return 1;
         }
+        arena_bytes = cap.value();
         fprintf(stderr, "quality arena auto: free=%zu capacity=%zu\n", free_bytes, arena_bytes);
     } else {
         arena_bytes = static_cast<std::size_t>(opts.arena_gib * 1024.0 * 1024.0 * 1024.0);
@@ -986,8 +970,6 @@ int run_quality(int argc, char** argv) {
     tp_cfg.model_dir = opts.model_dir;
     tp_cfg.devices = opts.devices;
     tp_cfg.tensor_parallel = static_cast<uint32_t>(opts.tp);
-    tp_cfg.expert_parallel = static_cast<uint32_t>(opts.ep);
-    tp_cfg.backbone_tp_size = static_cast<uint32_t>(opts.backbone_tp);
     tp_cfg.max_batch_rows = plan.exec_config.max_batch_rows;
     tp_cfg.max_scheduled_requests = plan.exec_config.max_scheduled_requests;
     tp_cfg.max_scheduled_output_rows = plan.exec_config.max_scheduled_output_rows;
@@ -1005,7 +987,7 @@ int run_quality(int argc, char** argv) {
     }
     auto tp_memory = std::make_unique<shelf::gpu::GpuMemoryManager>(memory_result.release());
     tp_cfg.memory = tp_memory.get();
-    tp_cfg.working_set_reserve_bytes = 1ull * 1024ull * 1024ull * 1024ull;
+    tp_cfg.working_set_reserve_bytes = 0u;
     shelf::Status sel = shelf::models::select_tp_rank_model(tp_cfg);
     if (!sel.ok()) {
         fprintf(stderr, "tensor parallel rank model: %s\n", sel.message().c_str());
@@ -1020,7 +1002,7 @@ int run_quality(int argc, char** argv) {
     auto tp_coord = coord_result.release();
     fprintf(stderr, "quality tp coordinator: ranks=%d transport=%s\n",
             tp_coord->tp_size(), tp_coord->transport_name());
-    const auto tc = *shelf::models::rank_hybrid_config(tp_coord->rank(0).rank_model());
+    const auto tc = *shelf::models::rank_runtime_info(tp_coord->rank(0).rank_model());
 
     const int rc = run_quality_with_runtime(
         opts, plan, tc,

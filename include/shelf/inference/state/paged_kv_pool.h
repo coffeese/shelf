@@ -23,6 +23,7 @@ enum class KVReclaimTarget : uint8_t {
     Any = 0,
     Vram = 1,
     Host = 2,
+    Sink = 3,
 };
 
 uint32_t kv_vram_tokens_override() noexcept;
@@ -200,6 +201,11 @@ class PagedKVPool {
 
     // Sink 対象ページへ FP16 Sink スロットを割り当てる（既存割り当てがあれば維持）
     Status ensure_sink_page(PageId page, hipStream_t stream);
+    std::size_t sink_plane_bytes() const noexcept;
+    Status save_sink(std::span<const PageId> pages, std::span<uint8_t> k,
+                     std::span<uint8_t> v, hipStream_t stream) const;
+    Status load_sink(std::span<const PageId> pages, std::span<const uint8_t> k,
+                     std::span<const uint8_t> v, hipStream_t stream) const;
     // 解放後に再利用されたページのデバイス側 sink_id が古いままなら 0xFFFFFFFF へクリアする
     Status clear_sink_device_if_dirty(PageId page, hipStream_t stream);
     uint32_t page_sink_slot(PageId page) const noexcept {
@@ -273,6 +279,7 @@ class PagedKVPool {
     const gpu::Tensor& v_sink_pool() const noexcept { return v_sink_pool_; }
     const gpu::Tensor& d_page_sink_id() const noexcept { return d_page_sink_id_; }
     uint32_t sink_slots() const noexcept { return sink_slots_; }
+    uint32_t num_free_sink_slots() const noexcept { return static_cast<uint32_t>(sink_free_list_.size()); }
     uint32_t sink_slot_tokens() const noexcept { return sink_slot_tokens_; }
     KVCacheDType dtype() const noexcept { return dtype_; }
     RotG4KVCacheFormat rotg4_format() const noexcept { return rotg4_format_; }
@@ -484,8 +491,8 @@ inline PagedKVPoolRotG4View make_paged_kv_rotg4_view(const PagedKVPool& pool) {
     v.kv_heads = pool.kv_heads();
     v.head_dim = pool.head_dim();
     v.format = pool.rotg4_format();
-    v.k_slot_bytes = ::shelf::kernel::rotg4_k_slot_bytes(v.format);
-    v.v_slot_bytes = ::shelf::kernel::rotg4_v_slot_bytes(v.format);
+    v.k_slot_bytes = ::shelf::kernel::rotg4_k_slot_bytes(v.format, v.head_dim);
+    v.v_slot_bytes = ::shelf::kernel::rotg4_v_slot_bytes(v.format, v.head_dim);
     v.k_bytes_per_token = v.kv_heads * v.k_slot_bytes;
     v.v_bytes_per_token = v.kv_heads * v.v_slot_bytes;
     v.k_bytes_per_page = v.page_tokens * v.k_bytes_per_token;

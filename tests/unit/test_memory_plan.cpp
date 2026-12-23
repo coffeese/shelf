@@ -1,3 +1,4 @@
+#include <shelf/core/memory/auto_arena_budget.h>
 #include <shelf/runtime/memory_plan.h>
 #include <shelf/runtime/tp/tensor_parallel.h>
 
@@ -41,9 +42,6 @@ int main() {
           "single has no safety margin");
     check(rt::topology_safety_margin(rt::MemoryTopology::TensorParallel) == 0u,
           "tp has no safety margin");
-    check(rt::topology_safety_margin(rt::MemoryTopology::PipelineParallel) ==
-              2ull * 1024ull * 1024ull * 1024ull,
-          "pp keeps the 2 GiB safety margin");
 
     // M1: already allocated bytes live in arena_used and are not added again.
     {
@@ -206,7 +204,7 @@ int main() {
               "an unservable context is rejected");
     }
 
-    // M11: the same geometry under each topology differs only by the policy above.
+    // M11: Single and TP share the same policy when no explicit reserve is set.
     {
         auto in = base_inputs();
         in.arena_capacity = 6ull * 1024ull * 1024ull * 1024ull;
@@ -214,14 +212,10 @@ int main() {
         in.explicit_workspace_reserve = 0u;
         auto single = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
         auto tp = rt::plan_memory_budget(in, rt::MemoryTopology::TensorParallel);
-        auto pp = rt::plan_memory_budget(in, rt::MemoryTopology::PipelineParallel);
-        check(single.ok() && tp.ok() && pp.ok(), "all topologies plan the sample budget");
-        if (single.ok() && tp.ok() && pp.ok()) {
+        check(single.ok() && tp.ok(), "single and tp plan the sample budget");
+        if (single.ok() && tp.ok()) {
             check(single.value().kv_budget_bytes == tp.value().kv_budget_bytes,
                   "single and tp agree when no explicit reserve is set");
-            check(pp.value().future_reserve_bytes ==
-                      single.value().future_reserve_bytes + 2ull * 1024ull * 1024ull * 1024ull,
-                  "pp adds only its safety margin");
         }
     }
 
@@ -275,9 +269,8 @@ int main() {
         }
     }
 
-    // Legacy parity: reproduce the three old arithmetic paths inline and require the shared
-    // planner to produce the same pages/tokens. These are the exact formulas the Single, TP
-    // and PP launch paths used before the shared planner.
+    // Legacy parity: reproduce the old arithmetic paths inline and require the shared
+    // planner to produce the same pages/tokens.
     {
         struct LegacyCase {
             const char* name;
@@ -345,31 +338,6 @@ int main() {
         check(!rt::topology_capacity(members, 3u, 0u).ok(), "zero page tokens is rejected");
     }
 
-    // M12c: an inherited page count must fit the later member's own free budget, but the
-    // planning safety margin does not veto it.
-    {
-        const std::uint32_t pages = 4u;
-        const std::uint32_t page_tokens = 16u;
-        const std::uint32_t layers = 2u;
-        const std::uint32_t heads = 2u;
-        const std::uint32_t head_dim = 16u;
-        const std::size_t page = st::PagedKVPool::page_bytes(
-            page_tokens, layers, heads, head_dim, shelf::kernel::KVCacheDType::BF16);
-        const std::size_t exact = page * pages;
-        check(rt::check_inherited_pages(exact, pages, page_tokens, layers, heads, head_dim,
-                                        shelf::kernel::KVCacheDType::BF16, {})
-                  .ok(),
-              "an inherited count that fits exactly is accepted");
-        check(!rt::check_inherited_pages(exact - 1u, pages, page_tokens, layers, heads,
-                                         head_dim, shelf::kernel::KVCacheDType::BF16, {})
-                   .ok(),
-              "an inherited count one byte short is rejected");
-        check(!rt::check_inherited_pages(exact, pages, 0u, layers, heads, head_dim,
-                                         shelf::kernel::KVCacheDType::BF16, {})
-                   .ok(),
-              "zero page geometry is rejected");
-    }
-
     // M15: the itemized reserve adds up to the reserve the KV budget was taken from, and the
     // prefix split is a slice of the prefix term, not an extra one.
     {
@@ -381,7 +349,7 @@ int main() {
         in.spec_bytes = 300u;
         in.transport_bytes = 200u;
         in.optional_reserve_bytes = 100u;
-        auto decision = rt::plan_memory_budget(in, rt::MemoryTopology::PipelineParallel);
+        auto decision = rt::plan_memory_budget(in, rt::MemoryTopology::Single);
         check(decision.ok(), "itemized reserve plans");
         if (decision.ok()) {
             const auto& d = decision.value();
@@ -392,8 +360,6 @@ int main() {
             check(d.reserve.prefix_capture == 400u, "the capture split is kept");
             check(d.reserve.draft_runtime == 500u, "the draft runtime is its own term");
             check(d.reserve.spec == 300u, "the spec buffers are their own term");
-            check(d.reserve.safety == 2ull * 1024ull * 1024ull * 1024ull,
-                  "the topology safety margin is itemized");
             check(d.kv_budget_bytes == d.future_reserve_bytes + d.kv_budget_bytes -
                       d.future_reserve_bytes,
                   "the KV budget stays free minus the reserve");
@@ -473,10 +439,11 @@ int main() {
     }
 
     {
-        rt::TopologyCapacityMember stage[] = {{9, 32, 4096}, {8, 28, 1024}};
-        auto capacity = rt::topology_capacity(stage, 2, 4);
+        rt::TopologyCapacityMember ranks[] = {{9, 32, 4096}, {8, 28, 1024}};
+        auto capacity = rt::topology_capacity(ranks, 2, 4);
         check(capacity.ok() && capacity.value().physical_pages == 8 &&
-              capacity.value().kv_budget_bytes == 1024, "pipeline stage inherits the limiting rank capacity");
+              capacity.value().kv_budget_bytes == 1024,
+              "topology inherits the limiting rank capacity");
     }
 
     // M19: one report type for Single and TP. The TP rank plan is the same contract, and a
@@ -531,34 +498,19 @@ int main() {
         check(rt::auto_arena_p2p_margin_bytes(single) == 0u,
               "single GPU auto arena has zero P2P margin");
 
-        rt::AutoArenaP2pInputs ep2 = single;
-        ep2.ep_size = 2u;
-        ep2.max_output_rows = 192u;
+        rt::AutoArenaP2pInputs tp2_small = single;
+        tp2_small.tp_size = 2u;
+        tp2_small.max_output_rows = 192u;
         const std::size_t inbox_192 = 192ull * 248320ull * sizeof(float) + (1u << 20) + 2u * sizeof(void*);
-        check(rt::auto_arena_p2p_margin_bytes(ep2) == 2ull * 1ull * inbox_192,
-              "EP=2 reserves double-buffered inbox for 1 peer");
+        check(rt::auto_arena_p2p_margin_bytes(tp2_small) == 2ull * 1ull * inbox_192,
+              "TP=2 reserves double-buffered inbox for 1 peer");
 
-        ep2.backbone_tp_size = 2u;
-        check(rt::auto_arena_p2p_margin_bytes(ep2) == 2ull * inbox_192,
-              "overlapping EP and backbone group shares one inbox");
+        rt::AutoArenaP2pInputs tp4_small = single;
+        tp4_small.tp_size = 4u;
+        tp4_small.max_output_rows = 192u;
+        check(rt::auto_arena_p2p_margin_bytes(tp4_small) == 2ull * 3ull * inbox_192,
+              "TP=4 reserves double-buffered inbox for 3 peers");
 
-        rt::AutoArenaP2pInputs ep4 = single;
-        ep4.ep_size = 4u;
-        ep4.max_output_rows = 192u;
-        check(rt::auto_arena_p2p_margin_bytes(ep4) == 2ull * 3ull * inbox_192,
-              "EP=4 reserves double-buffered inbox for 3 peers");
-
-        rt::AutoArenaP2pInputs ep4_btp2 = ep4;
-        ep4_btp2.backbone_tp_size = 2u;
-        check(rt::auto_arena_p2p_margin_bytes(ep4_btp2) == 2ull * 4ull * inbox_192,
-              "EP=4 + btp=2 reserves double-buffered inbox for TP and EP peers");
-
-        rt::AutoArenaP2pInputs tp2_ep2 = single;
-        tp2_ep2.tp_size = 2u;
-        tp2_ep2.ep_size = 2u;
-        tp2_ep2.max_output_rows = 192u;
-        check(rt::auto_arena_p2p_margin_bytes(tp2_ep2) == 2ull * 2ull * inbox_192,
-              "TP=2 x EP=2 reserves double-buffered inbox for 2 peer groups");
     }
 
     {
@@ -589,17 +541,56 @@ int main() {
                   auto_ok.value().usable_tokens < tight.requested_context_tokens,
               "auto shrink plan succeeds and reports actual usable tokens");
         tight.use_topology_safety_margin = false;
-        for (auto topology : {rt::MemoryTopology::PipelineParallel, rt::MemoryTopology::TensorParallel}) {
-            tight.explicit_pages = 100000u;
-            auto budget = rt::plan_memory_budget(tight, topology);
-            check(budget.ok() && auto_ok.ok() &&
-                  budget.value().physical_pages == auto_ok.value().physical_pages,
-                  "auto respects a smaller local budget than the downstream stage");
-            tight.explicit_pages = 3u;
-            budget = rt::plan_memory_budget(tight, topology);
-            check(budget.ok() && budget.value().usable_tokens == 8u,
-                  "auto cannot exceed the downstream stage page limit");
-        }
+        tight.explicit_pages = 100000u;
+        auto budget = rt::plan_memory_budget(tight, rt::MemoryTopology::TensorParallel);
+        check(budget.ok() && auto_ok.ok() &&
+              budget.value().physical_pages == auto_ok.value().physical_pages,
+              "auto respects the tensor-parallel budget");
+        tight.explicit_pages = 3u;
+        budget = rt::plan_memory_budget(tight, rt::MemoryTopology::TensorParallel);
+        check(budget.ok() && budget.value().usable_tokens == 8u,
+              "auto cannot exceed the explicit page limit");
+    }
+
+    {
+        namespace gpu = shelf::gpu;
+        constexpr std::size_t kFree32 = 34134253568ull;
+        constexpr std::size_t kFree16 = 16965120000ull;
+        constexpr std::size_t kExtraP2P = 128ull * 1024ull * 1024ull;
+
+        check(gpu::kAutoArenaMarginBytes >=
+                  gpu::kAutoArenaBaseMarginBytes + gpu::kAutoArenaRuntimeHeadroomBytes,
+              "auto arena margin includes base and runtime headroom");
+        check(gpu::kAutoArenaMarginBytes == 1152ull * 1024ull * 1024ull,
+              "auto arena margin matches the documented 1.125 GiB");
+
+        auto cap32 = gpu::compute_auto_arena_capacity(kFree32);
+        check(cap32.ok() && cap32.value() == kFree32 - gpu::kAutoArenaMarginBytes &&
+                  kFree32 - cap32.value() == gpu::kAutoArenaMarginBytes,
+              "auto arena on 32 GiB GPU reserves full non-arena headroom");
+
+        auto cap16 = gpu::compute_auto_arena_capacity(kFree16);
+        check(cap16.ok() && cap16.value() == kFree16 - gpu::kAutoArenaMarginBytes,
+              "auto arena on 16 GiB GPU reserves full non-arena headroom");
+
+        auto cap_p2p = gpu::compute_auto_arena_capacity(kFree32, kExtraP2P);
+        check(cap_p2p.ok() &&
+                  cap_p2p.value() == kFree32 - gpu::kAutoArenaMarginBytes - kExtraP2P,
+              "auto arena adds extra P2P margin on top of default headroom");
+
+        auto cap_zero = gpu::compute_auto_arena_capacity(0u);
+        check(!cap_zero.ok(), "auto arena rejects zero free VRAM");
+
+        auto cap_small = gpu::compute_auto_arena_capacity(512ull * 1024ull * 1024ull);
+        check(cap_small.ok() && cap_small.value() == 256ull * 1024ull * 1024ull,
+              "auto arena falls back to half VRAM when below default margin");
+
+        auto cap_p2p_oom = gpu::compute_auto_arena_capacity(gpu::kAutoArenaMarginBytes, kExtraP2P);
+        check(!cap_p2p_oom.ok(), "auto arena rejects P2P margin exceeding free VRAM");
+
+        auto cap_overflow = gpu::compute_auto_arena_capacity(
+            kFree32, static_cast<std::size_t>(-1));
+        check(!cap_overflow.ok(), "auto arena guards margin addition overflow");
     }
 
     std::printf("test_memory_plan: %s\n", g_failed == 0 ? "PASS" : "FAIL");

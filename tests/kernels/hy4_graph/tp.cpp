@@ -10,7 +10,7 @@ void compare_tp(const Path &body, const Path &engram, const Path &draft) {
     std::vector<int> ref_gen_nodraft, ref_gen_draft;
     std::vector<std::vector<int>> ref_batch_nodraft, ref_batch_draft;
     {
-        Checkpoint ref_model(body, engram, draft, Owners{}, 1, 1);
+        Checkpoint ref_model(body, engram, draft, Owners{}, 1);
         share_tp_weights(ref_model);
         Residency ref_gpu(ref_model, 2080);
         auto st = ref_gpu.reserve();
@@ -29,15 +29,14 @@ void compare_tp(const Path &body, const Path &engram, const Path &draft) {
         ref_gpu.shutdown();
     }
     const char *filter = std::getenv("SHELF_HY4_TP_FILTER");
-    for (auto [ep, tp] : {std::pair{4, 1}, std::pair{2, 2}, std::pair{1, 4}}) {
-        if (filter && std::string_view(filter) != (std::to_string(ep) + "," + std::to_string(tp)))
+    for (int tp : {2, 4}) {
+        if (filter && std::string_view(filter) != std::to_string(tp))
             continue;
-        Owners owners = make_tp_owners(tp == 4 ? 4 : ep);
-        Checkpoint model(body, engram, draft, owners, ep, tp);
+        Owners owners = make_tp_owners(tp == 4 ? 4 : 1);
+        Checkpoint model(body, engram, draft, owners, tp);
         share_tp_weights(model);
         check_prefill_workspace(model);
         if (tp == 1) {
-            setenv("SHELF_HY4_EP_TRANSPORT", "push", 1);
             model.has_draft = true;
             Residency gpu(model, 2080);
             reserve_logical(gpu);
@@ -45,16 +44,16 @@ void compare_tp(const Path &body, const Path &engram, const Path &draft) {
             double rel = 0.0;
             double l2 = logits_l2(logits, ref_logits20, &rel);
             int r_arg = argmax_of(ref_logits20), t_arg = argmax_of(logits);
-            printf("ep=%d tp=%d transport=push prefill20_l2=%.6f rel=%.6e ref_arg=%d(%.4f) tp_arg=%d(%.4f)\n",
-                   ep, tp, l2, rel, r_arg, ref_logits20[r_arg], t_arg, logits[t_arg]);
+            printf("tp=%d transport=push prefill20_l2=%.6f rel=%.6e ref_arg=%d(%.4f) tp_arg=%d(%.4f)\n",
+                   tp, l2, rel, r_arg, ref_logits20[r_arg], t_arg, logits[t_arg]);
             fflush(stdout);
             gpu.shutdown();
         }
         if (tp > 1) {
             std::vector<float> push_logits;
             std::vector<int> tp_gen_nodraft, tp_gen_draft;
-            for (const char *transport : {"push", "peer", "host"}) {
-                setenv("SHELF_HY4_EP_TRANSPORT", transport, 1);
+            {
+                const char *transport = "push";
                 model.has_draft = true;
                 Residency gpu(model, 2080);
                 reserve_logical(gpu);
@@ -62,8 +61,8 @@ void compare_tp(const Path &body, const Path &engram, const Path &draft) {
                 double rel = 0.0;
                 double l2 = logits_l2(logits, ref_logits20, &rel);
                 int r_arg = argmax_of(ref_logits20), t_arg = argmax_of(logits);
-                printf("ep=%d tp=%d transport=%s prefill20_l2=%.6f rel=%.6e ref_arg=%d(%.4f) tp_arg=%d(%.4f) s0=%.3f/%.3f\n",
-                       ep, tp, transport, l2, rel, r_arg, ref_logits20[r_arg], t_arg, logits[t_arg],
+                printf("tp=%d transport=%s prefill20_l2=%.6f rel=%.6e ref_arg=%d(%.4f) tp_arg=%d(%.4f) s0=%.3f/%.3f\n",
+                       tp, transport, l2, rel, r_arg, ref_logits20[r_arg], t_arg, logits[t_arg],
                        ref_logits20[0], logits[0]);
                 fflush(stdout);
                 if (!std::all_of(logits.begin(), logits.end(), [](float v) { return std::isfinite(v); }) || rel > 0.35)
@@ -74,13 +73,9 @@ void compare_tp(const Path &body, const Path &engram, const Path &draft) {
                     throw std::runtime_error("TP transport 間で logits が異なります");
                 for (bool speculate : {false, true}) {
                     model.has_draft = speculate;
-                    for (bool graphs : {false, true}) {
-                        setenv("SHELF_HY4_GRAPH", graphs ? "1" : "0", 1);
-                        setenv("SHELF_HY4_DRAFT_GRAPH", graphs ? "1" : "0", 1);
+                    {
                         auto &expected = speculate ? tp_gen_draft : tp_gen_nodraft;
-                        const bool repeat = !graphs && (std::string_view(transport) == "push" ||
-                                                       (tp == 4 && std::string_view(transport) == "peer"));
-                        const int runs = repeat ? 5 : 1;
+                        constexpr int runs = 5;
                         for (int i = 0; i < runs; ++i) {
                             auto ids = generate(gpu, prompt20, 4, 20, 0.f, 0, {});
                             if (ids.empty())
@@ -90,25 +85,21 @@ void compare_tp(const Path &body, const Path &engram, const Path &draft) {
                             else if (ids != expected)
                                 throw std::runtime_error("TP generate の生成 ID が一致しません");
                         }
-                        if (repeat) {
-                            printf("ep=%d tp=%d transport=%s draft=%d deterministic=%d/%d ids=",
-                                   ep, tp, transport, speculate, runs, runs);
-                            for (size_t i = 0; i < expected.size(); ++i)
-                                printf("%s%d", i ? "," : "", expected[i]);
-                            printf("\n");
+                        printf("tp=%d transport=%s draft=%d deterministic=%d/%d ids=",
+                               tp, transport, speculate, runs, runs);
+                        for (size_t i = 0; i < expected.size(); ++i)
+                            printf("%s%d", i ? "," : "", expected[i]);
+                        printf("\n");
+                        const auto &ref_bp = speculate ? ref_batch_draft : ref_batch_nodraft;
+                        int bp_matches = 0;
+                        for (size_t bi = 0; bi < batch_prompts.size(); ++bi) {
+                            auto bids = generate(gpu, batch_prompts[bi], 4, 20, 0.f, 0, {});
+                            if (bids == ref_bp[bi])
+                                ++bp_matches;
                         }
-                        if (!graphs && std::string_view(transport) == "push") {
-                            const auto &ref_bp = speculate ? ref_batch_draft : ref_batch_nodraft;
-                            int bp_matches = 0;
-                            for (size_t bi = 0; bi < batch_prompts.size(); ++bi) {
-                                auto bids = generate(gpu, batch_prompts[bi], 4, 20, 0.f, 0, {});
-                                if (bids == ref_bp[bi])
-                                    ++bp_matches;
-                            }
-                            printf("ep=%d tp=%d draft=%d short_prompt_ref_match=%d/%zu\n", ep, tp, speculate, bp_matches,
-                                   batch_prompts.size());
-                            fflush(stdout);
-                        }
+                        printf("tp=%d draft=%d short_prompt_ref_match=%d/%zu\n", tp, speculate, bp_matches,
+                               batch_prompts.size());
+                        fflush(stdout);
                     }
                 }
                 if (std::string_view(transport) == "push") {
@@ -118,7 +109,6 @@ void compare_tp(const Path &body, const Path &engram, const Path &draft) {
                 gpu.shutdown();
             }
             if (tp == 4) {
-                setenv("SHELF_HY4_EP_TRANSPORT", "push", 1);
                 model.has_draft = true;
                 Residency gpu(model, 2080);
                 reserve_logical(gpu);
@@ -133,12 +123,11 @@ void compare_tp(const Path &body, const Path &engram, const Path &draft) {
                 double l2 = logits_l2(l_big, l_chunk, &rel);
                 if (argmax_of(l_big) != argmax_of(l_chunk))
                     throw std::runtime_error("TP=4 1536 token prefill の argmax が分割時と一致しません");
-                printf("ep=%d tp=%d chunk1536_vs_512_l2=%.6f rel=%.6e argmax=match\n", ep, tp, l2, rel);
+                printf("tp=%d chunk1536_vs_512_l2=%.6f rel=%.6e argmax=match\n", tp, l2, rel);
                 gpu.shutdown();
             }
         }
         for (auto [speculate, slots] : {std::pair{false, 16}, std::pair{true, 16}, std::pair{true, 4}}) {
-            setenv("SHELF_HY4_EP_TRANSPORT", "push", 1);
             setenv("SHELF_HY4_BATCH_DFLY", speculate ? "1" : "0", 1);
             model.has_draft = true;
             Residency gpu(model, 64, slots);
@@ -154,19 +143,17 @@ void compare_tp(const Path &body, const Path &engram, const Path &draft) {
                 std::vector<std::vector<int>> inputs;
                 for (int i = 0; i < batch; ++i)
                     inputs.push_back(batch_prompts[i % batch_prompts.size()]);
-                for (bool graph : {false, true}) {
-                    setenv("SHELF_HY4_GRAPH", graph ? "1" : "0", 1);
-                    setenv("SHELF_HY4_DRAFT_GRAPH", graph ? "1" : "0", 1);
+                {
                     auto target_before = gpu.target_replays, draft_before = gpu.draft_replays;
                     auto results = generate_batch(gpu, inputs, std::vector<int>(batch, 4), {});
                     for (int i = 0; i < batch; ++i)
                         if (results.at(i) != baseline[i % batch_prompts.size()])
                             throw std::runtime_error("TP バッチ生成が単独実行と異なります");
-                    bool active = graph && graph_topology(ep, tp, gpu.push, gpu.graph_room, gpu.peer);
+                    bool active = graph_topology(tp, gpu.push, gpu.graph_room, gpu.peer);
                     if ((gpu.target_replays > target_before) != active ||
                         (gpu.draft_replays > draft_before) != (active && speculate))
                         throw std::runtime_error("TP バッチ Graph の起動条件が異なります");
-                    printf("ep=%d tp=%d draft=%d graph=%d batch=%d greedy=%d/%d\n", ep, tp, speculate, graph, batch,
+                    printf("tp=%d draft=%d batch=%d greedy=%d/%d\n", tp, speculate, batch,
                            batch, batch);
                     fflush(stdout);
                 }
@@ -204,7 +191,7 @@ void compare_tp(const Path &body, const Path &engram, const Path &draft) {
                 for (int id : {0, 2, 3, 4})
                     if (streamed[id] != baseline[id % 4])
                         throw std::runtime_error("TP スロット再利用後の生成 ID が異なります");
-                printf("ep=%d tp=%d session=pass draft_rounds=%zu\n", ep, tp, session.draft_rounds());
+                printf("tp=%d session=pass draft_rounds=%zu\n", tp, session.draft_rounds());
             }
             gpu.shutdown();
         }
@@ -219,18 +206,15 @@ void compare_tp(const Path &body, const Path &engram, const Path &draft) {
                 for (size_t i = 0; i < input.size(); ++i)
                     input[i] = 100 + int(i % 7);
             std::vector<std::vector<int>> expected;
-            for (bool graph : {false, true}) {
-                setenv("SHELF_HY4_GRAPH", graph ? "1" : "0", 1);
-                setenv("SHELF_HY4_DRAFT_GRAPH", graph ? "1" : "0", 1);
-                if (!graph)
-                    for (auto &input : inputs)
-                        expected.push_back(generate_batch(gpu, {input}, {6}, options).front());
+            for (auto &input : inputs)
+                expected.push_back(generate_batch(gpu, {input}, {6}, options).front());
+            for (bool mixed_k : {true, false}) {
                 auto target_before = gpu.target_replays, draft_before = gpu.draft_replays;
                 std::vector<std::vector<int>> generated(2);
                 Hy4BatchSession session(gpu, [&](int id, int token) { generated[id].push_back(token); },
                                          [](int, const auto &, const char *) {});
                 for (int i = 0; i < 2; ++i) {
-                    options.draft_tokens = graph ? default_draft_tokens : (i == 0 ? 2 : 5);
+                    options.draft_tokens = mixed_k ? (i == 0 ? 2 : 5) : default_draft_tokens;
                     session.admit({i, inputs[i], 6, options});
                 }
                 session.set_prefill_decode_interval(0);
@@ -238,15 +222,15 @@ void compare_tp(const Path &body, const Path &engram, const Path &draft) {
                     session.step();
                 if (generated != expected) {
                     for (size_t i = 0; i < 2; ++i) {
-                        fprintf(stderr, "graph=%d slot=%zu expected:", int(graph), i);
+                        fprintf(stderr, "mixed_k=%d slot=%zu expected:", int(mixed_k), i);
                         for (int id : expected[i]) fprintf(stderr, " %d", id);
-                        fprintf(stderr, "\ngraph=%d slot=%zu generated:", int(graph), i);
+                        fprintf(stderr, "\nmixed_k=%d slot=%zu generated:", int(mixed_k), i);
                         for (int id : generated[i]) fprintf(stderr, " %d", id);
                         fprintf(stderr, "\n");
                     }
                     throw std::runtime_error("TP 位置 2047・2053 混在時の生成 ID が異なります");
                 }
-                if (graph && (gpu.target_replays == target_before || gpu.draft_replays == draft_before))
+                if (!mixed_k && (gpu.target_replays == target_before || gpu.draft_replays == draft_before))
                     throw std::runtime_error("TP 疎な attention でバッチ Graph が起動しませんでした");
             }
             auto free_pages = gpu.kv_free_pages;
@@ -257,7 +241,7 @@ void compare_tp(const Path &body, const Path &engram, const Path &draft) {
                 if (free_pages[i] != int32_t(i) || gpu.kv_page_refs[i] != 0)
                     throw std::runtime_error("TP セッションの終了後に KV ページの所有状態が一致しません");
             gpu.shutdown();
-            printf("ep=%d tp=%d sparse_2047_2053=pass ids0=", ep, tp);
+            printf("tp=%d sparse_2047_2053=pass ids0=", tp);
             for (size_t i = 0; i < expected[0].size(); ++i)
                 printf("%s%d", i ? "," : "", expected[0][i]);
             printf(" ids1=");

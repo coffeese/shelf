@@ -1,9 +1,15 @@
-#include <shelf/kernels/optimized/gdn/recurrence.h>
+#include <shelf/kernels/arch/gdn/recurrence.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
-#include <shelf/runtime/state_types.h>
+#include <shelf/inference/state/paged_types.h>
+#include <shelf/inference/state/paged_kv_pool.h>
+#include <shelf/inference/state/sequence_slot_pool.h>
+#include <shelf/kernels/types/gdn_state.h>
+#include <shelf/inference/state/gdn_state_pool.h>
+#include <shelf/inference/state/paged_sequence_state.h>
+#include <shelf/kernels/kv_types.h>
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/types.h>
-#include <shelf/runtime/program/device_program.h>
+#include <shelf/runtime/execution/dispatch_view.h>
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 
@@ -441,7 +447,6 @@ bool row_sweep(hipStream_t stream) {
             a.recurrent_history = mode == RowMode::history ? static_cast<shelf::state::GdnStateScalar*>(e.hist) : nullptr;
             a.capture_rows = mode == RowMode::history ? e.rows : 0;
             a.skip_state_store = mode == RowMode::serial_compact || mode == RowMode::chunk_compact;
-            if (setenv("SHELF_GDN_VERIFY_CHUNKED", mode == RowMode::chunk_compact ? "1" : "0", 1)) return false;
             auto launch = [&](hipStream_t s) {
                 if (mode == RowMode::decode) return launch_gdn_recurrence_f32_wmma(a, s);
                 if (mode == RowMode::single_row) return launch_gdn_recurrence_f32_wmma_single_row_experimental(a, s);

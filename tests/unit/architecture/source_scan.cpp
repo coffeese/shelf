@@ -243,8 +243,6 @@ void check_family_definition_only(const fs::path& root) {
     };
     for (const auto& dir : {root / "include/shelf/models/qwen35",
                             root / "src/shelf/models/qwen35",
-                            root / "include/shelf/models/qwen35/moe",
-                            root / "src/shelf/models/qwen35/moe",
                             root / "include/shelf/models/qwen4",
                             root / "src/shelf/models/qwen4"}) {
         for (const auto& file : scan(dir)) {
@@ -264,14 +262,14 @@ void check_compute_app_boundaries(const fs::path& root) {
         "shelf/models/qwen35", "shelf/models/qwen4", "shelf/models/plamo3",
         "shelf/models/hunyuan_dense",
         "shelf/models/loaded_model.h",
-        "shelf/models/tp_rank_model.h", "shelf/models/pipeline_stage_model.h",
+        "shelf/models/tp_rank_model.h",
         "shelf/runtime/executor.h", "shelf/runtime/tp/tensor_parallel.h",
     };
     const std::vector<const char*> forbidden_code = {
         "qwen35::", "Qwen35", "qwen4::exp::", "Qwen4Exp", "plamo3::", "Plamo3",
         "hunyuan_dense::", "HunyuanDense",
         "runtime::Executor", "runtime::TpCoordinator",
-        "TpRankRuntime", "PipelineStageRuntime", "LoadedModel", "hipStream_t",
+        "TpRankRuntime", "LoadedModel", "hipStream_t",
         "hipMalloc", "hipMemcpy",
     };
     for (const auto& file : scan(root / "src/apps/compute")) {
@@ -371,47 +369,28 @@ void check_family_include_graph(const fs::path& root) {
     check_include_prefixes({root / "include/shelf/models/qwen4",
                             root / "src/shelf/models/qwen4"},
                            {"shelf/models/qwen35"});
-    // Shared backbone / hybrid / drafter / moe layers never include a concrete family.
-    check_include_prefixes({root / "include/shelf/models/common/qwen_backbone",
-                            root / "src/shelf/models/common/qwen_backbone",
-                            root / "include/shelf/models/common/qwen_hybrid",
-                            root / "src/shelf/models/common/qwen_hybrid",
-                            root / "include/shelf/models/common/moe",
-                            root / "src/shelf/models/common/moe",
-                            root / "include/shelf/models/common/drafter",
-                            root / "src/shelf/models/common/drafter"},
+    check_include_prefixes({root / "include/shelf/models/common/moe",
+                            root / "src/shelf/models/common/moe"},
                            {"shelf/models/qwen35", "shelf/models/qwen4",
                             "shelf/models/plamo3", "shelf/models/hunyuan_dense",
                             "shelf/models/inkling2"});
-    // The neutral runtime / inference / common-model layers must not include a concrete
-    // family header. They are what every family links; an include edge back to qwen35,
-    // qwen4 or the shared backbone would recreate the dependency Gate 6/7 removed.
     check_include_prefixes({root / "include/shelf/runtime", root / "src/shelf/runtime",
                             root / "include/shelf/inference", root / "src/shelf/inference"},
                            {"shelf/models/qwen35", "shelf/models/qwen4",
                             "shelf/models/common/qwen_backbone",
+                            "shelf/models/common/qwen_hybrid",
                             "shelf/models/plamo3", "shelf/models/hunyuan_dense",
                             "shelf/models/inkling2", "shelf/models/loaded_model.h",
-                            "shelf/models/tp_rank_model.h",
-                            "shelf/models/pipeline_stage_model.h"});
-    // The engine orchestrates models through the connection layer, so it may use
-    // loaded_model / tp_rank_model / pipeline_stage_model, but never a family header.
+                            "shelf/models/tp_rank_model.h"});
     check_include_prefixes({root / "include/shelf/engine", root / "src/shelf/engine"},
                            {"shelf/models/qwen35", "shelf/models/qwen4",
                             "shelf/models/common/qwen_backbone",
+                            "shelf/models/common/qwen_hybrid",
                             "shelf/models/plamo3", "shelf/models/hunyuan_dense",
                             "shelf/models/inkling2"});
-    // The shared model layer may include the backbone, but not a concrete family.
     check_include_prefixes({root / "include/shelf/models/common",
                             root / "src/shelf/models/common"},
                            {"shelf/models/qwen35", "shelf/models/qwen4",
-                            "shelf/models/plamo3", "shelf/models/hunyuan_dense",
-                            "shelf/models/inkling2"});
-    // The backbone is the lowest shared model layer: it includes no model layer at all.
-    check_include_prefixes({root / "include/shelf/models/common/qwen_backbone",
-                            root / "src/shelf/models/common/qwen_backbone"},
-                           {"shelf/models/qwen35", "shelf/models/qwen4",
-                            "shelf/models/common/qwen_hybrid",
                             "shelf/models/plamo3", "shelf/models/hunyuan_dense",
                             "shelf/models/inkling2"});
 
@@ -452,9 +431,7 @@ void check_family_include_graph(const fs::path& root) {
     }
 
     // The Qwen4 body weight / layer wiring stays independent of the FFN module.
-    for (const auto& file : {root / "include/shelf/models/qwen4/model/layer_lowering.h",
-                             root / "src/shelf/models/qwen4/model/layer_lowering.cpp",
-                             root / "include/shelf/models/qwen4/model/weights.h"}) {
+    for (const auto& file : {root / "include/shelf/models/qwen4/model/weights.h"}) {
         std::size_t occurrences = 0;
         for (const auto& header : included_paths(read_file(file))) {
             if (header.rfind("shelf/models/qwen4/moe", 0) == 0) ++occurrences;
@@ -465,6 +442,60 @@ void check_family_include_graph(const fs::path& root) {
             ++context.passed;
         }
     }
+    for (const auto& dir : {root / "include/shelf/components",
+                            root / "src/shelf/components"}) {
+        for (const auto& file : scan(dir)) {
+            for (const auto& header : included_paths(read_file(file))) {
+                const bool bad_runtime = header.rfind("shelf/runtime/", 0) == 0;
+                const bool bad_engine = header.rfind("shelf/engine/", 0) == 0;
+                const bool bad_models = header.rfind("shelf/models/", 0) == 0;
+                const bool bad_inference =
+                    header.rfind("shelf/inference/", 0) == 0 &&
+                    header != "shelf/inference/scheduling/sampling_params.h";
+                if (bad_runtime || bad_engine || bad_models || bad_inference) {
+                    fail(file.string() + " (components layer) includes forbidden " + header);
+                }
+            }
+            ++context.passed;
+        }
+    }
+    check_include_prefixes({root / "src/apps"},
+                           {"shelf/models/mistral5/state/",
+                            "shelf/models/mistral5/kernels/",
+                            "shelf/models/hy4_flash/state/",
+                            "shelf/models/hy4_flash/kernels/",
+                            "shelf/models/hy4_flash/exec/"});
+    check_include_prefixes({root / "include/shelf/models/mistral5/state"},
+                           {"shelf/models/mistral5/kernels/"});
+    check_include_prefixes({root / "include/shelf/models/hy4_flash/state"},
+                           {"shelf/models/hy4_flash/kernels/",
+                            "shelf/models/hy4_flash/exec/"});
+    check_include_prefixes({root / "src/shelf/models/hy4_flash/state"},
+                           {"shelf/models/hy4_flash/exec/"});
+    check_include_prefixes({root / "include/shelf/models/hy4_flash/kernels",
+                            root / "src/shelf/models/hy4_flash/kernels"},
+                           {"shelf/models/hy4_flash/exec/"});
+    check_include_prefixes({root / "include/shelf/kernels/optimized",
+                            root / "src/shelf/kernels/optimized",
+                            root / "include/shelf/kernels/fused",
+                            root / "src/shelf/kernels/fused"},
+                           {"shelf/kernels/arch/", "shelf/models/"});
+    check_include_prefixes({root / "include/shelf/kernels/types",
+                            root / "include/shelf/kernels/optimized",
+                            root / "src/shelf/kernels/optimized",
+                            root / "include/shelf/kernels/fused",
+                            root / "src/shelf/kernels/fused",
+                            root / "include/shelf/kernels/arch",
+                            root / "src/shelf/kernels/arch"},
+                           {"shelf/runtime/", "shelf/inference/", "shelf/engine/",
+                            "shelf/models/"});
+    check_include_prefixes({root / "include/shelf/kernels/types"},
+                           {"shelf/components/"});
+    check_include_prefixes({root / "include/shelf/components/gpu_mcu"},
+                           {"shelf/kernels/arch/"});
+    check_include_prefixes({root / "src/shelf/models/plamo3",
+                            root / "src/shelf/models/hunyuan_dense"},
+                           {"shelf/kernels/arch/"});
 }
 
 void check_removed_family_surfaces(const fs::path& root) {
@@ -473,10 +504,14 @@ void check_removed_family_surfaces(const fs::path& root) {
              root / "src/shelf/models/qwen4exp",
              root / "include/shelf/models/qwen4moe",
              root / "src/shelf/models/qwen4moe",
-             root / "include/shelf/models/qwen35moe",
-             root / "src/shelf/models/qwen35moe",
+             root / "include/shelf/models/qwen35/moe",
+             root / "src/shelf/models/qwen35/moe",
              root / "include/shelf/models/common/qwen4_hybrid",
-             root / "src/shelf/models/common/qwen4_hybrid"}) {
+             root / "src/shelf/models/common/qwen4_hybrid",
+             root / "include/shelf/models/common/qwen_backbone",
+             root / "src/shelf/models/common/qwen_backbone",
+             root / "include/shelf/models/common/qwen_hybrid",
+             root / "src/shelf/models/common/qwen_hybrid"}) {
         if (fs::exists(dir)) {
             fail(dir.string() + " is a removed family surface");
         } else {
@@ -484,10 +519,10 @@ void check_removed_family_surfaces(const fs::path& root) {
         }
     }
     const std::vector<const char*> forbidden = {
-        "shelf_qwen4_hybrid", "shelf_qwen4exp", "shelf_qwen4moe",
-        "shelf_qwen35moe",
-        "models/qwen4exp/", "models/qwen4moe/", "models/qwen35moe/",
-        "models/common/qwen4_hybrid/",
+        "shelf_qwen4_hybrid", "shelf_qwen4exp", "shelf_qwen4moe", "shelf_qwen35moe",
+        "shelf_qwen_backbone", "shelf_qwen_hybrid",
+        "models/qwen4exp/", "models/qwen4moe/", "models/qwen35moe/", "models/qwen35/moe/",
+        "models/common/qwen4_hybrid/", "models/common/qwen_backbone/", "models/common/qwen_hybrid/",
     };
     const std::vector<fs::path> dirs = {
         root / "cmake", root / "src/shelf", root / "include/shelf",
@@ -505,7 +540,7 @@ void check_removed_family_surfaces(const fs::path& root) {
     }
     // The checkpoint identity strings stay valid; only the internal names are removed.
     const std::string identity = read_file(root / "src/shelf/models/common/model_identity.cpp");
-    for (const char* needle : {"\"qwen4_exp\"", "\"qwen4_moe\"", "\"qwen3_5_moe\""}) {
+    for (const char* needle : {"\"qwen4_exp\"", "\"qwen4_moe\""}) {
         if (!contains(identity, needle)) {
             fail(std::string("identity allowlist lost ") + needle);
         } else {

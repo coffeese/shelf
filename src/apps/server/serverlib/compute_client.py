@@ -68,6 +68,15 @@ class ComputeUnavailableError(ComputeError):
     pass
 
 
+class ComputeFatalError(ComputeUnavailableError):
+    pass
+
+
+def is_fatal_compute_error(message: str) -> bool:
+    lowered = message.lower()
+    return "p2p team aborted" in lowered or "p2p barrier timed out" in lowered
+
+
 class ComputeInvalidArgument(ComputeError):
     """Raised when compute rejects the request before generation."""
 
@@ -93,11 +102,30 @@ class ComputeCapabilities:
     prefix_cache_host_bytes: Optional[int] = None
     max_seq_len: Optional[int] = None
     systemone: bool = False
+    vision_supported: bool = False
+    vision_gpu: bool = False
+    vision_payload_format: str = "none"
     clef_max_prompt_tokens: Optional[int] = None
     clef_max_questions: Optional[int] = None
     clef_max_options: Optional[int] = None
     clef_max_lex_tokens: Optional[int] = None
     batch_frames: bool = False
+    max_seq_len_auto: Optional[bool] = None
+    kv_cache_dtype: Optional[str] = None
+    mtp_kv_cache_dtype: Optional[str] = None
+    kv_cache_dtype_auto: Optional[bool] = None
+    kv_tier: Optional[bool] = None
+    mtp_enabled: Optional[bool] = None
+    mtp_auto: Optional[bool] = None
+    mtp_drafts: Optional[int] = None
+    mtp_c1_auto_drafts: Optional[int] = None
+    mtp_c1_dyn_k: Optional[bool] = None
+    spec_mode: Optional[str] = None
+    spec_drafts: Optional[int] = None
+    spec_adaptive: Optional[bool] = None
+    spec_verify_budget: Optional[int] = None
+    spec_budget_policy: Optional[str] = None
+    ngram_enabled: Optional[bool] = None
 
     @classmethod
     def from_pong(cls, pong: dict) -> "ComputeCapabilities":
@@ -109,6 +137,38 @@ class ComputeCapabilities:
         max_seq_len = _non_negative_int(caps.get("max_seq_len"))
         if max_seq_len == 0:
             max_seq_len = None
+        raw_max_seq_auto = caps.get("max_seq_len_auto")
+        max_seq_len_auto = raw_max_seq_auto if isinstance(raw_max_seq_auto, bool) else None
+        raw_kv_dtype = caps.get("kv_cache_dtype")
+        kv_cache_dtype = raw_kv_dtype if isinstance(raw_kv_dtype, str) and raw_kv_dtype else None
+        raw_mtp_kv = caps.get("mtp_kv_cache_dtype")
+        raw_kv_auto = caps.get("kv_cache_dtype_auto")
+        kv_cache_dtype_auto = raw_kv_auto if isinstance(raw_kv_auto, bool) else None
+        raw_kv_tier = caps.get("kv_tier")
+        kv_tier = raw_kv_tier if isinstance(raw_kv_tier, bool) else None
+        raw_mtp_enabled = caps.get("mtp_enabled")
+        if not isinstance(raw_mtp_enabled, bool) and isinstance(caps.get("mtp"), bool):
+            raw_mtp_enabled = caps.get("mtp")
+        mtp_enabled = raw_mtp_enabled if isinstance(raw_mtp_enabled, bool) else None
+        raw_mtp_auto = caps.get("mtp_auto")
+        mtp_auto = raw_mtp_auto if isinstance(raw_mtp_auto, bool) else None
+        mtp_drafts = _non_negative_int(caps.get("mtp_drafts"))
+        if mtp_drafts is None and mtp_enabled is True:
+            mtp_drafts = _non_negative_int(caps.get("max_mtp_drafts"))
+        mtp_c1_auto_drafts = _non_negative_int(caps.get("mtp_c1_auto_drafts"))
+        raw_c1_dyn_k = caps.get("mtp_c1_dyn_k")
+        mtp_c1_dyn_k = raw_c1_dyn_k if isinstance(raw_c1_dyn_k, bool) else None
+        raw_spec_mode = caps.get("spec_mode")
+        spec_mode = raw_spec_mode if isinstance(raw_spec_mode, str) and raw_spec_mode else None
+        if spec_mode is None and mtp_enabled is True:
+            spec_mode = "mtp"
+        spec_drafts = _non_negative_int(caps.get("spec_drafts"))
+        raw_spec_adaptive = caps.get("spec_adaptive")
+        spec_adaptive = raw_spec_adaptive if isinstance(raw_spec_adaptive, bool) else None
+        raw_ngram = caps.get("ngram_enabled")
+        ngram_enabled = raw_ngram if isinstance(raw_ngram, bool) else None
+        if ngram_enabled is None and "max_mtp_drafts" in caps and "mtp" in caps:
+            ngram_enabled = False
         raw_auto = caps.get("prefix_cache_checkpoints_auto")
         checkpoints_auto = raw_auto if isinstance(raw_auto, bool) else None
         raw_policy = caps.get("prefix_cache_policy")
@@ -124,7 +184,35 @@ class ComputeCapabilities:
             prefix_cache_policy=policy,
             prefix_cache_host_bytes=host_bytes,
             max_seq_len=max_seq_len,
+            max_seq_len_auto=max_seq_len_auto,
+            kv_cache_dtype=kv_cache_dtype,
+            mtp_kv_cache_dtype=raw_mtp_kv if isinstance(raw_mtp_kv, str) and raw_mtp_kv else None,
+            kv_cache_dtype_auto=kv_cache_dtype_auto,
+            kv_tier=kv_tier,
+            mtp_enabled=mtp_enabled,
+            mtp_auto=mtp_auto,
+            mtp_drafts=mtp_drafts,
+            mtp_c1_auto_drafts=mtp_c1_auto_drafts,
+            mtp_c1_dyn_k=mtp_c1_dyn_k,
+            spec_mode=spec_mode,
+            spec_drafts=spec_drafts,
+            spec_adaptive=spec_adaptive,
+            spec_verify_budget=_non_negative_int(caps.get("spec_verify_budget")),
+            spec_budget_policy=(caps.get("spec_budget_policy") if caps.get("spec_budget_policy")
+                                in ("auto", "concentrate", "balanced") else None),
+            ngram_enabled=ngram_enabled,
             systemone=caps.get("systemone") is True,
+            vision_supported=(
+                caps.get("vision_supported") is True
+                if "vision_supported" in caps
+                else caps.get("vision_gpu") is True
+            ),
+            vision_gpu=caps.get("vision_gpu") is True,
+            vision_payload_format=(
+                str(caps.get("vision_payload_format"))
+                if isinstance(caps.get("vision_payload_format"), str)
+                else ("SHLFMM02" if caps.get("vision_gpu") is True else "none")
+            ),
             clef_max_prompt_tokens=clef_prompt or None,
             clef_max_questions=clef_questions or None,
             clef_max_options=clef_options or None,
@@ -205,8 +293,6 @@ class AsyncComputeClient:
         pass_fds: tuple[int, ...] = (),
         log_prefix: str = "[compute] ",
     ):
-        self._token_trace_path = os.environ.get("SHELF_DFLASH2_TOKEN_TIMESTAMPS")
-        self._token_trace: dict[int, list[int]] = {}
         self._startup_timeout = startup_timeout
         self._argv = list(argv)
         self._env = dict(env) if env is not None else None
@@ -266,6 +352,12 @@ class AsyncComputeClient:
     def is_alive(self) -> bool:
         return self._reader_error is None and self._proc is not None and self._proc.returncode is None
 
+    @property
+    def fatal_error(self) -> Optional[ComputeError]:
+        if self._reader_error is not None and is_fatal_compute_error(str(self._reader_error)):
+            return self._reader_error
+        return None
+
     @staticmethod
     def _unpack_frame(decoded) -> list[dict]:
         if isinstance(decoded, dict):
@@ -283,16 +375,6 @@ class AsyncComputeClient:
 
     def _dispatch_event(self, event: dict) -> None:
         request_id = event.get("request_id")
-        if self._token_trace_path and request_id is not None:
-            if event.get("event") == "token":
-                self._token_trace.setdefault(int(request_id), []).append(time.monotonic_ns())
-            elif event.get("event") in ("done", "error"):
-                record = {"request_id": request_id,
-                          "timestamps_ns": self._token_trace.pop(int(request_id), []),
-                          "event": event.get("event")}
-                with open(self._token_trace_path, "a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(record) + "\n")
-
         if request_id is None:
             self._control.put_nowait(event)
         else:
@@ -305,13 +387,15 @@ class AsyncComputeClient:
         assert self._proc.stdout is not None
         stdout = self._proc.stdout
         burst = 0
+        fatal_seen = False
         try:
             while True:
                 line = await stdout.readline()
 
                 if not line:
-                    await self._broadcast_error(ComputeUnavailableError(
-                        f"compute process exited with code {self._proc.returncode}"))
+                    if not fatal_seen:
+                        await self._broadcast_error(ComputeUnavailableError(
+                            f"compute process exited with code {self._proc.returncode}"))
                     return
 
                 try:
@@ -323,6 +407,15 @@ class AsyncComputeClient:
 
                 events = self._unpack_frame(decoded)
                 for event in events:
+                    if fatal_seen:
+                        continue
+                    if event.get("event") == "error":
+                        error = self._error_from_event(event)
+                        if isinstance(error, ComputeFatalError):
+                            await self._broadcast_error(error, terminate=False)
+                            fatal_seen = True
+                            self._dispatch_event(event)
+                            continue
                     self._dispatch_event(event)
 
                 burst += len(events)
@@ -365,15 +458,18 @@ class AsyncComputeClient:
             self._log.write(f"{self._log_prefix}stderr reader failed: {exc}\n")
             self._log.flush()
 
-    async def _broadcast_error(self, exc: ComputeError) -> None:
+    async def _broadcast_error(self, exc: ComputeError, *, terminate: bool = True) -> None:
         async with self._state_changed:
+            if self._reader_error is not None:
+                self._state_changed.notify_all()
+                return
             self._reader_error = exc
             self._state_changed.notify_all()
             for mailbox in self._mailboxes.values():
                 mailbox.put_nowait(exc)
             self._control.put_nowait(exc)
         proc = self._proc
-        if not self._closing and proc is not None:
+        if terminate and not self._closing and proc is not None:
             self._signal_children(signal.SIGKILL)
             await proc.wait()
             self._process_group = None
@@ -423,6 +519,8 @@ class AsyncComputeClient:
     def _error_from_event(event: dict) -> ComputeError:
         raw = str(event.get("message", "compute error"))
         message = re.sub(r"^.+?:[0-9]+: (?:invalid argument: )?", "", raw, count=1)
+        if is_fatal_compute_error(raw):
+            return ComputeFatalError(message)
         code = event.get("code")
         if code in ("invalid_argument", "context_length_exceeded"):
             return ComputeInvalidArgument(message)
@@ -522,6 +620,8 @@ class AsyncComputeClient:
         presence_penalty: float = 0.0,
         reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
         prefix_cache_save_hint: int = 0,
+        mm_payload_path: Optional[str] = None,
+        mrope_delta: int = 0,
     ) -> None:
         resolved_seed = new_random_seed() if seed is None else int(seed)
         payload = {
@@ -541,6 +641,9 @@ class AsyncComputeClient:
             raise ComputeInvalidArgument("prefix_cache_save_hint must be zero or within the input")
         if prefix_cache_save_hint:
             payload["prefix_cache_save_hint"] = prefix_cache_save_hint
+        if mm_payload_path:
+            payload["mm_payload_path"] = str(mm_payload_path)
+            payload["mrope_delta"] = int(mrope_delta)
         if presence_penalty != 0.0:
             payload["presence_penalty"] = float(presence_penalty)
         if ignore_eos:
@@ -608,6 +711,8 @@ class AsyncComputeClient:
         presence_penalty: float = 0.0,
         reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
         prefix_cache_save_hint: int = 0,
+        mm_payload_path: Optional[str] = None,
+        mrope_delta: int = 0,
     ) -> dict:
         async with aclosing(self.generate_stream(
             input_ids, max_new_tokens, temperature, top_p, min_p, top_k, seed,
@@ -617,7 +722,9 @@ class AsyncComputeClient:
             reasoning_open_token=reasoning_open_token,
             presence_penalty=presence_penalty,
             reasoning_soft_close_tokens=reasoning_soft_close_tokens,
-            prefix_cache_save_hint=prefix_cache_save_hint)) as stream:
+            prefix_cache_save_hint=prefix_cache_save_hint,
+            mm_payload_path=mm_payload_path,
+            mrope_delta=mrope_delta)) as stream:
             async for event in stream:
                 if "done" in event:
                     done = event["done"]
@@ -648,6 +755,8 @@ class AsyncComputeClient:
         presence_penalty: float = 0.0,
         reasoning_soft_close_tokens: Optional[tuple[int, ...] | list[int]] = None,
         prefix_cache_save_hint: int = 0,
+        mm_payload_path: Optional[str] = None,
+        mrope_delta: int = 0,
         *,
         _batched: bool = False,
     ) -> AsyncIterator[dict]:
@@ -671,7 +780,9 @@ class AsyncComputeClient:
                 reasoning_open_token=reasoning_open_token,
                 presence_penalty=presence_penalty,
                 reasoning_soft_close_tokens=reasoning_soft_close_tokens,
-                prefix_cache_save_hint=prefix_cache_save_hint)
+                prefix_cache_save_hint=prefix_cache_save_hint,
+                mm_payload_path=mm_payload_path,
+                mrope_delta=mrope_delta)
 
             sent = True
 
@@ -730,7 +841,10 @@ class AsyncComputeClient:
 
                 elif kind == "error":
                     completed = True
-                    raise self._error_from_event(event)
+                    error = self._error_from_event(event)
+                    if isinstance(error, ComputeFatalError):
+                        await self._broadcast_error(error, terminate=False)
+                    raise error
 
                 elif kind == "done":
                     completed = True
@@ -779,7 +893,10 @@ class AsyncComputeClient:
                     raise ComputeUnsupportedError("systemone is not enabled for this model")
                 if event.get("code") == "busy":
                     raise ComputeUnavailableError("generation in progress")
-                raise self._error_from_event(event)
+                error = self._error_from_event(event)
+                if isinstance(error, ComputeFatalError):
+                    await self._broadcast_error(error, terminate=False)
+                raise error
             if kind != "clef_done":
                 raise ComputeProtocolError(f"unexpected event for clef_decide: {kind}")
             return event
@@ -803,6 +920,12 @@ class AsyncComputeClient:
         proc = self._proc
         if proc is None:
             return
+
+        if proc.returncode is None and self.fatal_error is not None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
 
         async def graceful_shutdown() -> None:
             await self._send({"op": "shutdown"})

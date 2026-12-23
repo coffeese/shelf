@@ -1,9 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
-#include <shelf/runtime/graph/primitive_graph.h>
-#include <shelf/runtime/graph/value_type.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/kernels/types/value_type.h>
 
 #include <hip/hip_runtime.h>
 
@@ -33,37 +31,10 @@ enum class TpCombineFusion : uint8_t {
     HyperApplyRmsNorm = 3,
 };
 
-struct TpProgramSegment {
-    uint32_t dispatch_begin = 0;
-    uint32_t dispatch_end = 0;
-    uint32_t producer_end = 0;
-    TpBarrierKind barrier_after = TpBarrierKind::None;
-    bool ep_scope = false;
-    ValueId combine_value{};
-    uint32_t combine_local_cols = 0;
-    TpCombineFusion fusion = TpCombineFusion::None;
-    ValueId fusion_residual{};
-    ValueId fusion_injection{};
-    ValueId fusion_output{};
-    uint32_t fusion_norm_dispatch = UINT32_MAX;
-    uint32_t producer_moe_combine_dispatch = UINT32_MAX;
-    uint32_t producer_moe_sigmoid_dispatch = UINT32_MAX;
-    ValueId argmax_output{};
-    uint32_t argmax_dispatch = UINT32_MAX;
-};
-
-struct TpExecutionSchedule {
-    std::vector<TpProgramSegment> segments;
-
-    bool active() const noexcept { return !segments.empty(); }
-};
-
-Result<TpExecutionSchedule> build_tp_execution_schedule(
-    const PrimitiveGraph& graph,
-    const Program& program,
-    std::uint32_t tp_size = 0u,
-    std::uint32_t ep_size = 1u,
-    bool ep_enabled = false);
+inline uint32_t tp2_sp_split_row(uint32_t rows) noexcept {
+    const uint32_t half = rows >> 1u;
+    return half >= 16u ? (half & ~15u) : (half & ~1u);
+}
 
 struct TpMoeCombineSource {
     bool active = false;
@@ -101,6 +72,7 @@ struct TpSumTarget {
     void* norm_output = nullptr;
     uint32_t norm_output_row_stride = 0;
     float norm_eps = 1e-6f;
+    uint32_t sp_split_row = 0u;
     TpMoeCombineSource moe_combine{};
 };
 
@@ -120,6 +92,8 @@ struct TpFineGrainedP2PView {
     uint32_t* fg4_flags[4] = {nullptr, nullptr, nullptr, nullptr};
     uint32_t* fg4_seq = nullptr;
     uint32_t* fg4_aborted = nullptr;
+    void* mcu_my_aux = nullptr;
+    void* mcu_peer_aux = nullptr;
 };
 
 struct TpSumInvocation {
@@ -180,6 +154,20 @@ public:
     virtual bool supports_fused_moe_oneshot() const noexcept { return false; }
 
     virtual bool supports_fused_moe_twoshot() const noexcept { return false; }
+
+    virtual bool supports_sp_prefill() const noexcept { return false; }
+
+    virtual Status allgather_bf16(int rank, void* ptr, uint32_t rows, uint32_t split_row,
+                                  uint32_t features, uint32_t row_stride, hipStream_t stream) {
+        (void)rank;
+        (void)ptr;
+        (void)rows;
+        (void)split_row;
+        (void)features;
+        (void)row_stride;
+        (void)stream;
+        return Status::unsupported("tp allgather is not supported", __FILE__, __LINE__);
+    }
 
     virtual Status peer_write_target(int rank, std::size_t bytes, hipStream_t stream,
                                      void*& peer_out) {
@@ -260,12 +248,21 @@ protected:
     TpTransport() = default;
 };
 
+struct TpMegakernelPlan {
+    uint32_t mcu_grid = 0u;
+    uint32_t burst_steps = 0u;
+    bool mcu_tail = false;
+    bool ple_gather = false;
+
+    bool operator==(const TpMegakernelPlan&) const = default;
+};
+
 class TpBarrierHook {
 public:
     virtual ~TpBarrierHook() = default;
     virtual void abort(const Status&) noexcept {}
 
-    virtual Result<bool> agree_on_megakernel(bool) { return false; }
+    virtual Result<bool> agree_on_megakernel(bool, TpMegakernelPlan = {}) { return false; }
 
     virtual Result<bool> agree_on_continuous_graph(bool) { return false; }
 
@@ -286,6 +283,20 @@ public:
     virtual bool supports_fused_moe_oneshot() const noexcept { return false; }
 
     virtual bool supports_fused_moe_twoshot() const noexcept { return false; }
+
+    virtual bool supports_sp_prefill() const noexcept { return false; }
+
+    virtual Status allgather_bf16(int rank, void* ptr, uint32_t rows, uint32_t split_row,
+                                  uint32_t features, uint32_t row_stride, hipStream_t stream) {
+        (void)rank;
+        (void)ptr;
+        (void)rows;
+        (void)split_row;
+        (void)features;
+        (void)row_stride;
+        (void)stream;
+        return Status::unsupported("tp allgather is not supported", __FILE__, __LINE__);
+    }
 
     virtual Status reserve(std::size_t bytes) {
         (void)bytes;
@@ -359,6 +370,8 @@ public:
         (void)stream;
         return Status::unsupported("graph barrier is not supported", __FILE__, __LINE__);
     }
+
+    virtual uint32_t rank_count() const noexcept { return 0u; }
 };
 
 }  // namespace shelf::runtime

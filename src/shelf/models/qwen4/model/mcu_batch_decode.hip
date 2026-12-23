@@ -1,19 +1,23 @@
 #include "mcu_batch_decode.h"
 #include "mcu_mtp_verify.h"
+#include "mcu_worker_images.h"
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_symbols.h>
 #include <shelf/models/qwen4/model/megakernel_dispatch.h>
 
-#include <shelf/inference/execution/mcu_moe_dispatch.h>
 #include <shelf/inference/scheduling/scheduled_batch.h>
 
 #include <shelf/inference/execution/decode_perf_stats.h>
 #include <shelf/kernels/optimized/linear/head_screen.h>
-#include <shelf/runtime/gpu_mcu/execution/micro_fsm.h>
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_options.h>
-#include <shelf/runtime/logit_bias.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/aql.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/cu_partition.h>
-#include <shelf/runtime/gpu_mcu/infrastructure/worker_image.h>
-#include <shelf/runtime/gpu_mcu/workers/moe_exl3_abi.h>
+#include <shelf/components/gpu_mcu/execution/micro_fsm.h>
+#include <shelf/components/gpu_mcu/execution/multi_req_batch_options.h>
+#include <shelf/components/gpu_mcu/execution/persistent_session.h>
+#include <shelf/components/sampling/logit_bias.h>
+#include <shelf/components/gpu_mcu/infrastructure/aql.h>
+#include <shelf/components/gpu_mcu/infrastructure/cu_partition.h>
+#include <shelf/components/gpu_mcu/infrastructure/worker_image.h>
+#include <shelf/components/gpu_mcu/mcu_policy.h>
+#include <shelf/components/tp/p2p_protocol_contract.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_qwen4_abi.h>
 #include <shelf/runtime/request_handle.h>
 #include <shelf/runtime/tp/tp_argmax.h>
 
@@ -39,7 +43,6 @@ using ::shelf::execution::HostExecutionContext;
 using ::shelf::runtime::ExecutionClass;
 using ::shelf::runtime::ExecutionRole;
 using ::shelf::runtime::KernelId;
-using ::shelf::runtime::Program;
 using ::shelf::runtime::WeightSlot;
 
 constexpr uint32_t kBatchPlanNodes = 24u;
@@ -47,11 +50,13 @@ constexpr uint32_t kBatchHsStartPc = 1u;
 constexpr uint32_t kBatchInt8StartPc = 11u;
 constexpr uint32_t kBatchBackboneStartPc = 16u;
 constexpr uint32_t kBatchEndPc = 19u;
-constexpr uint16_t kSingleRowBase = 18u;
-constexpr uint32_t kBatchVariants = kSingleRowBase + 3u;
+constexpr uint16_t kSingleRotG4Var = 18u;
+constexpr uint16_t kTp2BaseVar = 19u;
+constexpr uint16_t kTp2M16BaseVar = 22u;
+constexpr uint16_t kTp2SingleRotG4Var = 25u;
+constexpr uint32_t kBatchVariants = 26u;
 constexpr uint32_t kBatchMaxUnique = mcu::kMultiReqMaxUnique;
 constexpr uint32_t kBatchPtrSlots = 7u;
-constexpr uint32_t kBatchGrid = mcu::kMultiReqR9700MaxCoopGrid;
 constexpr uint32_t kBatchKernargSlots = 16u;
 constexpr std::size_t kBatchSlotStride = 512u;
 
@@ -88,12 +93,15 @@ inline std::size_t head_screen_unique_count_offset(
 
 bool batch_pages_disjoint(const HostExecutionContext& ctx,
                           const krn::Qwen4_35bMegakernelArgs& args,
-                          uint32_t max_steps) {
+                          uint32_t max_steps,
+                          const mcu::McuMultiReqBurstContext* burst = nullptr) {
     if (!ctx.scheduled_requests || max_steps == 0u) return false;
     const bool bf16 = args.kv_dtype == krn::KVCacheDType::BF16;
     const uint32_t page_tokens = bf16 ? args.kv_bf16.page_tokens : args.rotg4_page_tokens;
     const uint32_t page_count = bf16 ? args.kv_bf16.num_pages : args.rotg4_num_pages;
     if (!page_tokens || !page_count) return false;
+    const bool use_fl = (burst != nullptr && burst->use_kv_freelist && max_steps > 1u);
+    const uint32_t check_steps = use_fl ? 1u : max_steps;
     std::unordered_set<uint32_t> pages;
     for (uint32_t r = 0; r < ctx.actual_rows; ++r) {
         const auto* seq = ctx.scheduled_requests[r].sequence;
@@ -101,12 +109,20 @@ bool batch_pages_disjoint(const HostExecutionContext& ctx,
         if (!seq || !seq->is_usable() || seq->is_ring() ||
             !::shelf::runtime::request_handle_equal(seq->request_handle(), req.request_handle) ||
             req.prefix_length != seq->position ||
-            (static_cast<uint64_t>(req.prefix_length) + max_steps - 1ull) / page_tokens >=
+            (static_cast<uint64_t>(req.prefix_length) + check_steps - 1ull) / page_tokens >=
                 seq->block_table.size() ||
-            seq->block_table.size() > args.table.block_table_stride) {
+            seq->block_table.size() > args.table.block_table_stride ||
+            (use_fl && burst->row_initial_blocks[r] != seq->block_table.size())) {
             return false;
         }
         for (const auto page : seq->block_table) {
+            if (page >= page_count || !pages.insert(page).second) return false;
+        }
+    }
+    if (use_fl) {
+        if (burst->kv_freelist_count > mcu::kMultiReqKvFreeListCap) return false;
+        for (uint32_t i = 0u; i < burst->kv_freelist_count; ++i) {
+            const uint32_t page = burst->kv_freelist_pages[i];
             if (page >= page_count || !pages.insert(page).second) return false;
         }
     }
@@ -162,45 +178,36 @@ struct alignas(64) McuBatchDecodePayload {
 struct McuBatchDecodeRuntime {
     int device = -1;
     bool initialized = false;
-    uint32_t host_epoch = 0u;
-    hipStream_t copy_stream = nullptr;
-    mcu::GpuMcuCuPartition partition;
-    mcu::GpuMcuAqlQueue queue;
-    mcu::GpuMcuAqlCodeObject co_decode_rotg4;
-    mcu::GpuMcuAqlCodeObject co_decode_bf16;
-    mcu::GpuMcuAqlCodeObject co_decode_fp8;
-    mcu::GpuMcuAqlCodeObject co_decode_m16_rotg4;
-    mcu::GpuMcuAqlCodeObject co_decode_m16_bf16;
-    mcu::GpuMcuAqlCodeObject co_decode_m16_fp8;
-    std::array<mcu::GpuMcuAqlCodeObject, 3> co_single_row;
-    mcu::GpuMcuAqlCodeObject co_finalize;
-    mcu::GpuMcuAqlCodeObject co_hs_rot_prep;
-    mcu::GpuMcuAqlCodeObject co_hs_fwd_r4;
-    mcu::GpuMcuAqlCodeObject co_hs_rot_prep_wmma;
-    mcu::GpuMcuAqlCodeObject co_hs_fwd_wmma;
-    mcu::GpuMcuAqlCodeObject co_hs_pick;
-    mcu::GpuMcuAqlCodeObject co_hs_dedup;
-    mcu::GpuMcuAqlCodeObject co_hs_refine_argmax;
-    mcu::GpuMcuAqlCodeObject co_lm_head_int8;
-    mcu::GpuMcuAqlCodeObject co_lm_head_int8_wmma;
-    mcu::GpuMcuAqlCodeObject co_ple_gather;
-    mcu::GpuMcuAqlCodeObject co_loop_step;
-    mcu::GpuMcuFsm fsm;
-
-    void* vram_kernarg = nullptr;
-    uint32_t* output_dummy = nullptr;
-    uint64_t* timestamps_dummy = nullptr;
-    uint64_t* chain_counter = nullptr;
-    mcu::GpuMcuDeviceCompletion* completions = nullptr;
-    mcu::McuPlanNode* plan = nullptr;
-    mcu::McuKernelVariantDesc* variants = nullptr;
-    mcu::GpuMcuRetainedPacket* retained = nullptr;
-    mcu::McuKernargSourceDesc* sources = nullptr;
-    mcu::McuRuntimeNodeBinding* bindings = nullptr;
-    mcu::McuPtrArg* ptr_args = nullptr;
-    mcu::GpuMcuFsmRunContext* device_run_ctx = nullptr;
-    uint32_t* signals_host = nullptr;
-    uint32_t* signals_dev = nullptr;
+    mcu::GpuMcuPersistentSession session;
+    mcu::GpuMcuAqlCodeObject mod_bd;
+    mcu::GpuMcuAqlCodeObject mod_bd_m16;
+    mcu::GpuMcuAqlCodeObject mod_hs;
+    mcu::GpuAqlKernelMetadata km_decode_rotg4{};
+    mcu::GpuAqlKernelMetadata km_decode_bf16{};
+    mcu::GpuAqlKernelMetadata km_decode_fp8{};
+    mcu::GpuAqlKernelMetadata km_decode_m16_rotg4{};
+    mcu::GpuAqlKernelMetadata km_decode_m16_bf16{};
+    mcu::GpuAqlKernelMetadata km_decode_m16_fp8{};
+    mcu::GpuAqlKernelMetadata km_decode_single_rotg4{};
+    mcu::GpuAqlKernelMetadata km_decode_tp2_rotg4{};
+    mcu::GpuAqlKernelMetadata km_decode_tp2_bf16{};
+    mcu::GpuAqlKernelMetadata km_decode_tp2_fp8{};
+    mcu::GpuAqlKernelMetadata km_decode_m16_tp2_rotg4{};
+    mcu::GpuAqlKernelMetadata km_decode_m16_tp2_bf16{};
+    mcu::GpuAqlKernelMetadata km_decode_m16_tp2_fp8{};
+    mcu::GpuAqlKernelMetadata km_decode_tp2_single_rotg4{};
+    mcu::GpuAqlKernelMetadata km_finalize{};
+    mcu::GpuAqlKernelMetadata km_hs_rot_prep{};
+    mcu::GpuAqlKernelMetadata km_hs_fwd_r4{};
+    mcu::GpuAqlKernelMetadata km_hs_rot_prep_wmma{};
+    mcu::GpuAqlKernelMetadata km_hs_fwd_wmma{};
+    mcu::GpuAqlKernelMetadata km_hs_pick{};
+    mcu::GpuAqlKernelMetadata km_hs_dedup{};
+    mcu::GpuAqlKernelMetadata km_hs_refine_argmax{};
+    mcu::GpuAqlKernelMetadata km_lm_head_int8{};
+    mcu::GpuAqlKernelMetadata km_lm_head_int8_wmma{};
+    mcu::GpuAqlKernelMetadata km_ple_gather{};
+    mcu::GpuAqlKernelMetadata km_loop_step{};
 
     McuBatchDecodePayload* dev_payload = nullptr;
     krn::Qwen4_35bCtrl* dev_decode_ctrl = nullptr;
@@ -215,6 +222,8 @@ struct McuBatchDecodeRuntime {
     mcu::McuMultiReqStepOutput* dev_step_out = nullptr;
     mcu::McuMultiReqLoopState* host_loop_state = nullptr;
     mcu::McuMultiReqLoopState* dev_loop_state = nullptr;
+    mcu::McuMultiReqKvFreeList* host_kv_freelist = nullptr;
+    mcu::McuMultiReqKvFreeList* dev_kv_freelist = nullptr;
 
     uint32_t int8_grid_limit = 0u;
     uint32_t int8_wmma_grid_limit = 0u;
@@ -226,8 +235,6 @@ struct McuBatchDecodeRuntime {
     uint32_t last_bind_vocab = 0u;
     uint32_t last_bind_hidden = 0u;
     uint32_t last_bind_max_unique = 0u;
-    uint32_t active_batch_grid = kBatchGrid;
-    bool single_row_grid = false;
     uint32_t last_bind_int8_blocks = 0u;
     uint32_t last_bind_ple_blocks = 0u;
     bool last_bind_ple_enabled = false;
@@ -240,103 +247,44 @@ struct McuBatchDecodeRuntime {
     Status init(int dev) {
         if (initialized) return Status::make_ok();
         device = dev;
-        host_epoch = 0u;
         bindings_uploaded = false;
         ring_seq_key.fill(0u);
         ring_cursor.fill(0u);
-        if (hipStreamCreateWithFlags(&copy_stream, hipStreamNonBlocking) != hipSuccess) {
-            return Status::hip_error("hipStreamCreateWithFlags(mcu batch decode)",
-                                     "create failed", __FILE__, __LINE__);
-        }
-        const mcu::GpuMcuWorkerImage img_bd_g124 = mcu::gpu_mcu_qwen4_batch_decode_image();
-        const mcu::GpuMcuWorkerImage img_bd_g128 = mcu::gpu_mcu_qwen4_batch_decode_g128_image();
-        const mcu::GpuMcuWorkerImage img_bd_m16_g124 = mcu::gpu_mcu_qwen4_batch_decode_m16_image();
-        const mcu::GpuMcuWorkerImage img_bd_m16_g128 = mcu::gpu_mcu_qwen4_batch_decode_m16_g128_image();
+
+        const mcu::GpuMcuWorkerImage img_bd = gpu_mcu_qwen4_batch_decode_image();
+        const mcu::GpuMcuWorkerImage img_bd_m16 = gpu_mcu_qwen4_batch_decode_m16_image();
         const mcu::GpuMcuWorkerImage img_hs = mcu::gpu_mcu_head_screen_image();
 
-        constexpr std::array single_symbols{
-            mcu::kGpuMcuQwen4BatchDecodeSingleRotG4G124Symbol,
-            mcu::kGpuMcuQwen4BatchDecodeBf16G124Symbol,
-            mcu::kGpuMcuQwen4BatchDecodeFp8G124Symbol};
-        const bool allow_single = mcu::mcu_batch_decode_min_rows() == 1u;
-        bool use_shared_wgp = false;
-        if (mcu::gpu_mcu_shared_wgp_env_enabled()) {
-            auto fsm_res = mcu::gpu_mcu_query_fsm_kernel_resource(mcu::kGpuMcuQwen4FsmDynamicLdsBytes);
-            use_shared_wgp =
-                fsm_res.ok() &&
-                (!allow_single || mcu::gpu_mcu_coop_image_fits(
-                    dev, img_bd_g124, {single_symbols[0], single_symbols[1], single_symbols[2]},
-                    kBatchGrid, &fsm_res.value())) &&
-                mcu::gpu_mcu_coop_image_fits(
-                    dev, img_bd_g128, {mcu::kGpuMcuQwen4BatchDecodeRotG4G128Symbol,
-                                       mcu::kGpuMcuQwen4BatchDecodeBf16G128Symbol,
-                                       mcu::kGpuMcuQwen4BatchDecodeFp8G128Symbol},
-                    krn::kQwen4_35bGrid, &fsm_res.value()) &&
-                mcu::gpu_mcu_coop_image_fits(
-                    dev, img_bd_m16_g128, {mcu::kGpuMcuQwen4BatchDecodeM16RotG4G128Symbol,
-                                           mcu::kGpuMcuQwen4BatchDecodeM16Bf16G128Symbol,
-                                           mcu::kGpuMcuQwen4BatchDecodeM16Fp8G128Symbol},
-                    krn::kQwen4_35bGrid, &fsm_res.value());
+        constexpr std::array bd_syms{
+            mcu::kGpuMcuQwen4BatchDecodeSingleRotG4Symbol,
+            mcu::kGpuMcuQwen4BatchDecodeRotG4Symbol,
+            mcu::kGpuMcuQwen4BatchDecodeBf16Symbol,
+            mcu::kGpuMcuQwen4BatchDecodeFp8Symbol,
+            mcu::kGpuMcuQwen4BatchDecodeTp2SingleRotG4Symbol,
+            mcu::kGpuMcuQwen4BatchDecodeTp2RotG4Symbol,
+            mcu::kGpuMcuQwen4BatchDecodeTp2Bf16Symbol,
+            mcu::kGpuMcuQwen4BatchDecodeTp2Fp8Symbol,
+        };
+        constexpr std::array bd_m16_syms{
+            mcu::kGpuMcuQwen4BatchDecodeM16RotG4Symbol,
+            mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol,
+            mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol,
+            mcu::kGpuMcuQwen4BatchDecodeM16Tp2RotG4Symbol,
+            mcu::kGpuMcuQwen4BatchDecodeM16Tp2Bf16Symbol,
+            mcu::kGpuMcuQwen4BatchDecodeM16Tp2Fp8Symbol,
+        };
+        const std::array<mcu::GpuMcuCoopImageRequirement, 2> coop_reqs{
+            mcu::GpuMcuCoopImageRequirement{img_bd, bd_syms},
+            mcu::GpuMcuCoopImageRequirement{img_bd_m16, bd_m16_syms},
+        };
+        if (const Status st = session.init_substrate(dev, coop_reqs, mcu::kMultiReqR9700McuWgps);
+            !st.ok()) {
+            (void)shutdown();
+            return st;
         }
-        active_batch_grid = use_shared_wgp ? krn::kQwen4_35bGrid : kBatchGrid;
-        single_row_grid = allow_single;
-        const uint32_t variant_count = single_row_grid ? kBatchVariants : kSingleRowBase;
-        const size_t ctrl_bytes = sizeof(krn::Qwen4_35bCtrl) * (single_row_grid ? 2u : 1u);
+        const uint32_t active_grid = session.active_grid();
+        auto& queue = session.queue();
 
-        auto part = mcu::GpuMcuCuPartition::create(
-            dev, mcu::kMultiReqR9700McuWgps, use_shared_wgp);
-        if (!part.ok()) { (void)shutdown(); return part.status(); }
-        partition = part.release();
-
-        auto q = mcu::GpuMcuAqlQueue::create_with_mask(
-            dev, mcu::AqlQueueOwner::GpuMcu, mcu::kAqlDefaultQueueSize,
-            partition.hsa_worker_cu_mask_view());
-        if (!q.ok()) { (void)shutdown(); return q.status(); }
-        queue = q.release();
-
-        const mcu::GpuMcuWorkerImage img_bd = use_shared_wgp ? img_bd_g128 : img_bd_g124;
-        const mcu::GpuMcuWorkerImage img_bd_m16 = use_shared_wgp ? img_bd_m16_g128 : img_bd_m16_g124;
-        const char* sym_rotg4 = use_shared_wgp ? mcu::kGpuMcuQwen4BatchDecodeRotG4G128Symbol
-                                               : mcu::kGpuMcuQwen4BatchDecodeRotG4G124Symbol;
-        const char* sym_bf16 = use_shared_wgp ? mcu::kGpuMcuQwen4BatchDecodeBf16G128Symbol
-                                              : mcu::kGpuMcuQwen4BatchDecodeBf16G124Symbol;
-        const char* sym_fp8 = use_shared_wgp ? mcu::kGpuMcuQwen4BatchDecodeFp8G128Symbol
-                                             : mcu::kGpuMcuQwen4BatchDecodeFp8G124Symbol;
-        const char* sym_m16_rotg4 = use_shared_wgp ? mcu::kGpuMcuQwen4BatchDecodeM16RotG4G128Symbol
-                                                   : mcu::kGpuMcuQwen4BatchDecodeM16RotG4G124Symbol;
-        const char* sym_m16_bf16 = use_shared_wgp ? mcu::kGpuMcuQwen4BatchDecodeM16Bf16G128Symbol
-                                                  : mcu::kGpuMcuQwen4BatchDecodeM16Bf16G124Symbol;
-        const char* sym_m16_fp8 = use_shared_wgp ? mcu::kGpuMcuQwen4BatchDecodeM16Fp8G128Symbol
-                                                 : mcu::kGpuMcuQwen4BatchDecodeM16Fp8G124Symbol;
-
-        if (!use_shared_wgp) {
-            auto check_img = [&](const mcu::GpuMcuWorkerImage& img,
-                                 std::initializer_list<const char*> syms) -> bool {
-                hipModule_t module = nullptr;
-                if (hipModuleLoadData(&module, img.data) != hipSuccess) return false;
-                bool ok = true;
-                for (const auto* symbol : syms) {
-                    hipFunction_t fn = nullptr;
-                    int blocks = 0;
-                    if (hipModuleGetFunction(&fn, module, symbol) != hipSuccess ||
-                        hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, fn, 256, 0) != hipSuccess ||
-                        blocks < static_cast<int>(mcu::kMultiReqR9700MaxCoopPerWgp)) {
-                        ok = false;
-                        break;
-                    }
-                }
-                return hipModuleUnload(module) == hipSuccess && ok;
-            };
-            const bool fits =
-                partition.worker_wgp_count() == mcu::kMultiReqR9700WorkerWgps &&
-                check_img(img_bd, {sym_rotg4, sym_bf16, sym_fp8}) &&
-                (!allow_single || check_img(img_bd_g124, {single_symbols[0]})) &&
-                check_img(img_bd_m16, {sym_m16_rotg4, sym_m16_bf16, sym_m16_fp8});
-            if (!fits) {
-                (void)shutdown();
-                return Status::invalid_state("MCU decode grid exceeds worker capacity", __FILE__, __LINE__);
-            }
-        }
         auto occupancy = [](hipModule_t mod, const char* symbol, int threads) -> uint32_t {
             hipFunction_t fn = nullptr;
             int blocks = 0;
@@ -346,7 +294,7 @@ struct McuBatchDecodeRuntime {
             return static_cast<uint32_t>(blocks);
         };
         hipModule_t tail = nullptr;
-        if (hipModuleLoadData(&tail, img_bd_g124.data) != hipSuccess) {
+        if (hipModuleLoadData(&tail, img_bd.data) != hipSuccess) {
             (void)shutdown();
             return Status::invalid_state("cannot inspect MCU batch tail", __FILE__, __LINE__);
         }
@@ -370,68 +318,71 @@ struct McuBatchDecodeRuntime {
         int8_wmma_grid_limit = std::min(mcu::kMultiReqInt8LmHeadBlocks, workers * std::min(lm_wmma, loop) - 1u);
         refine_occ = refine;
         refine_chain_limit = (workers - 4u - 2u) * refine;
-        auto r0 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, sym_rotg4);
-        auto r1 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, sym_bf16);
-        auto r2 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd.data, img_bd.bytes, sym_fp8);
-        auto r3 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd_g124.data, img_bd_g124.bytes, mcu::kGpuMcuQwen4BatchDecodeFinalizeSymbol);
-        auto r4 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_hs.data, img_hs.bytes, mcu::kGpuMcuHeadScreenRotatePrepSymbol);
-        auto r5 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_hs.data, img_hs.bytes, mcu::kGpuMcuHeadScreenFwdR4Symbol);
-        auto r6 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_hs.data, img_hs.bytes, mcu::kGpuMcuHeadScreenPickSymbol);
-        auto r7 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_hs.data, img_hs.bytes, mcu::kGpuMcuHeadScreenDedupSymbol);
-        auto r8 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_hs.data, img_hs.bytes, mcu::kGpuMcuHeadScreenRefineArgmaxSymbol);
-        auto r9 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd_g124.data, img_bd_g124.bytes, mcu::kGpuMcuQwen4BatchLmHeadInt8W32Symbol);
-        auto r10 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd_g124.data, img_bd_g124.bytes, mcu::kGpuMcuQwen4BatchPleGatherSymbol);
-        auto r11 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd_g124.data, img_bd_g124.bytes, mcu::kGpuMcuQwen4BatchLoopStepSymbol);
-        auto r12 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd_m16.data, img_bd_m16.bytes, sym_m16_rotg4);
-        auto r13 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd_m16.data, img_bd_m16.bytes, sym_m16_bf16);
-        auto r14 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd_m16.data, img_bd_m16.bytes, sym_m16_fp8);
-        auto r15 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd_g124.data, img_bd_g124.bytes, mcu::kGpuMcuQwen4BatchLmHeadInt8W32WmmaSymbol);
-        auto r16 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd_g124.data, img_bd_g124.bytes, mcu::kGpuMcuQwen4BatchHeadScreenRotatePrepWmmaSymbol);
-        auto r17 = mcu::GpuMcuAqlCodeObject::load_memory(
-            queue, img_bd_g124.data, img_bd_g124.bytes, mcu::kGpuMcuQwen4BatchHeadScreenFwdWmmaSymbol);
-        if (!r0.ok() || !r1.ok() || !r2.ok() || !r3.ok() || !r4.ok() ||
-            !r5.ok() || !r6.ok() || !r7.ok() || !r8.ok() || !r9.ok() ||
-            !r10.ok() || !r11.ok() || !r12.ok() || !r13.ok() || !r14.ok() ||
-            !r15.ok() || !r16.ok() || !r17.ok()) {
+
+        Status load_error = Status::make_ok();
+        auto load_mod = [&](mcu::GpuMcuAqlCodeObject& mod, const mcu::GpuMcuWorkerImage& img,
+                            const char* first_sym, mcu::GpuAqlKernelMetadata& first_meta) -> bool {
+            auto r = mcu::GpuMcuAqlCodeObject::load_memory(queue, img.data, img.bytes, first_sym);
+            if (!r.ok()) {
+                load_error = r.status().with_context(first_sym);
+                return false;
+            }
+            mod = r.release();
+            first_meta = mod.metadata();
+            return true;
+        };
+        auto resolve_km = [&](const mcu::GpuMcuAqlCodeObject& mod, const char* sym,
+                              mcu::GpuAqlKernelMetadata& dst) -> bool {
+            auto r = mod.resolve_symbol(queue, sym);
+            if (!r.ok()) {
+                load_error = r.status().with_context(sym);
+                return false;
+            }
+            dst = r.value();
+            return true;
+        };
+        if (!load_mod(mod_bd, img_bd, mcu::kGpuMcuQwen4BatchDecodeRotG4Symbol, km_decode_rotg4) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchDecodeBf16Symbol, km_decode_bf16) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchDecodeFp8Symbol, km_decode_fp8) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchDecodeFinalizeSymbol, km_finalize) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchLmHeadInt8W32Symbol, km_lm_head_int8) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchPleGatherSymbol, km_ple_gather) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchLoopStepSymbol, km_loop_step) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchLmHeadInt8W32WmmaSymbol, km_lm_head_int8_wmma) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchHeadScreenRotatePrepWmmaSymbol, km_hs_rot_prep_wmma) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchHeadScreenFwdWmmaSymbol, km_hs_fwd_wmma) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchDecodeSingleRotG4Symbol, km_decode_single_rotg4) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchDecodeTp2RotG4Symbol, km_decode_tp2_rotg4) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchDecodeTp2Bf16Symbol, km_decode_tp2_bf16) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchDecodeTp2Fp8Symbol, km_decode_tp2_fp8) ||
+            !resolve_km(mod_bd, mcu::kGpuMcuQwen4BatchDecodeTp2SingleRotG4Symbol, km_decode_tp2_single_rotg4) ||
+            !load_mod(mod_hs, img_hs, mcu::kGpuMcuHeadScreenRotatePrepSymbol, km_hs_rot_prep) ||
+            !resolve_km(mod_hs, mcu::kGpuMcuHeadScreenFwdR4Symbol, km_hs_fwd_r4) ||
+            !resolve_km(mod_hs, mcu::kGpuMcuHeadScreenPickSymbol, km_hs_pick) ||
+            !resolve_km(mod_hs, mcu::kGpuMcuHeadScreenDedupSymbol, km_hs_dedup) ||
+            !resolve_km(mod_hs, mcu::kGpuMcuHeadScreenRefineArgmaxSymbol, km_hs_refine_argmax) ||
+            !load_mod(mod_bd_m16, img_bd_m16, mcu::kGpuMcuQwen4BatchDecodeM16RotG4Symbol,
+                      km_decode_m16_rotg4) ||
+            !resolve_km(mod_bd_m16, mcu::kGpuMcuQwen4BatchDecodeM16Bf16Symbol, km_decode_m16_bf16) ||
+            !resolve_km(mod_bd_m16, mcu::kGpuMcuQwen4BatchDecodeM16Fp8Symbol, km_decode_m16_fp8) ||
+            !resolve_km(mod_bd_m16, mcu::kGpuMcuQwen4BatchDecodeM16Tp2RotG4Symbol, km_decode_m16_tp2_rotg4) ||
+            !resolve_km(mod_bd_m16, mcu::kGpuMcuQwen4BatchDecodeM16Tp2Bf16Symbol, km_decode_m16_tp2_bf16) ||
+            !resolve_km(mod_bd_m16, mcu::kGpuMcuQwen4BatchDecodeM16Tp2Fp8Symbol, km_decode_m16_tp2_fp8)) {
             (void)shutdown();
-            return Status::invalid_state("failed to load GPU-MCU batch decode HSACO kernels",
-                                         __FILE__, __LINE__);
+            return load_error;
         }
-        co_decode_rotg4 = r0.release();
-        co_decode_bf16 = r1.release();
-        co_decode_fp8 = r2.release();
-        co_finalize = r3.release();
-        co_hs_rot_prep = r4.release();
-        co_hs_fwd_r4 = r5.release();
-        co_hs_pick = r6.release();
-        co_hs_dedup = r7.release();
-        co_hs_refine_argmax = r8.release();
-        co_lm_head_int8 = r9.release();
-        co_ple_gather = r10.release();
-        co_loop_step = r11.release();
-        co_decode_m16_rotg4 = r12.release();
-        co_decode_m16_bf16 = r13.release();
-        co_decode_m16_fp8 = r14.release();
-        co_lm_head_int8_wmma = r15.release();
-        co_hs_rot_prep_wmma = r16.release();
-        co_hs_fwd_wmma = r17.release();
+
+        mcu::GpuMcuSessionTableSpec tspec{};
+        tspec.plan_nodes = kBatchPlanNodes;
+        tspec.variant_count = kBatchVariants;
+        tspec.ptr_slots = kBatchPtrSlots;
+        tspec.kernarg_slots = kBatchKernargSlots;
+        tspec.kernarg_slot_stride = kBatchSlotStride;
+        tspec.completion_count = 4u;
+        if (const Status st = session.allocate_tables(tspec); !st.ok()) {
+            (void)shutdown();
+            return st;
+        }
 
         hs_scratch_bytes = std::max(
             krn::head_screen_scratch_bytes(4u, 262144u, 4096u, 64u),
@@ -442,62 +393,45 @@ struct McuBatchDecodeRuntime {
             static_cast<std::size_t>(mcu::kMultiReqMaxSlots) *
             mcu::kMultiReqDefaultOutputRingCap * sizeof(int32_t);
 
-        if (hipMalloc(&vram_kernarg, kBatchSlotStride * kBatchKernargSlots) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&output_dummy), 16u * sizeof(uint32_t)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&timestamps_dummy), 64u * sizeof(uint64_t)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&chain_counter), 2u * sizeof(uint64_t)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&completions), 4u * sizeof(mcu::GpuMcuDeviceCompletion)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&plan), kBatchPlanNodes * sizeof(mcu::McuPlanNode)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&variants), kBatchVariants * sizeof(mcu::McuKernelVariantDesc)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&retained), kBatchVariants * sizeof(mcu::GpuMcuRetainedPacket)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&sources), kBatchPlanNodes * sizeof(mcu::McuKernargSourceDesc)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&bindings), kBatchPlanNodes * sizeof(mcu::McuRuntimeNodeBinding)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&ptr_args), kBatchPtrSlots * sizeof(mcu::McuPtrArg)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&device_run_ctx), sizeof(mcu::GpuMcuFsmRunContext)) != hipSuccess ||
-            hipHostMalloc(reinterpret_cast<void**>(&signals_host), 8u * sizeof(uint32_t),
-                          hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess ||
-            hipHostGetDevicePointer(reinterpret_cast<void**>(&signals_dev),
-                                    signals_host, 0u) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_payload), sizeof(McuBatchDecodePayload)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_decode_ctrl), ctrl_bytes) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&hs_x_codes),
-                      mcu::kMultiReqPrimaryMaxConcurrency * 4096u) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&hs_x_scales),
-                      mcu::kMultiReqPrimaryMaxConcurrency * 32u * sizeof(float)) != hipSuccess ||
-            hipMalloc(&hs_scratch, hs_scratch_bytes) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&refine_max_val),
-                      mcu::kMultiReqPrimaryMaxConcurrency * kBatchMaxUnique * sizeof(float)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&refine_max_id),
-                      mcu::kMultiReqPrimaryMaxConcurrency * kBatchMaxUnique * sizeof(int32_t)) != hipSuccess ||
-            hipMalloc(reinterpret_cast<void**>(&dev_output_ring), output_ring_bytes) != hipSuccess ||
-            hipHostMalloc(reinterpret_cast<void**>(&host_step_out), sizeof(mcu::McuMultiReqStepOutput),
-                          hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess ||
-            hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_step_out),
-                                    host_step_out, 0u) != hipSuccess ||
-            hipHostMalloc(reinterpret_cast<void**>(&host_loop_state), sizeof(mcu::McuMultiReqLoopState),
-                          hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess ||
-            hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_loop_state),
-                                    host_loop_state, 0u) != hipSuccess) {
+        hipError_t alloc_err = hipSuccess;
+        if ((alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_payload), sizeof(McuBatchDecodePayload))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_decode_ctrl), sizeof(krn::Qwen4_35bCtrl))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&hs_x_codes),
+                      mcu::kMultiReqPrimaryMaxConcurrency * 4096u)) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&hs_x_scales),
+                      mcu::kMultiReqPrimaryMaxConcurrency * 32u * sizeof(float))) != hipSuccess ||
+            (alloc_err = hipMalloc(&hs_scratch, hs_scratch_bytes)) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&refine_max_val),
+                      mcu::kMultiReqPrimaryMaxConcurrency * kBatchMaxUnique * sizeof(float))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&refine_max_id),
+                      mcu::kMultiReqPrimaryMaxConcurrency * kBatchMaxUnique * sizeof(int32_t))) != hipSuccess ||
+            (alloc_err = hipMalloc(reinterpret_cast<void**>(&dev_output_ring), output_ring_bytes)) != hipSuccess ||
+            (alloc_err = hipHostMalloc(reinterpret_cast<void**>(&host_step_out), sizeof(mcu::McuMultiReqStepOutput),
+                          hipHostMallocMapped | hipHostMallocCoherent)) != hipSuccess ||
+            (alloc_err = hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_step_out),
+                                    host_step_out, 0u)) != hipSuccess ||
+            (alloc_err = hipHostMalloc(reinterpret_cast<void**>(&host_loop_state), sizeof(mcu::McuMultiReqLoopState),
+                          hipHostMallocMapped | hipHostMallocCoherent)) != hipSuccess ||
+            (alloc_err = hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_loop_state),
+                                    host_loop_state, 0u)) != hipSuccess ||
+            (alloc_err = hipHostMalloc(reinterpret_cast<void**>(&host_kv_freelist), sizeof(mcu::McuMultiReqKvFreeList),
+                          hipHostMallocMapped | hipHostMallocCoherent)) != hipSuccess ||
+            (alloc_err = hipHostGetDevicePointer(reinterpret_cast<void**>(&dev_kv_freelist),
+                                    host_kv_freelist, 0u)) != hipSuccess) {
             (void)shutdown();
-            return Status::hip_error("hipMalloc(mcu batch decode runtime)", "allocation failed",
+            return Status::hip_error("hipMalloc(mcu batch decode runtime)", hipGetErrorString(alloc_err),
                                      __FILE__, __LINE__);
         }
 
-        if (hipMemsetAsync(vram_kernarg, 0, kBatchSlotStride * kBatchKernargSlots, copy_stream) != hipSuccess ||
-            hipMemsetAsync(output_dummy, 0, 16u * sizeof(uint32_t), copy_stream) != hipSuccess ||
-            hipMemsetAsync(timestamps_dummy, 0, 64u * sizeof(uint64_t), copy_stream) != hipSuccess ||
-            hipMemsetAsync(chain_counter, 0, 2u * sizeof(uint64_t), copy_stream) != hipSuccess ||
-            hipMemsetAsync(completions, 0, 4u * sizeof(mcu::GpuMcuDeviceCompletion), copy_stream) != hipSuccess ||
-            hipMemsetAsync(device_run_ctx, 0, sizeof(mcu::GpuMcuFsmRunContext), copy_stream) != hipSuccess ||
-            hipMemsetAsync(dev_decode_ctrl, 0, ctrl_bytes, copy_stream) != hipSuccess ||
-            hipMemsetAsync(dev_output_ring, 0, output_ring_bytes, copy_stream) != hipSuccess) {
+        if (hipMemsetAsync(dev_decode_ctrl, 0, sizeof(krn::Qwen4_35bCtrl), session.copy_stream()) != hipSuccess ||
+            hipMemsetAsync(dev_output_ring, 0, output_ring_bytes, session.copy_stream()) != hipSuccess) {
             (void)shutdown();
             return Status::hip_error("hipMemsetAsync(mcu batch decode)", "initialization failed",
                                      __FILE__, __LINE__);
         }
-        std::memset(signals_host, 0, 8u * sizeof(uint32_t));
         *host_step_out = mcu::McuMultiReqStepOutput{};
         *host_loop_state = mcu::McuMultiReqLoopState{};
+        *host_kv_freelist = mcu::McuMultiReqKvFreeList{};
 
         std::array<mcu::McuPtrArg, kBatchPtrSlots> h_ptrs{};
         h_ptrs[0].ptr = reinterpret_cast<uint64_t>(&dev_payload->decode_args);
@@ -514,7 +448,7 @@ struct McuBatchDecodeRuntime {
 
         auto set_src = [&](uint32_t pc, uint32_t ptr_idx) {
             h_srcs[pc] = mcu::McuKernargSourceDesc{
-                reinterpret_cast<uint64_t>(ptr_args + ptr_idx),
+                reinterpret_cast<uint64_t>(session.ptr_args() + ptr_idx),
                 sizeof(mcu::McuPtrArg), mcu::kMcuKernargSourcePrepared};
         };
         const uint32_t kHwBar = mcu::kMcuNodeDispatch;
@@ -570,112 +504,64 @@ struct McuBatchDecodeRuntime {
 
         const mcu::AqlMemoryPolicy wp = mcu::kMcuAgentAqlPolicy;
         std::array<mcu::McuKernelVariantDesc, kBatchVariants> h_vars{
-            mcu::make_kernel_variant(0u, co_decode_rotg4.metadata(), 0u, 256u, active_batch_grid, wp),
-            mcu::make_kernel_variant(1u, co_decode_bf16.metadata(), 0u, 256u, active_batch_grid, wp),
-            mcu::make_kernel_variant(2u, co_decode_fp8.metadata(), 0u, 256u, active_batch_grid, wp),
-            mcu::make_kernel_variant(3u, co_finalize.metadata(), 0u, 256u, 1u, wp),
-            mcu::make_kernel_variant(4u, co_hs_rot_prep.metadata(), 0u, 128u, 4u, wp,
+            mcu::make_kernel_variant(0u, km_decode_rotg4, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(1u, km_decode_bf16, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(2u, km_decode_fp8, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(3u, km_finalize, 0u, 256u, 1u, wp),
+            mcu::make_kernel_variant(4u, km_hs_rot_prep, 0u, 128u, 4u, wp,
                                      mcu::AqlHiddenArgsPolicy::IfFits, 16u, 1u),
-            mcu::make_kernel_variant(5u, co_hs_fwd_r4.metadata(), 0u, 128u, 1940u, wp),
-            mcu::make_kernel_variant(6u, co_hs_pick.metadata(), 0u, 512u, mcu::kMultiReqPrimaryMaxConcurrency, wp),
-            mcu::make_kernel_variant(7u, co_hs_dedup.metadata(), 0u, 256u, 1u, wp),
-            mcu::make_kernel_variant(8u, co_hs_refine_argmax.metadata(), 0u, 256u, kBatchMaxUnique, wp),
-            mcu::make_kernel_variant(9u, co_lm_head_int8.metadata(), 0u, 256u, mcu::kMultiReqInt8LmHeadBlocks, wp),
-            mcu::make_kernel_variant(10u, co_ple_gather.metadata(), 0u, 256u,
+            mcu::make_kernel_variant(5u, km_hs_fwd_r4, 0u, 128u, 1940u, wp),
+            mcu::make_kernel_variant(6u, km_hs_pick, 0u, 512u, mcu::kMultiReqPrimaryMaxConcurrency, wp),
+            mcu::make_kernel_variant(7u, km_hs_dedup, 0u, 256u, 1u, wp),
+            mcu::make_kernel_variant(8u, km_hs_refine_argmax, 0u, 256u, kBatchMaxUnique, wp),
+            mcu::make_kernel_variant(9u, km_lm_head_int8, 0u, 256u, mcu::kMultiReqInt8LmHeadBlocks, wp),
+            mcu::make_kernel_variant(10u, km_ple_gather, 0u, 256u,
                                      (mcu::kMultiReqPrimaryMaxConcurrency * mcu::kMultiReqMaxPleHeads + 63u) / 64u, wp),
-            mcu::make_kernel_variant(11u, co_loop_step.metadata(), 0u, 256u, 1u, wp),
-            mcu::make_kernel_variant(12u, co_decode_m16_rotg4.metadata(), 0u, 256u, active_batch_grid, wp),
-            mcu::make_kernel_variant(13u, co_decode_m16_bf16.metadata(), 0u, 256u, active_batch_grid, wp),
-            mcu::make_kernel_variant(14u, co_decode_m16_fp8.metadata(), 0u, 256u, active_batch_grid, wp),
-            mcu::make_kernel_variant(15u, co_lm_head_int8_wmma.metadata(), 0u, 256u, mcu::kMultiReqInt8LmHeadBlocks, wp),
-            mcu::make_kernel_variant(16u, co_hs_rot_prep_wmma.metadata(), 0u, 32u,
+            mcu::make_kernel_variant(11u, km_loop_step, 0u, 256u, 1u, wp),
+            mcu::make_kernel_variant(12u, km_decode_m16_rotg4, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(13u, km_decode_m16_bf16, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(14u, km_decode_m16_fp8, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(15u, km_lm_head_int8_wmma, 0u, 256u, mcu::kMultiReqInt8LmHeadBlocks, wp),
+            mcu::make_kernel_variant(16u, km_hs_rot_prep_wmma, 0u, 32u,
                                      mcu::kMultiReqPrimaryMaxConcurrency, wp,
                                      mcu::AqlHiddenArgsPolicy::IfFits, 16u, 1u),
-            mcu::make_kernel_variant(17u, co_hs_fwd_wmma.metadata(), 0u, 256u, 1940u, wp),
+            mcu::make_kernel_variant(17u, km_hs_fwd_wmma, 0u, 256u, 1940u, wp),
+            mcu::make_kernel_variant(kSingleRotG4Var, km_decode_single_rotg4, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(kTp2BaseVar + 0u, km_decode_tp2_rotg4, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(kTp2BaseVar + 1u, km_decode_tp2_bf16, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(kTp2BaseVar + 2u, km_decode_tp2_fp8, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(kTp2M16BaseVar + 0u, km_decode_m16_tp2_rotg4, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(kTp2M16BaseVar + 1u, km_decode_m16_tp2_bf16, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(kTp2M16BaseVar + 2u, km_decode_m16_tp2_fp8, 0u, 256u, active_grid, wp),
+            mcu::make_kernel_variant(kTp2SingleRotG4Var, km_decode_tp2_single_rotg4, 0u, 256u, active_grid, wp),
         };
-        if (single_row_grid) {
-            for (uint16_t i = 0; i < single_symbols.size(); ++i) {
-                auto code = mcu::GpuMcuAqlCodeObject::load_memory(
-                    queue, img_bd_g124.data, img_bd_g124.bytes, single_symbols[i]);
-                if (!code.ok()) {
-                    (void)shutdown();
-                    return code.status();
-                }
-                co_single_row[i] = code.release();
-                const uint16_t id = kSingleRowBase + i;
-                h_vars[id] = mcu::make_kernel_variant(id, co_single_row[i].metadata(), 0u, 256u, kBatchGrid, wp);
-            }
-        }
         std::array<mcu::GpuMcuRetainedPacket, kBatchVariants> h_ret{};
         for (uint32_t i = 0u; i < kBatchVariants; ++i) h_ret[i] = h_vars[i].packet;
 
-        if (hipMemcpyAsync(ptr_args, h_ptrs.data(), sizeof(h_ptrs),
-                           hipMemcpyHostToDevice, copy_stream) != hipSuccess ||
-            hipMemcpyAsync(plan, h_plan.data(), sizeof(h_plan),
-                           hipMemcpyHostToDevice, copy_stream) != hipSuccess ||
-            hipMemcpyAsync(variants, h_vars.data(), sizeof(h_vars),
-                           hipMemcpyHostToDevice, copy_stream) != hipSuccess ||
-            hipMemcpyAsync(retained, h_ret.data(), sizeof(h_ret),
-                           hipMemcpyHostToDevice, copy_stream) != hipSuccess ||
-            hipMemcpyAsync(sources, h_srcs.data(), sizeof(h_srcs),
-                           hipMemcpyHostToDevice, copy_stream) != hipSuccess ||
-            hipMemcpyAsync(bindings, h_bind.data(), sizeof(h_bind),
-                           hipMemcpyHostToDevice, copy_stream) != hipSuccess ||
-            hipStreamSynchronize(copy_stream) != hipSuccess) {
-            (void)shutdown();
-            return Status::hip_error("hipMemcpyAsync(mcu batch decode tables)", "upload failed",
-                                     __FILE__, __LINE__);
-        }
-
-        auto f = mcu::GpuMcuFsm::create_aql(dev, partition.hsa_control_cu_mask_view());
-        if (!f.ok()) { (void)shutdown(); return f.status(); }
-        fsm = f.release();
-
-        mcu::GpuMcuFsmConfig cfg{};
-        cfg.queue = queue.device_queue_view();
-        cfg.plan = plan;
-        cfg.node_count = kBatchPlanNodes;
-        cfg.plan_id = 0x4d524234u;
-        cfg.variants = variants;
-        cfg.variant_count = variant_count;
-        cfg.runtime_node_bindings = bindings;
-        cfg.runtime_node_binding_count = kBatchPlanNodes;
-        cfg.kernarg_sources = sources;
-        cfg.kernarg_source_count = kBatchPlanNodes;
-        cfg.retained = retained;
-        cfg.retained_count = variant_count;
-        cfg.kernarg_base = reinterpret_cast<uint64_t>(vram_kernarg);
-        cfg.kernarg_slot_stride = kBatchSlotStride;
-        cfg.kernarg_slot_count = kBatchKernargSlots;
-        cfg.completions = completions;
-        cfg.completion_count = 4u;
-        cfg.output_base = reinterpret_cast<uint64_t>(output_dummy);
-        cfg.timestamps_base = reinterpret_cast<uint64_t>(timestamps_dummy);
-        cfg.template_source = 1u;
-        cfg.lds_budget_bytes = mcu::kGpuMcuQwen4FsmDynamicLdsBytes;
-        cfg.barrier = 1u;
-        cfg.prepared_enabled = 1u;
-        cfg.idle_sleep = 1u;
-        cfg.chain_enabled = 1u;
-        cfg.chain_counter = chain_counter;
-        cfg.chain_max_rows = 32u;
-        cfg.active_rows = 1u;
-        cfg.queue_ahead_depth = 32u;
-        cfg.doorbell_mode = static_cast<uint32_t>(mcu::McuDoorbellMode::coalesce);
-        cfg.doorbell_batch = 8u;
-        cfg.start_signal = signals_dev + 0;
-        cfg.done_signal = signals_dev + 1;
-        cfg.result_code = signals_dev + 2;
-        cfg.external_active_rows = signals_dev + 3;
-        cfg.external_pc_range = signals_dev + 4;
-        cfg.device_run_ctx = device_run_ctx;
-        cfg.external_signal_agent_scope = 0u;
-
-        if (const Status st = fsm.configure(cfg); !st.ok()) {
+        if (const Status st = session.upload_tables(
+                h_ptrs.data(), h_ptrs.size(),
+                h_plan.data(), h_plan.size(),
+                h_vars.data(), h_vars.size(),
+                h_ret.data(), h_ret.size(),
+                h_srcs.data(), h_srcs.size(),
+                h_bind.data(), h_bind.size());
+            !st.ok()) {
             (void)shutdown();
             return st;
         }
-        if (const Status st = fsm.start(); !st.ok()) {
+
+        mcu::GpuMcuSessionFsmSpec fspec{};
+        fspec.plan_id = 0x4d524234u;
+        fspec.variant_count = kBatchVariants;
+        fspec.lds_budget_bytes = mcu::kGpuMcuDefaultFsmDynamicLdsBytes;
+        fspec.chain_max_rows = 32u;
+        fspec.queue_ahead_depth = 32u;
+        fspec.doorbell_batch = 8u;
+        if (const Status st = session.create_and_configure_fsm(fspec); !st.ok()) {
+            (void)shutdown();
+            return st;
+        }
+        if (const Status st = session.ensure_started(session.copy_stream()); !st.ok()) {
             (void)shutdown();
             return st;
         }
@@ -686,19 +572,9 @@ struct McuBatchDecodeRuntime {
     Status shutdown() noexcept {
         Status first = Status::make_ok();
         auto note = [&](Status s) { if (!s.ok() && first.ok()) first = s; };
-        if (fsm.valid()) {
-            initialized = false;
-            note(fsm.shutdown(&queue));
-            if (fsm.valid()) return first;
-        }
-        note(queue.shutdown());
-        if (copy_stream != nullptr) {
-            if (hipStreamDestroy(copy_stream) != hipSuccess) {
-                note(Status::hip_error("hipStreamDestroy(mcu batch decode)", "destroy failed",
-                                       __FILE__, __LINE__));
-            }
-            copy_stream = nullptr;
-        }
+        initialized = false;
+        note(session.stop_and_drain_for_shutdown());
+        if (!session.safe_to_free()) return first;
         auto free_dev = [&](auto*& p) {
             if (p != nullptr) {
                 if (hipFree(p) != hipSuccess) {
@@ -708,18 +584,6 @@ struct McuBatchDecodeRuntime {
                 p = nullptr;
             }
         };
-        free_dev(vram_kernarg);
-        free_dev(output_dummy);
-        free_dev(timestamps_dummy);
-        free_dev(chain_counter);
-        free_dev(completions);
-        free_dev(plan);
-        free_dev(variants);
-        free_dev(retained);
-        free_dev(sources);
-        free_dev(bindings);
-        free_dev(ptr_args);
-        free_dev(device_run_ctx);
         free_dev(dev_payload);
         free_dev(dev_decode_ctrl);
         free_dev(hs_x_codes);
@@ -728,14 +592,6 @@ struct McuBatchDecodeRuntime {
         free_dev(refine_max_val);
         free_dev(refine_max_id);
         free_dev(dev_output_ring);
-        if (signals_host != nullptr) {
-            if (hipHostFree(signals_host) != hipSuccess) {
-                note(Status::hip_error("hipHostFree(mcu batch signals)", "free failed",
-                                       __FILE__, __LINE__));
-            }
-            signals_host = nullptr;
-            signals_dev = nullptr;
-        }
         if (host_step_out != nullptr) {
             if (hipHostFree(host_step_out) != hipSuccess) {
                 note(Status::hip_error("hipHostFree(mcu batch step_out)", "free failed",
@@ -752,29 +608,19 @@ struct McuBatchDecodeRuntime {
             host_loop_state = nullptr;
             dev_loop_state = nullptr;
         }
-        for (auto& code : co_single_row) note(code.shutdown());
-        note(co_hs_fwd_wmma.shutdown());
-        note(co_hs_rot_prep_wmma.shutdown());
-        note(co_lm_head_int8_wmma.shutdown());
-        note(co_decode_m16_fp8.shutdown());
-        note(co_decode_m16_bf16.shutdown());
-        note(co_decode_m16_rotg4.shutdown());
-        note(co_loop_step.shutdown());
-        note(co_ple_gather.shutdown());
-        note(co_lm_head_int8.shutdown());
-        note(co_hs_refine_argmax.shutdown());
-        note(co_hs_dedup.shutdown());
-        note(co_hs_pick.shutdown());
-        note(co_hs_fwd_r4.shutdown());
-        note(co_hs_rot_prep.shutdown());
-        note(co_finalize.shutdown());
-        note(co_decode_fp8.shutdown());
-        note(co_decode_bf16.shutdown());
-        note(co_decode_rotg4.shutdown());
-        note(partition.shutdown());
-        initialized = false;
+        if (host_kv_freelist != nullptr) {
+            if (hipHostFree(host_kv_freelist) != hipSuccess) {
+                note(Status::hip_error("hipHostFree(mcu batch kv_freelist)", "free failed",
+                                       __FILE__, __LINE__));
+            }
+            host_kv_freelist = nullptr;
+            dev_kv_freelist = nullptr;
+        }
+        note(mod_bd_m16.shutdown());
+        note(mod_hs.shutdown());
+        note(mod_bd.shutdown());
+        note(session.release_resources());
         device = -1;
-        host_epoch = 0u;
         bindings_uploaded = false;
         return first;
     }
@@ -785,10 +631,18 @@ struct McuBatchDecodeRuntime {
 }
 
 bool mcu_batch_decode_eligible(const HostExecutionContext& ctx) noexcept {
-    if (!mcu::mcu_batch_decode_enabled() || !ctx.scheduled_requests || ctx.capturing_graph ||
-        ctx.tp_active || ctx.tp_size > 1u ||
-        mcu_mtp_verify_resident_active() || ::shelf::execution::mcu_moe_dynamic_enabled() ||
-        (ctx.moe_aux && ctx.moe_aux->mcu_runtime) ||
+    const bool tp2_ok =
+        ctx.tp_size == 2u && ctx.tp_rank < 2u && !ctx.tp_active &&
+        ctx.tp_fg_my_inbox != nullptr && ctx.tp_fg_peer_inbox != nullptr &&
+        ctx.tp_fg_my_flags != nullptr && ctx.tp_fg_peer_flags != nullptr &&
+        ctx.tp_fg4_aborted != nullptr &&
+        ctx.tp_fg_mcu_my_aux != nullptr && ctx.tp_fg_mcu_peer_aux != nullptr;
+    const bool tp_ok = (ctx.tp_size <= 1u && !ctx.tp_active) || tp2_ok;
+    const bool tp2_fp8 = ctx.tp_size == 2u &&
+        ctx.model_state.kv_dtype == static_cast<uint32_t>(krn::KVCacheDType::FP8_E4M3);
+    if (!mcu::mcu_batch_decode_enabled(tp2_fp8) || !ctx.scheduled_requests || ctx.capturing_graph ||
+        ctx.cvec.valid() || !tp_ok ||
+        mcu_mtp_verify_resident_active() ||
         ctx.mcu_mtp_tail != nullptr ||
         ctx.role != ExecutionRole::Decode ||
         ctx.actual_rows < mcu::mcu_batch_decode_min_rows() ||
@@ -818,7 +672,15 @@ Status warmup_qwen4_35b_mcu_batch_decode(int device, void*& runtime) {
     }
     auto rt = std::make_unique<McuBatchDecodeRuntime>();
     Status st = rt->init(device);
-    if (st.ok() || rt->fsm.valid()) runtime = rt.release();
+    if (st.ok() || !rt->session.safe_to_free()) runtime = rt.release();
+    return st;
+}
+
+Status pause_qwen4_35b_mcu_batch_decode(void* runtime) noexcept {
+    auto* rt = static_cast<McuBatchDecodeRuntime*>(runtime);
+    if (rt == nullptr) return Status::make_ok();
+    const Status st = rt->session.stop_resident();
+    if (!st.ok()) rt->initialized = false;
     return st;
 }
 
@@ -826,7 +688,7 @@ Status shutdown_qwen4_35b_mcu_batch_decode(void*& runtime) noexcept {
     auto* rt = static_cast<McuBatchDecodeRuntime*>(runtime);
     if (rt == nullptr) return Status::make_ok();
     Status st = rt->shutdown();
-    if (!rt->fsm.valid()) {
+    if (rt->session.safe_to_free()) {
         delete rt;
         runtime = nullptr;
     }
@@ -834,18 +696,22 @@ Status shutdown_qwen4_35b_mcu_batch_decode(void*& runtime) noexcept {
 }
 
 Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
-    const Program& program,
-    size_t tail_begin,
     const krn::Qwen4_35bMegakernelArgs& base_args,
     HostExecutionContext& ctx,
     hipStream_t stream,
     void*& runtime,
-    bool& tail_executed) {
+    bool& tail_executed,
+    ::shelf::runtime::TpBarrierHook* group,
+    const WeightSlot* direct_lm_w) {
     tail_executed = false;
-    if (!mcu_batch_decode_eligible(ctx)) return false;
+    auto decline = [group]() -> Result<bool> {
+        if (group != nullptr) return group->agree_on_megakernel(false);
+        return false;
+    };
+    if (!mcu_batch_decode_eligible(ctx)) return decline();
     if (base_args.verify_ctrl == nullptr || base_args.scratch == nullptr ||
         ctx.staged_requests == nullptr || ctx.staged_request_count != ctx.actual_rows) {
-        return false;
+        return decline();
     }
 
     const uint32_t rows = ctx.actual_rows;
@@ -860,18 +726,18 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         if (!::shelf::runtime::request_handle_valid(req.request_handle) ||
             req.execution_class != ExecutionClass::DECODE ||
             req.row_begin != r || req.row_count != 1u) {
-            return false;
+            return decline();
         }
         const uint32_t sl = req.request_handle.slot;
         const uint64_t sid = ::shelf::runtime::request_handle_key(req.request_handle);
         if (sl >= max_tbl || sl >= max_gdn || sl >= max_qsa ||
             sl >= mcu::kMultiReqMaxSlots ||
             (base_args.ple_conv_state_base != nullptr && sl >= base_args.ple_conv_max_sequences)) {
-            return false;
+            return decline();
         }
         for (uint32_t prev = 0u; prev < r; ++prev) {
             if (row_slots[prev] == sl || row_seq_ids[prev] == sid) {
-                return false;
+                return decline();
             }
         }
         row_slots[r] = sl;
@@ -887,33 +753,35 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
     }
 
     if (requested_steps > 1u) {
+        const uint32_t min_kv_steps = burst->use_kv_freelist ? 1u : requested_steps;
         for (uint32_t r = 0; r < rows; ++r) {
             if (burst->initial_positions[r] != ctx.staged_requests[r].prefix_length ||
-                burst->row_kv_steps_left[r] < requested_steps ||
+                burst->row_kv_steps_left[r] < min_kv_steps ||
                 burst->row_remaining_tokens[r] < requested_steps ||
-                burst->stop_token_count > mcu::kMultiReqMaxStopTokens) return false;
+                burst->stop_token_count > mcu::kMultiReqMaxStopTokens) return decline();
         }
     }
-    if (!batch_pages_disjoint(ctx, base_args, requested_steps)) {
+    if (!batch_pages_disjoint(ctx, base_args, requested_steps, burst)) {
         requested_steps = 1u;
-        if (!batch_pages_disjoint(ctx, base_args, 1u)) return false;
+        if (!batch_pages_disjoint(ctx, base_args, 1u, nullptr)) return decline();
     }
 
     int device = 0;
-    if (hipGetDevice(&device) != hipSuccess) return false;
+    if (hipGetDevice(&device) != hipSuccess) return decline();
     if (runtime == nullptr) {
         Status wst = warmup_qwen4_35b_mcu_batch_decode(device, runtime);
-        if (!wst.ok()) return wst;
-        if (runtime == nullptr) return false;
+        if (!wst.ok()) {
+            if (group != nullptr) (void)group->agree_on_megakernel(false);
+            return wst;
+        }
+        if (runtime == nullptr) return decline();
     }
     auto* rt = static_cast<McuBatchDecodeRuntime*>(runtime);
     if (rt == nullptr || !rt->initialized || rt->device != device) {
+        if (group != nullptr) (void)group->agree_on_megakernel(false);
         return Status::invalid_state("invalid mcu batch runtime", __FILE__, __LINE__);
     }
-
-    if (rows == 1u && rt->active_batch_grid != kBatchGrid && !rt->single_row_grid) return false;
-    const bool single_grid = rows == 1u && rt->single_row_grid;
-    const uint32_t decode_grid = single_grid ? kBatchGrid : rt->active_batch_grid;
+    const uint32_t decode_grid = rt->session.active_grid();
     const WeightSlot* lm_w = nullptr;
     uint32_t vocab = 0u;
     uint32_t hidden = krn::kQwen4_35bHidden;
@@ -927,24 +795,29 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         if (ctx.head_screen_codes != nullptr && ctx.head_screen_scales != nullptr &&
             ctx.head_screen_source != nullptr &&
             ctx.head_screen_mode == krn::HeadScreenMode::Bit3) {
-            for (size_t i = tail_begin; i < program.dispatches.size(); ++i) {
-                const auto& d = program.dispatches[i];
-                if (d.kernel_id == KernelId::LINEAR_EXL3_INT8 &&
-                    d.weight_index < ctx.weight_count &&
-                    ctx.weights[d.weight_index].format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
-                    ctx.weights[d.weight_index].payload.exl3.codes == ctx.head_screen_source) {
-                    lm_w = &ctx.weights[d.weight_index];
-                    break;
-                }
+            if (direct_lm_w != nullptr &&
+                direct_lm_w->format == ::shelf::quantization::WeightFormat::Exl3Mul24 &&
+                direct_lm_w->payload.exl3.codes == ctx.head_screen_source) {
+                lm_w = direct_lm_w;
             }
+            const bool lm_tp_ok =
+                lm_w != nullptr &&
+                ((base_args.tp_size <= 1u && !lm_w->vocab_sharded && !lm_w->vocab_offset &&
+                  lm_w->output_col_total == 0u) ||
+                 (base_args.tp_size == 2u &&
+                  (!lm_w->vocab_sharded || lm_w->vocab_offset == lm_w->output_col_offset) &&
+                  ::shelf::runtime::mcu_tp2_vocab_partition(
+                      base_args.tp_rank, lm_w->rows, lm_w->output_col_offset, lm_w->output_col_total) &&
+                  ctx.tp_fg_mcu_my_aux != nullptr && ctx.tp_fg_mcu_peer_aux != nullptr &&
+                  ctx.tp_fg_my_flags != nullptr));
             if (lm_w != nullptr && lm_w->payload.exl3.ka == 6u && lm_w->payload.exl3.half_rate == 0u &&
-                !lm_w->payload.exl3.rate_blocks && !lm_w->vocab_sharded && !lm_w->vocab_offset &&
+                !lm_w->payload.exl3.rate_blocks && lm_tp_ok &&
                 lm_w->rows != 0u && (lm_w->rows % 128u) == 0u &&
                 lm_w->cols == krn::kQwen4_35bHidden &&
                 lm_w->payload.exl3.suh != nullptr && lm_w->payload.exl3.svh != nullptr) {
                 vocab = lm_w->rows;
                 hidden = lm_w->cols;
-                hot = std::min(ctx.head_screen_hot, vocab / 128u);
+                hot = mcu::mcu_batch_decode_hot(base_args.tp_size, ctx.head_screen_hot, vocab / 128u);
                 max_unique = std::min(rows * hot, vocab / 128u);
                 const std::size_t need_scratch = krn::head_screen_scratch_bytes(rows, vocab, hidden, hot);
                 if (hot != 0u && max_unique != 0u && max_unique <= kBatchMaxUnique &&
@@ -954,37 +827,44 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
             }
         }
         if (tail_mode == BatchTailMode::HipBackboneOnly) {
-            for (size_t i = tail_begin; i < program.dispatches.size(); ++i) {
-                const auto& d = program.dispatches[i];
-                if (d.kernel_id == KernelId::LINEAR_INT8_W32 &&
-                    d.weight_index < ctx.weight_count &&
-                    ctx.weights[d.weight_index].format == ::shelf::quantization::WeightFormat::Int8W32) {
-                    const auto& w = ctx.weights[d.weight_index];
-                    const std::size_t exp_code_stride = w.cols;
-                    const std::size_t exp_scale_stride = (static_cast<std::size_t>(w.cols) >> 5u) * 2u;
-                    if (w.rows != 0u && w.rows <= INT32_MAX && w.cols == krn::kQwen4_35bHidden && (w.cols % 128u) == 0u &&
-                        w.k_padded == w.cols && w.experts == 1u && !w.vocab_sharded &&
-                        w.vocab_offset == 0u && !w.output_col_offset && !w.output_col_total &&
-                        !w.payload.block.preshuffled &&
-                        (!w.payload.block.weight_scale_group || w.payload.block.weight_scale_group == 32u) &&
-                        w.payload.block.codes != nullptr && w.payload.block.scales != nullptr &&
-                        (w.payload.block.codes_row_stride_bytes == 0u ||
-                         w.payload.block.codes_row_stride_bytes == exp_code_stride) &&
-                        (w.payload.block.scale_row_stride_bytes == 0u ||
-                         w.payload.block.scale_row_stride_bytes == exp_scale_stride)) {
-                        lm_w = &w;
-                        vocab = w.rows;
-                        hidden = w.cols;
-                        const uint32_t wmma_vblocks = (vocab + 127u) >> 7u;
-                        use_int8_wmma = (rows >= 5u && (hidden % 256u) == 0u && wmma_vblocks >= 32u);
-                        const uint32_t vocab_blocks = use_int8_wmma ? wmma_vblocks : ((vocab + 7u) >> 3u);
-                        const uint32_t limit = use_int8_wmma ? rt->int8_wmma_grid_limit : rt->int8_grid_limit;
-                        int8_blocks = std::min(limit, std::max(1u, vocab_blocks));
-                        max_unique = int8_blocks;
-                        tail_mode = BatchTailMode::Int8W32;
-                        break;
-                    }
+            auto try_int8_lm = [&](const WeightSlot& w) -> bool {
+                if (w.format != ::shelf::quantization::WeightFormat::Int8W32) return false;
+                const std::size_t exp_code_stride = w.cols;
+                const std::size_t exp_scale_stride = (static_cast<std::size_t>(w.cols) >> 5u) * 2u;
+                const bool int8_tp_ok =
+                    (base_args.tp_size <= 1u && !w.vocab_sharded && w.vocab_offset == 0u &&
+                     !w.output_col_offset && !w.output_col_total) ||
+                    (base_args.tp_size == 2u &&
+                     (!w.vocab_sharded || w.vocab_offset == w.output_col_offset) &&
+                     ::shelf::runtime::mcu_tp2_vocab_partition(
+                         base_args.tp_rank, w.rows, w.output_col_offset, w.output_col_total) &&
+                     ctx.tp_fg_mcu_my_aux != nullptr && ctx.tp_fg_mcu_peer_aux != nullptr &&
+                     ctx.tp_fg_my_flags != nullptr);
+                if (w.rows != 0u && w.rows <= INT32_MAX && w.cols == krn::kQwen4_35bHidden &&
+                    (w.cols % 128u) == 0u && w.k_padded == w.cols && w.experts == 1u &&
+                    int8_tp_ok && !w.payload.block.preshuffled &&
+                    (!w.payload.block.weight_scale_group || w.payload.block.weight_scale_group == 32u) &&
+                    w.payload.block.codes != nullptr && w.payload.block.scales != nullptr &&
+                    (w.payload.block.codes_row_stride_bytes == 0u ||
+                     w.payload.block.codes_row_stride_bytes == exp_code_stride) &&
+                    (w.payload.block.scale_row_stride_bytes == 0u ||
+                     w.payload.block.scale_row_stride_bytes == exp_scale_stride)) {
+                    lm_w = &w;
+                    vocab = w.rows;
+                    hidden = w.cols;
+                    const uint32_t wmma_vblocks = (vocab + 127u) >> 7u;
+                    use_int8_wmma = (rows >= 5u && (hidden % 256u) == 0u && wmma_vblocks >= 32u);
+                    const uint32_t vocab_blocks = use_int8_wmma ? wmma_vblocks : ((vocab + 7u) >> 3u);
+                    const uint32_t limit = use_int8_wmma ? rt->int8_wmma_grid_limit : rt->int8_grid_limit;
+                    int8_blocks = std::min(limit, std::max(1u, vocab_blocks));
+                    max_unique = int8_blocks;
+                    tail_mode = BatchTailMode::Int8W32;
+                    return true;
                 }
+                return false;
+            };
+            if (direct_lm_w != nullptr) {
+                (void)try_int8_lm(*direct_lm_w);
             }
         }
     }
@@ -1022,9 +902,15 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         }
     }
 
+    if (group != nullptr) {
+        auto agreed = group->agree_on_megakernel(
+            true, {decode_grid, eff_steps, full_mcu_tail, use_ple_gather});
+        if (!agreed.ok() || !agreed.value()) return agreed;
+    }
+
     McuBatchDecodePayload p{};
     p.decode_args = base_args;
-    p.decode_args.ctrl = rt->dev_decode_ctrl + (single_grid ? 1u : 0u);
+    p.decode_args.ctrl = rt->dev_decode_ctrl;
     p.decode_args.rows = rows;
     p.loop_continue_flag = 0u;
     p.int8_active_blocks_dev = int8_blocks;
@@ -1111,6 +997,29 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
             (use_autonomous_loop && use_ple_gather) ? &rt->dev_payload->ple_args : nullptr;
         p.loop_step_args.loop_continue_flag = &rt->dev_payload->loop_continue_flag;
         p.loop_step_args.error_word = base_args.error_word;
+        p.loop_step_args.kv_freelist = nullptr;
+        if (use_autonomous_loop && burst->use_kv_freelist && rt->host_kv_freelist != nullptr) {
+            const bool bf16 = base_args.kv_dtype == krn::KVCacheDType::BF16;
+            const uint32_t kv_pt = bf16 ? base_args.kv_bf16.page_tokens : base_args.rotg4_page_tokens;
+            const uint32_t kv_pc = bf16 ? base_args.kv_bf16.num_pages : base_args.rotg4_num_pages;
+            auto& fl = *rt->host_kv_freelist;
+            fl = mcu::McuMultiReqKvFreeList{};
+            const uint32_t fl_cnt = std::min(burst->kv_freelist_count, mcu::kMultiReqKvFreeListCap);
+            for (uint32_t i = 0u; i < fl_cnt; ++i) {
+                fl.pages[i] = burst->kv_freelist_pages[i];
+            }
+            for (uint32_t r = 0u; r < rows; ++r) {
+                fl.row_block_count[r] = burst->row_initial_blocks[r];
+            }
+            fl.top = fl_cnt;
+            fl.low_watermark = burst->kv_freelist_low_watermark;
+            fl.page_tokens = kv_pt;
+            fl.page_count = kv_pc;
+            fl.block_table_stride = base_args.table.block_table_stride;
+            fl.dev_block_tables = const_cast<uint32_t*>(base_args.table.block_tables);
+            fl.enabled = (kv_pt > 0u && fl.dev_block_tables != nullptr) ? 1u : 0u;
+            p.loop_step_args.kv_freelist = rt->dev_kv_freelist;
+        }
         p.loop_step_args.max_unique = max_unique;
         p.loop_step_args.active_rows = rows;
         p.loop_step_args.active_mask = active_mask;
@@ -1119,6 +1028,15 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         p.loop_step_args.hidden_size = hidden;
         p.loop_step_args.max_steps = eff_steps;
         p.loop_step_args.cur_step = 0u;
+        p.loop_step_args.tp_size = base_args.tp_size;
+        p.loop_step_args.tp_rank = base_args.tp_rank;
+        p.loop_step_args.vocab_col_offset = (base_args.tp_size == 2u && lm_w != nullptr)
+            ? lm_w->output_col_offset : 0u;
+        p.loop_step_args.tp_my_aux = ctx.tp_fg_mcu_my_aux;
+        p.loop_step_args.tp_peer_aux = ctx.tp_fg_mcu_peer_aux;
+        p.loop_step_args.tp_my_flags = ctx.tp_fg_my_flags;
+        p.loop_step_args.tp_aborted = ctx.tp_fg4_aborted;
+        p.loop_step_args.tp_error_word = base_args.error_word;
 
         if (use_autonomous_loop) {
             const uint32_t stc = std::min(burst->stop_token_count, mcu::kMultiReqMaxStopTokens);
@@ -1155,8 +1073,13 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
     const uint16_t kv_off =
         base_args.kv_dtype == krn::KVCacheDType::ROTG4 ? 0u
         : (base_args.kv_dtype == krn::KVCacheDType::FP8_E4M3 ? 2u : 1u);
-    const uint16_t decode_base = single_grid ? kSingleRowBase : (rows <= 4u ? 0u : 12u);
-    const uint16_t decode_var = decode_base + kv_off;
+    const uint16_t decode_var = (base_args.tp_size == 2u)
+        ? ((rows == 1u && base_args.kv_dtype == krn::KVCacheDType::ROTG4)
+               ? kTp2SingleRotG4Var
+               : static_cast<uint16_t>((rows <= krn::kQwen4_35bHcFastMaxM ? kTp2BaseVar : kTp2M16BaseVar) + kv_off))
+        : ((rows == 1u && base_args.kv_dtype == krn::KVCacheDType::ROTG4)
+               ? kSingleRotG4Var
+               : static_cast<uint16_t>((rows <= krn::kQwen4_35bHcFastMaxM ? 0u : 12u) + kv_off));
     const uint16_t lm_var = use_int8_wmma ? 15u : 9u;
 
     const bool need_bind_upload =
@@ -1225,7 +1148,7 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
             h_bind[16].variant_id = decode_var;
             h_bind[16].workgroup_count_x = decode_grid;
         }
-        if (hipMemcpyAsync(rt->bindings, h_bind.data(), sizeof(h_bind),
+        if (hipMemcpyAsync(rt->session.bindings(), h_bind.data(), sizeof(h_bind),
                            hipMemcpyHostToDevice, stream) != hipSuccess) {
             return Status::hip_error("hipMemcpyAsync(mcu batch bindings)", "upload failed",
                                      __FILE__, __LINE__);
@@ -1249,10 +1172,22 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         rt->host_loop_state->steps_executed = 0u;
         rt->host_loop_state->status_code = 0xFFFFFFFFu;
     }
-    if (hipMemcpyAsync(rt->dev_payload, &p, sizeof(p), hipMemcpyHostToDevice, stream) != hipSuccess ||
-        hipStreamSynchronize(stream) != hipSuccess) {
-        return Status::hip_error("hipMemcpyAsync/Sync(mcu batch decode)", "upload failed",
+    if (hipMemcpyAsync(rt->dev_payload, &p, sizeof(p), hipMemcpyHostToDevice, stream) != hipSuccess) {
+        rt->initialized = false;
+        if (const auto st = rt->session.wait_stream(stream, 10000u); !st.ok()) return st;
+        return Status::hip_error("hipMemcpyAsync(mcu batch decode)", "upload failed",
                                  __FILE__, __LINE__);
+    }
+    if (const Status wait_st = rt->session.wait_stream(stream, 10000u); !wait_st.ok()) {
+        rt->initialized = false;
+        if (const Status stop_st = rt->session.stop_resident(); !stop_st.ok()) {
+            return stop_st;
+        }
+        return wait_st;
+    }
+    if (const Status start_st = rt->session.ensure_started(stream); !start_st.ok()) {
+        rt->initialized = false;
+        return start_st;
     }
 
     uint32_t start_pc = kBatchBackboneStartPc;
@@ -1262,25 +1197,59 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
         start_pc = kBatchInt8StartPc;
     }
 
-    if (++rt->host_epoch == 0u) ++rt->host_epoch;
-    const uint32_t epoch = rt->host_epoch;
-    rt->signals_host[3] = rows;
-    rt->signals_host[4] = start_pc;
-    rt->signals_host[5] = kBatchPlanNodes;
-    rt->signals_host[6] = 0u;
-    std::atomic_ref<uint32_t>(rt->signals_host[0]).store(epoch, std::memory_order_release);
+    const uint32_t epoch = rt->session.next_epoch();
+    uint32_t* sig = rt->session.signals_host();
+    sig[3] = rows;
+    sig[4] = start_pc;
+    sig[5] = kBatchPlanNodes;
+    sig[6] = 0u;
+    std::atomic_ref<uint32_t>(sig[0]).store(epoch, std::memory_order_release);
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    while (std::atomic_ref<uint32_t>(rt->signals_host[1]).load(std::memory_order_acquire) != epoch) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            rt->initialized = false;
-            return Status::invalid_state("mcu batch decode timed out", __FILE__, __LINE__);
+    if (const Status wait_epoch_st = rt->session.wait_epoch_done(epoch, 15000u); !wait_epoch_st.ok()) {
+        if (base_args.tp_size == 2u) {
+            if (group != nullptr) {
+                group->abort(Status::invalid_state("mcu batch decode tp2 abort", __FILE__, __LINE__));
+            }
         }
-    }
-    const uint32_t rc = std::atomic_ref<uint32_t>(rt->signals_host[2]).load(std::memory_order_acquire);
-    if (rc != 0u) {
+        std::fprintf(stderr,
+                     "MCU batch decode timeout: rows=%u grid=%u epoch=%u start_pc=%u wait_pc=%u "
+                     "read=%llu write=%llu fault=%u\n",
+                     rows, decode_grid, epoch, start_pc, rt->session.fsm().last_wait_pc(),
+                     static_cast<unsigned long long>(rt->session.queue().host_consumed_index()),
+                     static_cast<unsigned long long>(rt->session.queue().host_queued_index()),
+                     static_cast<unsigned>(rt->session.fsm().fault_code()));
         rt->initialized = false;
-        const auto* hs = rt->fsm.host_state();
+        if (const Status stop_st = rt->session.stop_resident(); !stop_st.ok()) {
+            return stop_st;
+        }
+        return Status::invalid_state("mcu batch decode timed out", __FILE__, __LINE__);
+    }
+    auto sync_kv_freelist_back = [&]() {
+        if (!use_autonomous_loop || burst == nullptr || !burst->use_kv_freelist ||
+            rt->host_kv_freelist == nullptr) {
+            return;
+        }
+        const auto& fl = *rt->host_kv_freelist;
+        const uint32_t rem = std::min(fl.top, mcu::kMultiReqKvFreeListCap);
+        const uint32_t ac = std::min(fl.alloc_count, mcu::kMultiReqKvFreeListCap);
+        burst->kv_freelist_remaining = rem;
+        burst->kv_freelist_low_watermark_hit = fl.low_watermark_hit;
+        burst->kv_alloc_count = ac;
+        for (uint32_t i = 0u; i < ac; ++i) {
+            burst->kv_alloc_log[i] = fl.alloc_log[i];
+        }
+    };
+
+    const uint32_t rc = std::atomic_ref<uint32_t>(sig[2]).load(std::memory_order_acquire);
+    if (rc != 0u) {
+        if (base_args.tp_size == 2u) {
+            if (group != nullptr) {
+                group->abort(Status::invalid_state("mcu batch decode tp2 abort", __FILE__, __LINE__));
+            }
+        }
+        sync_kv_freelist_back();
+        rt->initialized = false;
+        const auto* hs = rt->session.fsm().host_state();
         std::fprintf(stderr, "MCU_BATCH_FSM_ERR: rc=%u sup=%u fault=%u fpc=%u fvar=%u\n",
                      rc, hs ? hs->supervisor : 0u, hs ? hs->fault_code : 0u,
                      hs ? hs->fault_pc : 0u, hs ? hs->fault_variant : 0u);
@@ -1289,6 +1258,7 @@ Result<bool> try_launch_qwen4_35b_mcu_batch_decode(
 
     uint32_t steps_done = 1u;
     if (full_mcu_tail) {
+        sync_kv_freelist_back();
         if (rt->host_step_out->completed_rows != rows ||
             rt->host_step_out->status_code != 0u ||
             rt->host_loop_state->status_code != 0u ||

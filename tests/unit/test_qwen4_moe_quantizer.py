@@ -487,7 +487,7 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
             stopped.set()
 
         with mock.patch.object(torch.cuda, "device", return_value=nullcontext()), \
-             self.assertRaisesRegex(ValueError, "worker failure"):
+             mock.patch.object(torch.cuda, "synchronize"), self.assertRaisesRegex(ValueError, "worker failure"):
             run_device_workers(None, 2, [0, 1], work, [0])
         self.assertTrue(stopped.is_set())
 
@@ -536,9 +536,11 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
                 d.mkdir()
             (work_dir / "ckpt").mkdir()
             (work_dir / "ckpt" / "job.json").write_text(json.dumps({"next_module_idx": 1, "q_strategy": None}))
+            for name in ("state", "original_input_ids"):
+                save_file({"tensor.0": torch.ones(1)}, work_dir / "ckpt" / f"{name}.safetensors")
             saved = {
                 "in_dir": str(model_dir), "out_dir": str(out_dir), "work_dir": str(work_dir),
-                "bits": 4.0, "devices": "0,1", "device_ratios": "2,1",
+                "bits": 4.0, "devices": "0,1", "device_ratios": "2,1", "seed": 0,
                 "checkpoint_interval": 120, "codebook": "mul1",
             }
             (work_dir / "args.json").write_text(json.dumps(saved))
@@ -553,7 +555,10 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
             parsed_same = convert.parser.parse_args(["-w", str(work_dir), "--resume", "--devices", "0,1"])
             in_args_same, _, ok_same, err_same = convert.prepare(parsed_same)
             self.assertTrue(ok_same, err_same)
-            self.assertEqual(in_args_same["device_ratios"], "2,1")
+            self.assertEqual(in_args_same["device_ratios"], "")
+            self.assertEqual(json.loads((work_dir / "args.json").read_text())["device_ratios"], "")
+            restored = convert.parser.parse_args(["-w", str(work_dir), "--resume", "--device-ratios", "2,1"])
+            self.assertEqual(convert.prepare(restored)[0]["device_ratios"], "2,1")
 
     def test_cholesky_damping_retry(self):
         from exllamav3.modules.quant.exl3_lib.quantize import damped_cholesky
@@ -913,40 +918,6 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
             self.assertEqual(strat['model.layers.2.mlp.shared_mlp.up_proj'], 5)
             self.assertEqual(strat['model.layers.2.mlp.experts.0.up_proj'], 4)
             self.assertEqual(strat['model.layers.2.eh_proj'], 4)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            q35_cfg = {
-                'architectures': ['Qwen3_5MoeForCausalLM'],
-                'model_type': 'qwen3_5_moe',
-                'vocab_size': 1024,
-                'hidden_size': 256,
-                'num_hidden_layers': 4,
-                'full_attention_interval': 4,
-                'num_attention_heads': 4,
-                'num_key_value_heads': 2,
-                'head_dim': 64,
-                'linear_num_key_heads': 2,
-                'linear_num_value_heads': 4,
-                'linear_key_head_dim': 64,
-                'linear_value_head_dim': 64,
-                'linear_conv_kernel_dim': 4,
-                'moe_intermediate_size': 256,
-                'shared_expert_intermediate_size': 256,
-                'num_experts': 4,
-                'num_experts_per_tok': 2,
-                'rms_norm_eps': 1e-6,
-                'tie_word_embeddings': False,
-            }
-            (root / 'config.json').write_text(json.dumps(q35_cfg))
-            save_file({'model.language_model.embed_tokens.weight': torch.zeros((4, 256), dtype=torch.bfloat16)}, str(root / 'model.safetensors'))
-            config = self.Config.from_directory(str(root))
-            model = self.Model.from_config(config, component='text')
-            strat, _ = create_q_strategy(model, None, config, 3.05, 6, 4, False)
-            self.assertGreaterEqual(strat['model.language_model.layers.3.self_attn.q_proj'], 5)
-            self.assertGreaterEqual(strat['model.language_model.layers.0.mlp.shared_expert.gate_proj'], 5)
-            self.assertLess(strat['model.language_model.layers.1.linear_attn.out_proj'], 5)
-            self.assertEqual(strat['model.language_model.layers.1.mlp.experts.0.gate_proj'], 3)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1427,7 +1398,7 @@ class Qwen4MoeQuantizerTest(unittest.TestCase):
                  mock.patch.object(LinearEXL3, 'forward', fake_exl3_forward), \
                  mock.patch('exllamav3.conversion.compile.SafetensorsCollection', py_stc), \
                  mock.patch('exllamav3.conversion.quant_config.Config.from_directory',
-                            side_effect=lambda d: types.SimpleNamespace(stc=py_stc(d))), \
+                            side_effect=lambda d, **kwargs: types.SimpleNamespace(stc=py_stc(d, **kwargs))), \
                  mock.patch('exllamav3.conversion.quant_config.Model.from_config',
                             return_value=[m for block in model.modules for m in block]):
                 with self.assertRaises(SystemExit):

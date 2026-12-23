@@ -1,7 +1,7 @@
-#include <shelf/runtime/dflash2_spec_decoder.h>
+#include <shelf/runtime/dflash2/dflash2_spec_decoder.h>
 #include <shelf/runtime/continuous_batcher.h>
-#include <shelf/runtime/spec_decode.h>
-#include <shelf/runtime/spec_verify_options.h>
+#include <shelf/runtime/spec/spec_decode.h>
+#include <shelf/runtime/spec/spec_verify_options.h>
 
 #include <algorithm>
 #include <array>
@@ -193,7 +193,7 @@ int main() {
         static_assert(dflash2_prefill_chunk_end(64, 231, 128, 224, 64, 0, 160) == 160);
     }
     {
-        shelf::runtime::GdnStatePoolDeviceView gdn{};
+        shelf::state::GdnStatePoolDeviceView gdn{};
         check(shelf::runtime::supports_ngram_history(gdn), "attention のみの検証");
         shelf::state::GdnStateScalar recurrent{};
         gdn.recurrent_base = &recurrent;
@@ -431,6 +431,50 @@ int main() {
     expect_pages_for_tokens("pages_exact", 32u, 16u, 2u);
     expect_pages_for_tokens("pages_ceil", 33u, 16u, 3u);
     expect_pages_for_tokens("pages_zero_page_tokens", 33u, 0u, 0u);
+
+    {
+        using shelf::runtime::dflash2_chunk_geometry_supported;
+        using shelf::runtime::dflash2_gdn_rank_chunk_geometry_supported;
+        check(dflash2_gdn_rank_chunk_geometry_supported(1u, false, 16u, 32u, 128u, 128u),
+              "chunk_geo tp1 16/32");
+        check(dflash2_gdn_rank_chunk_geometry_supported(1u, true, 16u, 48u, 128u, 128u),
+              "chunk_geo tp1 tree 16/48");
+        check(dflash2_gdn_rank_chunk_geometry_supported(2u, false, 8u, 16u, 128u, 128u),
+              "chunk_geo tp2 8/16");
+        check(dflash2_gdn_rank_chunk_geometry_supported(2u, false, 8u, 24u, 128u, 128u),
+              "chunk_geo tp2 8/24");
+        check(dflash2_gdn_rank_chunk_geometry_supported(2u, false, 16u, 32u, 128u, 128u),
+              "chunk_geo tp2 16/32");
+        check(dflash2_gdn_rank_chunk_geometry_supported(4u, false, 4u, 12u, 128u, 128u),
+              "chunk_geo tp4 4/12");
+        check(dflash2_gdn_rank_chunk_geometry_supported(4u, false, 4u, 8u, 128u, 128u),
+              "chunk_geo tp4 4/8");
+        check(!dflash2_gdn_rank_chunk_geometry_supported(2u, true, 8u, 16u, 128u, 128u),
+              "chunk_geo rejects tp2 tree");
+        check(!dflash2_gdn_rank_chunk_geometry_supported(4u, true, 4u, 12u, 128u, 128u),
+              "chunk_geo rejects tp4 tree");
+        check(!dflash2_gdn_rank_chunk_geometry_supported(3u, false, 8u, 16u, 128u, 128u),
+              "chunk_geo rejects 3 ranks");
+        check(!dflash2_gdn_rank_chunk_geometry_supported(2u, false, 8u, 32u, 128u, 128u),
+              "chunk_geo rejects mismatched heads");
+        check(!dflash2_gdn_rank_chunk_geometry_supported(2u, false, 8u, 16u, 64u, 128u),
+              "chunk_geo rejects head_k != 128");
+        shelf::runtime::TensorParallelContext tp{};
+        tp.tp_size = 2u;
+        tp.local_gdn_key_heads = 8u;
+        tp.local_gdn_value_heads = 16u;
+        check(dflash2_gdn_rank_chunk_geometry_supported(2u, false, 8u, 16u, 128u, 128u, &tp),
+              "chunk_geo tp2 split heads");
+        check(!dflash2_gdn_rank_chunk_geometry_supported(2u, false, 8u, 24u, 128u, 128u, &tp),
+              "chunk_geo rejects inconsistent value heads");
+        tp.local_gdn_value_heads = 24u;
+        check(dflash2_gdn_rank_chunk_geometry_supported(2u, false, 8u, 24u, 128u, 128u, &tp),
+              "chunk_geo tp2 8/24");
+        shelf::runtime::DFlash2SpecDecoder empty_dec;
+        check(!dflash2_chunk_geometry_supported(empty_dec), "chunk_geo rejects empty ranks");
+        empty_dec.gdn_ranks.resize(2u);
+        check(!dflash2_chunk_geometry_supported(empty_dec), "chunk_geo rejects null compact logs");
+    }
 
     std::printf("test_qwen35_spec_verify: passed=%d failed=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

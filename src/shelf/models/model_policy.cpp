@@ -1,7 +1,7 @@
 #include <shelf/models/model_policy.h>
 
 #include <shelf/core/runtime_tuning.h>
-#include <shelf/models/common/qwen_backbone/rope/profile.h>
+#include <shelf/models/common/rope_profile.h>
 #include <shelf/models/loaded_model.h>
 #include <shelf/models/model_descriptor.h>
 #include <shelf/models/tp_rank_model.h>
@@ -11,17 +11,6 @@
 #include <cstdlib>
 
 namespace shelf::models {
-namespace {
-
-bool resolve_mtp_fused_verify() noexcept {
-    const auto& proc = core::process_runtime_tuning();
-    if (proc.mtp_fused_verify.has_value()) return *proc.mtp_fused_verify;
-    const char* fused_env = std::getenv("SHELF_MTP_FUSED_VERIFY");
-    return fused_env == nullptr || (fused_env[0] != '\0' && fused_env[0] != '0');
-}
-
-}
-
 Result<AutoParallelConfig> resolve_auto_parallel_config(const std::string& model_dir,
                                                         std::uint32_t device_count) {
     if (device_count <= 1u) {
@@ -43,7 +32,7 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
     if (!desc_res.ok()) return desc_res.status();
     const ModelDescriptor* desc = desc_res.value();
 
-    auto probe_res = probe_model(request.model_dir);
+    auto probe_res = probe_model(request.model_dir, true);
     if (!probe_res.ok()) return probe_res.status();
     const ModelProbeResult& probe = probe_res.value();
     const ModelCapabilities& caps = probe.capabilities;
@@ -54,6 +43,10 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
     out.max_seq_len = request.max_seq_len;
     out.plamo_max_seq_len = caps.max_context_limit;
     out.supports_rotg4_kv = caps.supports_rotg4_kv;
+    out.default_rotg4_kv_dtype = caps.default_rotg4_kv_dtype ? caps.default_rotg4_kv_dtype : "rotg4:k4v4";
+    out.supports_embedded_mtp = caps.spec.supports_embedded_drafter;
+    out.embedded_mtp_per_rank = caps.spec.embedded_drafter_per_rank;
+    out.has_embedded_mtp_weights = caps.spec.has_embedded_mtp_weights;
     out.fixed_auto_context = caps.fixed_auto_context;
     out.private_target_weights =
         caps.spec.dflash2_supports_private_weights ? request.private_target_weights : false;
@@ -61,8 +54,8 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
         caps.spec.dflash2_supports_private_weights ? request.private_target_lm_head : false;
     out.mtp_drafts = request.mtp_drafts != 0u ? request.mtp_drafts : caps.spec.default_mtp_drafts;
     out.dflash2_host_token_ids = caps.spec.dflash2_requires_host_token_ids;
-    out.dflash2_drafts = request.dflash2_drafts;
-    out.supports_looped_adapter = caps.supports_looped_adapter;
+    out.dflash2_drafts =
+        request.dflash2_drafts != 0u ? request.dflash2_drafts : caps.spec.default_dflash2_drafts;
 
     if (desc->resolve_rope != nullptr) {
         auto rope = desc->resolve_rope(request.model_dir, request.rope_factor, request.max_seq_len);
@@ -71,7 +64,7 @@ Result<ResolvedModelOptions> resolve_model_options(const ModelRuntimeRequest& re
             out.rope_profile = *rope.value();
             out.has_rope_profile = true;
             out.native_max_seq_len =
-                shelf::qwen_backbone::rope_max_seq_len_cap(out.rope_profile);
+                shelf::models::rope_max_seq_len_cap(out.rope_profile);
         }
     }
     if (caps.max_context_limit != 0u) {
@@ -106,12 +99,6 @@ Status validate_model_runtime_options(const ModelRuntimeRequest& request,
     return validate_session_config(caps, request);
 }
 
-std::uint32_t pipeline_hidden_width(const std::string& model_dir, ModelClass) {
-    auto probe_res = probe_model(model_dir);
-    if (!probe_res.ok()) return 0u;
-    return probe_res.value().capabilities.parallel.pipeline_hidden_width;
-}
-
 std::size_t mtp_batch_reserve_bytes(
     const runtime::TpRankModel& model,
     const runtime::mtp::MtpDraftGeometry& draft_geometry,
@@ -140,8 +127,11 @@ std::size_t mtp_batch_reserve_bytes(
         options.local_kv_heads =
             static_cast<std::uint32_t>(model.context().local_key_value_heads);
     }
-    const bool fused_verify = resolve_mtp_fused_verify();
-    if (model.uses_qsa_state()) {
+    const bool qsa_ple = model.uses_qsa_state() || model.host_ple_table_bytes() != 0u;
+    const bool fused_verify = runtime::mtp::mtp_fused_verify_enabled_for_target(
+        model.host_offload_expert_bytes() != 0u);
+    options.serial_verify = !fused_verify;
+    if (qsa_ple) {
         if (per_rank_mtp || tp_rank == 0u) {
             shelf::weights::Exl3LinearShape mtp_shape = model.mtp_exl3_linear_shape();
             const auto* head = model.lm_head();

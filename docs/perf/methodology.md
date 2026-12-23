@@ -47,6 +47,16 @@ JSON は特殊な終了 ID だけを除いて全バイト列を UTF-8 として�
   （baseline 側にも同条件で）。
 - 初回プロセスは GPU クロックのランプアップで遅く出るため warmup で除外する。
 
+### Mistral 5 の長文と単独生成の照合
+
+`--max-batch-rows`、`--mk`、DCP、KV 形式、先読み数、同時要求数を記録する。入力処理では固定したトークン列の最終位置で全ロジットの有限性と最大値の ID を検査し、候補転送のパックを切り替えて時間と出力の差を比較する。デコードは同じバッチの再現性と、各入力を単独で生成したときの ID 一致率を別々に記録する。取消後の再利用は同じ並列度の結果と照合する。
+
+### バッチ MTP の比較
+
+Qwen4-35B-A3B の単一 GPU で[バッチ MTP](../developer/gpu_mcu_formal_verification.md#qwen4-35b-a3b-のバッチ-mtp)を調べるときは、同じ入力と生成上限で標準経路、バースト上限 1、複数ラウンドを比較する。採用試行の全系列 ID の SHA-256、受容数と提案数、合計生成速度、最大 VRAM、終了後の KV ページ・系列・GDN の使用数を記録する。実際に選択された経路とラウンド数は速度計測とは別に `SHELF_QWEN4_35B_MEGAKERNEL_DEBUG=1` で確認する。
+
+ドラフトの数値差を調べるときは、先頭ラウンドに加えて部分受容後の異なる入力長を含める。通常のドラフタは前回の確定長で入力を並べ替えるため、系列順を戻し、位置・入力 ID・入力隠れ状態を照合してから各深さの出力を比較する。HeadScreen の候補だけでは全語彙の KLD は求められない。同一の出力層で全語彙の生ロジットを計算し、比較方向と温度を明記する。ターゲットの検証では同じ候補列を与えた場合の一致と、通常生成での出力一致を分けて記録する。
+
 ## 4. production reachability
 
 - source tree にある / CMake に入る / public bench から叩ける ≠ production reachable。
@@ -120,7 +130,7 @@ JSON は特殊な終了 ID だけを除いて全バイト列を UTF-8 として�
 
 非投機の `shelf-bench`（`pp` / `tg`）と、投機ありの日常固定チェックを 1 トラックにまとめる。
 
-- **非投機（native）**: `--shelf-bench`（既定 `build/shelf-bench`）、`--model-dir`、`--device`（既定 `0`）、`--tensor-parallel`（`1|2|4`、既定 `1`）、`--tokens-file`（`pp`/`tg` 用 PSKLDTOK）、`--pp-lengths 128,512,2048,8192`、`--contexts 0,2048,8192`、`--tg-tokens 256`、`--repeats 5`、`--warmup 1`。
+- **非投機（native）**: `--shelf-bench`（既定 `build/shelf-bench`）、`--model-dir`、`--device`（既定 `0`）、`--tensor-parallel`（2 の累乗、既定 `1`）、`--tokens-file`（`pp`/`tg` 用 PSKLDTOK）、`--pp-lengths 128,512,2048,8192`、`--contexts 0,2048,8192`、`--tg-tokens 256`、`--repeats 5`、`--warmup 1`。
 - **投機固定チェック**: `--spec-endpoint URL` または `--spec-cmd COMMAND` で追加する（投機のみ実行する場合は `--model-dir` を省略可能）。
   - `temperature=0`、**`--spec-max-tokens` の既定値・下限はともに `1024`**。実測 `completion_tokens` が 1,024 未満または未返却の場合は失敗として記録する。
   - `--spec-cmd` はシェル展開せず起動し、stdin に chat 要求 JSON を渡し、stdout から `output_text`, `completion_tokens`, `decode_tok_s`（および任意の round 統計、または stderr の DFlash2 診断ログ）を受け取る。
@@ -139,7 +149,7 @@ JSON は特殊な終了 ID だけを除いて全バイト列を UTF-8 として�
   - `--conditions PATH` で同条件比較用の構成 JSON（必須キー: `gpu`, `weights`, `quantization`, `kv`, `tokenizer`, `chat_template`, `thinking`, `cache`, `tp`, `drafter`, `eos`, `context_limit`, `corpus_sha256`, `server_flags`）を記録する。`render --compare-b` は双方が `full` であり、指定条件・BetterBench 版・コーパス版・モデル名・`corpus_hash`・pass 数・warmup・sampling・nonce 設定が一致した場合のみ比較値と速度比を表示する。
 - **測定上の注意**:
   - **update 粒度の差**: `shelf-compute` はトークン 1 個ごとに SSE を送出するため、BetterBench は 1 token/update として ITL を報告する。`tok/update` は送信単位であり受理長ではなく比較に使えない。`decode_tok_s` と `ttft_ms` を主比較軸とする。
-  - **server 再起動と診断環境変数**: per-request state は起動時に `max_concurrent_requests` 分 pre-allocate されるが、プロセス間で状態を持ち越さないためカテゴリ独立測定では server を再起動する。`SHELF_DFLASH2_SERVE_STATS=1` で終了時に `DFLASH2_STAGE` / `DFLASH2_POSITION=` / `DFLASH2_VERIFY_ROWS_PER_ROUND` を出力でき、`SHELF_BATCH_TRACE=1` で step ごとの `arena_used` の回帰を確認できる。
+  - **server 再起動と診断環境変数**: per-request state は起動時に `max_concurrent_requests` 分 pre-allocate されるが、プロセス間で状態を持ち越さないためカテゴリ独立測定では server を再起動する。カテゴリ独立測定では各カテゴリ開始前に server を再起動して状態を初期化する。
 
 ### 9.5 Track C（実タスク: 凍結 `real-v1`）
 
@@ -322,7 +332,7 @@ top-1 と KL を主指標とし、PPL は参照値として扱う。
 
 ## Hy4-flash の適応 DFly2
 
-同じ入力 ID、生成長、placement、EP/TP 構成で AR と DFly2 の greedy 出力を照合する。`--dump-logits` は単一要求の最終 prefill 行を FP32 で保存するため、同じ並列構成の基準ビルドとバイト単位で比較できる。バッチでは各要求の生成列、`batch_agg_tok_s`、`draft_rounds`、`accepted`、`k_switches` を記録する。通常の AR に退避する境界の測定では同時要求数 7、8、15、16 を区別する。
+同じ入力 ID、生成長、placement、TP 構成で AR と DFly2 の greedy 出力を照合する。`--dump-logits` は単一要求の最終 prefill 行を FP32 で保存するため、同じ並列構成の基準ビルドとバイト単位で比較できる。バッチでは各要求の生成列、`batch_agg_tok_s`、`draft_rounds`、`accepted`、`k_switches` を記録する。通常の AR に退避する境界の測定では同時要求数 7、8、15、16 を区別する。
 
 粗射影の比較では `SHELF_HY4_DFLY_SINGLE_GPU`、`SHELF_HY4_DFLY_HEAD_SCREEN`、`SHELF_HY4_DFLY_HEAD_SCREEN_HOT`、候補数と Graph の設定を記録する。初回の表構築時間は `dfly_head_build_ms`、各 rank の予約量は `request` と `committed` で確認する。追加で区間を測る場合は `SHELF_HY4_PERF_STATS=1` を指定する。
 

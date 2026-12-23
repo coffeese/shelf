@@ -2,43 +2,42 @@
 
 #include <shelf/inference/state/ple_conv_state_pool.h>
 #include <shelf/inference/state/qsa_state_pool.h>
-#include <shelf/kernels/optimized/qsa.h>
+#include <shelf/kernels/kv_types.h>
+#include <shelf/kernels/arch/qsa/qsa.h>
+#include <shelf/io/safetensors_reader.h>
 #include <shelf/models/common/moe/expert_cache.h>
-#include <shelf/models/common/qwen_backbone/ple/table.h>
-#include <shelf/models/common/qwen_hybrid/gdn_state_layout.h>
-#include <shelf/models/common/qwen_hybrid/mtp_draft_geometry.h>
-#include <shelf/models/common/qwen_hybrid/tensor_partition.h>
+#include <shelf/models/qwen4/ple/table.h>
+#include <shelf/models/qwen35/model/mtp_draft_geometry.h>
+#include <shelf/models/qwen4/model/gdn_state_layout.h>
+#include <shelf/models/qwen4/model/mtp_draft_geometry.h>
 #include <shelf/models/hunyuan_dense/model/config.h>
 #include <shelf/models/hunyuan_dense/model/executor_definition.h>
 #include <shelf/models/hunyuan_dense/weights/model_weights.h>
+#include <shelf/models/muse_glimmer/model/config.h>
+#include <shelf/models/muse_glimmer/kernels/sparse_attention.h>
+#include <shelf/models/muse_glimmer/model/executor_definition.h>
+#include <shelf/models/muse_glimmer/weights/model_weights.h>
+#include <shelf/models/muse_glimmer/weights/tp_rank_model.h>
 #include <shelf/models/plamo3/model/config.h>
 #include <shelf/models/plamo3/model/executor_definition.h>
 #include <shelf/models/plamo3/weights/model_weights.h>
 #include <shelf/models/qwen35/model/executor_definition.h>
 #include <shelf/models/qwen35/model/executor_footprint.h>
 #include <shelf/models/qwen35/model/gdn_state_layout.h>
-#include <shelf/models/qwen35/model/looped_adapter.h>
-#include <shelf/models/qwen35/model/lower_to_primitives.h>
+#include <shelf/models/qwen35/model/direct_forward.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
 #include <shelf/models/qwen35/model/qwen35_model.h>
 #include <shelf/models/qwen35/model/rope_profile.h>
-#include <shelf/models/qwen35/moe/model/executor_footprint.h>
-#include <shelf/models/qwen35/moe/model/lower_to_primitives.h>
-#include <shelf/models/qwen35/moe/model/qwen35moe_config.h>
-#include <shelf/models/qwen35/moe/model/qwen35moe_model.h>
-#include <shelf/models/qwen35/moe/weights/pipeline_stage_model.h>
-#include <shelf/models/qwen35/moe/weights/tp_rank_model.h>
-#include <shelf/models/qwen35/weights/pipeline_stage_model.h>
 #include <shelf/models/qwen35/weights/tp_rank_model.h>
-#include <shelf/models/qwen4/exp/looped_adapter.h>
 #include <shelf/models/qwen4/exp/model.h>
-#include <shelf/models/qwen4/exp/pipeline_stage_model.h>
 #include <shelf/models/qwen4/exp/tp_rank_model.h>
 #include <shelf/models/qwen4/exp/weights.h>
 #include <shelf/models/qwen4/model/config.h>
+#include <shelf/models/qwen4/model/logical_names.h>
+#include <shelf/models/qwen4/model/mcu_batch_mtp.h>
 #include <shelf/models/qwen4/model/mtp_verify.h>
 #include <shelf/models/qwen4/model/executor_footprint.h>
-#include <shelf/models/qwen4/model/lower_to_primitives.h>
+#include <shelf/models/qwen4/model/direct_forward.h>
 #include <shelf/models/qwen4/model/state_pool_layouts.h>
 #include <shelf/models/qwen4/moe/config.h>
 #include <shelf/models/qwen4/moe/executor_definition.h>
@@ -61,6 +60,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace shelf::models {
@@ -98,6 +99,178 @@ std::string json_string_or(const nlohmann::json& obj, const char* key) {
     auto it = obj.find(key);
     if (it != obj.end() && it->is_string()) return it->get<std::string>();
     return {};
+}
+
+bool read_safetensors_header_names(const std::filesystem::path& path,
+                                   std::unordered_set<std::string>& out_names) {
+    out_names.clear();
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return false;
+    std::uint8_t raw_len[8]{};
+    in.read(reinterpret_cast<char*>(raw_len), 8);
+    if (in.gcount() != 8) return false;
+    std::uint64_t header_len = 0u;
+    for (int i = 0; i < 8; ++i) {
+        header_len |= static_cast<std::uint64_t>(raw_len[i]) << (8 * i);
+    }
+    constexpr std::uint64_t kMaxHeaderBytes = 64ull * 1024ull * 1024ull;
+    if (header_len == 0u || header_len > kMaxHeaderBytes) return false;
+    auto reader = io::SafetensorsReader::open(path.string());
+    if (!reader.ok()) return false;
+    auto names = reader.value().list_tensors();
+    if (!names.ok()) return false;
+    out_names.insert(names.value().begin(), names.value().end());
+    return true;
+}
+
+bool is_safe_relative_shard_path(const std::string& shard) {
+    if (shard.empty() || shard.find('\0') != std::string::npos) return false;
+    const std::filesystem::path p(shard);
+    if (p.is_absolute()) return false;
+    for (const auto& part : p) {
+        if (part == "..") return false;
+    }
+    return true;
+}
+
+std::unordered_set<std::string> checkpoint_mtp_names(const std::filesystem::path& root) {
+    std::error_code ec;
+    std::unordered_map<std::string, std::unordered_set<std::string>> payloads;
+    const std::filesystem::path manifest = root / quantization::manifest::kQuantizedMetadataFile;
+    if (std::filesystem::is_regular_file(manifest, ec) && !ec) {
+        std::ifstream mf(manifest);
+        if (!mf.is_open()) return {};
+        nlohmann::json data = nlohmann::json::parse(mf, nullptr, false);
+        if (data.is_discarded() || !data.is_object()) return {};
+        auto tensors_it = data.find("tensors");
+        if (tensors_it == data.end() || !tensors_it->is_object()) return {};
+        for (auto it = tensors_it->begin(); it != tensors_it->end(); ++it) {
+            if (!it.key().starts_with("mtp.")) continue;
+            if (!it.value().is_object()) return {};
+            const auto& desc = it.value();
+            std::unordered_set<std::string> refs;
+            auto collect_ref = [&](const nlohmann::json& entry) {
+                if (!entry.is_object()) return;
+                auto t_it = entry.find("tensor");
+                if (t_it != entry.end() && t_it->is_string() && !t_it->get_ref<const std::string&>().empty()) {
+                    refs.insert(t_it->get<std::string>());
+                }
+            };
+            auto p_it = desc.find("payloads");
+            if (p_it != desc.end()) {
+                if (!p_it->is_array()) return {};
+                for (const auto& entry : *p_it) {
+                    if (json_string_or(entry, "tensor").empty()) return {};
+                    collect_ref(entry);
+                }
+            } else {
+                for (auto vit = desc.begin(); vit != desc.end(); ++vit) {
+                    collect_ref(vit.value());
+                }
+            }
+            if (refs.empty()) return {};
+            payloads.emplace(it.key(), std::move(refs));
+        }
+        if (payloads.empty()) return {};
+    }
+
+    std::unordered_set<std::string> physical_names;
+    const std::filesystem::path index = root / "model.safetensors.index.json";
+    ec.clear();
+    if (std::filesystem::is_regular_file(index, ec)) {
+        std::ifstream idx(index);
+        if (!idx.is_open()) return {};
+        nlohmann::json data = nlohmann::json::parse(idx, nullptr, false);
+        if (data.is_discarded() || !data.is_object()) return {};
+        auto wm_it = data.find("weight_map");
+        if (wm_it == data.end() || !wm_it->is_object()) return {};
+        std::unordered_set<std::string> wanted;
+        if (!payloads.empty()) {
+            for (const auto& [logical, refs] : payloads) {
+                (void)logical;
+                wanted.insert(refs.begin(), refs.end());
+            }
+        } else {
+            for (auto it = wm_it->begin(); it != wm_it->end(); ++it) {
+                if (it.key().starts_with("mtp.")) wanted.insert(it.key());
+            }
+        }
+        std::unordered_map<std::string, std::unordered_set<std::string>> shards;
+        for (const auto& name : wanted) {
+            auto wit = wm_it->find(name);
+            if (wit == wm_it->end() || !wit->is_string()) return {};
+            const std::string shard = wit->get<std::string>();
+            if (!is_safe_relative_shard_path(shard)) return {};
+            shards[shard].insert(name);
+        }
+        for (const auto& [shard, keys] : shards) {
+            std::unordered_set<std::string> shard_names;
+            if (!read_safetensors_header_names(root / shard, shard_names)) return {};
+            for (const auto& key : keys) {
+                if (shard_names.find(key) == shard_names.end()) return {};
+            }
+        }
+        physical_names = std::move(wanted);
+    } else {
+        if (!read_safetensors_header_names(root / "model.safetensors", physical_names)) {
+            return {};
+        }
+    }
+
+    std::unordered_set<std::string> out;
+    if (!payloads.empty()) {
+        for (const auto& [logical, refs] : payloads) {
+            bool all_present = true;
+            for (const auto& ref : refs) {
+                if (physical_names.find(ref) == physical_names.end()) {
+                    all_present = false;
+                    break;
+                }
+            }
+            if (!all_present) return {};
+            out.insert(logical);
+        }
+        return out;
+    }
+    for (const auto& name : physical_names) {
+        if (name.starts_with("mtp.")) out.insert(name);
+    }
+    return out;
+}
+
+bool checkpoint_has_embedded_mtp(const std::string& model_dir, ModelClass family,
+                                 const nlohmann::json& text) {
+    const auto names = checkpoint_mtp_names(model_dir);
+    if (names.empty()) return false;
+    auto present = [&](const std::string& name) {
+        if (names.contains(name)) return true;
+        if (!name.ends_with(".weight")) return false;
+        const std::string prefix = name.substr(0, name.size() - 7u);
+        if (names.contains(prefix + ".int8_w32")) {
+            return names.contains(prefix + ".int8_w32_scales");
+        }
+        return names.contains(prefix + ".trellis") && names.contains(prefix + ".suh") &&
+               names.contains(prefix + ".svh") && names.contains(prefix + ".mul1");
+    };
+    if (family == ModelClass::Qwen4Exp || family == ModelClass::Qwen4Moe) {
+        const auto experts = text.find("num_experts");
+        if (experts == text.end() || !experts->is_number_unsigned()) return false;
+        const auto count = experts->get<std::uint64_t>();
+        if (count == 0u || count > names.size() / 3u) return false;
+        const auto required = qwen4::mtp_names(static_cast<std::uint32_t>(count));
+        return std::all_of(required.begin(), required.end(), present);
+    }
+    auto required = qwen35::hf_layer_body_names("mtp.layers.0.", false);
+    required.insert(required.end(), {"mtp.fc.weight", "mtp.norm.weight",
+        "mtp.pre_fc_norm_hidden.weight", "mtp.pre_fc_norm_embedding.weight"});
+    for (const auto& name : names) {
+        if (name.starts_with("mtp.layers.") && !name.starts_with("mtp.layers.0.")) return false;
+    }
+    required.insert(required.end(), {"mtp.layers.0.mlp.gate_proj.weight",
+        "mtp.layers.0.mlp.up_proj.weight", "mtp.layers.0.mlp.down_proj.weight"});
+    return std::all_of(required.begin(), required.end(), present);
 }
 
 using ParallelEncoding = quantization::manifest::QuantizedEncoding;
@@ -140,7 +313,8 @@ Result<ParallelEncoding> parallel_encoding(const std::string& model_dir, bool mo
     }
 }
 
-bool hybrid_heads_divisible(const shelf::qwen_hybrid::QwenHybridConfig& tc,
+template <typename Config>
+bool hybrid_heads_divisible(const Config& tc,
                             std::uint32_t degree,
                             bool allow_kv_replication) {
     if (degree == 0u || tc.num_attention_heads == 0u || tc.num_key_value_heads == 0u ||
@@ -154,51 +328,123 @@ bool hybrid_heads_divisible(const shelf::qwen_hybrid::QwenHybridConfig& tc,
 
 Status unsupported_auto_device_count(std::uint32_t device_count) {
     const std::string msg =
-        "automatic multi-GPU selection requires 2 or 4 GPUs (got " +
+        "automatic multi-GPU selection requires a power-of-two GPU count (got " +
         std::to_string(device_count) +
-        "); pass 1, 2, or 4 --device entries or specify --tensor-parallel / --expert-parallel / --pipeline-parallel explicitly";
+        "); pass 1, 2, 4, 8, ... --device entries or specify --tensor-parallel explicitly";
     return Status::invalid_argument(msg.c_str(), __FILE__, __LINE__);
 }
 
 std::uint32_t resolve_moe_host_experts(const ModelLoadConfig& config) noexcept {
     if (config.moe_host_experts != 0u) return config.moe_host_experts;
-    const auto& proc = core::process_runtime_tuning();
-    if (proc.moe_host_experts != 0u) return proc.moe_host_experts;
-    if (const char* env = std::getenv("SHELF_MOE_HOST_EXPERTS")) {
-        return static_cast<std::uint32_t>(std::strtoul(env, nullptr, 10));
-    }
-    return 0u;
+    return core::process_runtime_tuning().moe_host_experts;
 }
 
 bool resolve_moe_cpu(const ModelLoadConfig& config) noexcept {
-    if (config.moe_cpu_hybrid) return true;
-    const auto& proc = core::process_runtime_tuning();
-    if (proc.moe_cpu) return true;
-    const char* env = std::getenv("SHELF_MOE_CPU");
-    return env != nullptr && std::strcmp(env, "1") == 0;
+    return config.moe_cpu_hybrid || core::process_runtime_tuning().moe_cpu;
 }
 
 std::optional<bool> resolve_lm_head_int8(const ModelLoadConfig& config) noexcept {
-    if (config.lm_head_int8_w32.has_value()) return config.lm_head_int8_w32;
-    const auto& proc = core::process_runtime_tuning();
-    if (proc.lm_head_int8.has_value()) return proc.lm_head_int8;
-    if (const char* env = std::getenv("SHELF_LM_HEAD_INT8")) {
-        return std::strtoul(env, nullptr, 10) != 0u;
-    }
-    return std::nullopt;
+    return config.lm_head_int8_w32;
 }
 
-bool resolve_mtp_fused_verify() noexcept {
-    const auto& proc = core::process_runtime_tuning();
-    if (proc.mtp_fused_verify.has_value()) return *proc.mtp_fused_verify;
-    const char* env = std::getenv("SHELF_MTP_FUSED_VERIFY");
-    return env == nullptr || (env[0] != '\0' && env[0] != '0');
-}
-
-std::vector<state::StateSpec> make_hybrid_state_specs(
-    const shelf::qwen_hybrid::QwenHybridConfig& tc) {
+std::vector<state::StateSpec> make_dense_kv_state_specs(std::size_t num_layers) {
     std::vector<state::StateSpec> specs;
-    const auto topo = shelf::qwen_hybrid::count_layer_topology(tc);
+    if (num_layers > 0u) {
+        state::StateSpec kv;
+        kv.state_id = state::kStateIdKvCache;
+        kv.debug_name = "kv_cache";
+        kv.trait = state::StateTrait::PagedToken;
+        kv.num_layers = static_cast<std::uint32_t>(num_layers);
+        kv.participates_in_prefix_cache = true;
+        kv.participates_in_spec_rollback = false;
+        kv.participates_in_kv_banker = true;
+        specs.push_back(std::move(kv));
+    }
+    return specs;
+}
+
+inline state::GdnStatePoolLayout make_family_gdn_state_layout(
+    const shelf::qwen35::Qwen35TextConfig& tc) {
+    return shelf::qwen35::make_qwen35_gdn_state_layout(tc);
+}
+
+inline state::GdnStatePoolLayout make_family_gdn_state_layout(
+    const shelf::qwen4::Qwen4TextConfig& tc) {
+    return shelf::qwen4::make_gdn_state_layout(tc);
+}
+
+template <typename Config>
+ModelRuntimeInfo make_hybrid_runtime_info(
+    const Config& tc,
+    const ModelCapabilities& caps) noexcept {
+    const auto topo = count_layer_topology(tc);
+    ModelRuntimeInfo info{};
+    info.vocab_size = static_cast<std::uint32_t>(tc.vocab_size);
+    info.hidden_size = static_cast<std::uint32_t>(tc.hidden_size);
+    info.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
+    info.num_full_attention_layers = static_cast<std::uint32_t>(topo.attention_layers);
+    info.num_attention_heads = static_cast<std::uint32_t>(tc.num_attention_heads);
+    info.num_kv_heads = static_cast<std::uint32_t>(tc.num_key_value_heads);
+    info.head_dim = static_cast<std::uint32_t>(tc.attention_head_dim);
+    info.stop_tokens = tc.stop_tokens;
+    info.supports_prefix_cache = caps.supports_prefix_cache;
+    info.has_recurrent_state = topo.gdn_layers > 0u;
+    return info;
+}
+
+template <typename Config>
+ModelInfo make_hybrid_model_info(
+    const Config& tc,
+    const ModelCapabilities& caps) {
+    ModelInfo info;
+    const auto gdn_layout = make_family_gdn_state_layout(tc);
+    const auto topology = count_layer_topology(tc);
+    info.family_name = caps.display_name;
+    info.hidden_size = tc.hidden_size;
+    info.num_hidden_layers = tc.num_hidden_layers;
+    info.num_attention_heads = tc.num_attention_heads;
+    info.num_key_value_heads = tc.num_key_value_heads;
+    info.attention_head_dim = tc.attention_head_dim;
+    info.linear_num_key_heads = tc.linear_num_key_heads;
+    info.vocab_size = tc.vocab_size;
+    info.gdn_layers = gdn_layout.num_gdn_states;
+    info.attention_layers = topology.attention_layers;
+    info.gdn_num_value_heads = gdn_layout.num_v_heads;
+    info.gdn_key_head_dim = gdn_layout.head_k;
+    info.gdn_value_head_dim = gdn_layout.head_v;
+    info.gdn_conv_dim = gdn_layout.conv_dim;
+    info.gdn_conv_history = gdn_layout.conv_history;
+    return info;
+}
+
+ModelInfo make_dense_model_info(
+    const ModelRuntimeInfo& rt,
+    const ModelCapabilities& caps) {
+    ModelInfo info;
+    info.family_name = caps.display_name;
+    info.hidden_size = rt.hidden_size;
+    info.num_hidden_layers = rt.num_layers;
+    info.num_attention_heads = rt.num_attention_heads;
+    info.num_key_value_heads = rt.num_kv_heads;
+    info.attention_head_dim = rt.head_dim;
+    info.vocab_size = rt.vocab_size;
+    info.attention_layers = rt.num_full_attention_layers;
+    return info;
+}
+
+template <typename Config>
+state::GdnStatePoolLayout make_hybrid_gdn_layout(
+    const Config& tc,
+    std::uint32_t eff_gdn_layers) noexcept {
+    if (eff_gdn_layers == 0u) return {};
+    return make_family_gdn_state_layout(tc);
+}
+
+template <typename Config>
+std::vector<state::StateSpec> make_hybrid_state_specs(
+    const Config& tc) {
+    std::vector<state::StateSpec> specs;
+    const auto topo = count_layer_topology(tc);
     if (topo.attention_layers > 0u) {
         state::StateSpec kv;
         kv.state_id = state::kStateIdKvCache;
@@ -210,7 +456,7 @@ std::vector<state::StateSpec> make_hybrid_state_specs(
         kv.participates_in_kv_banker = true;
         specs.push_back(std::move(kv));
     }
-    const auto gdn_layout = shelf::qwen_hybrid::make_gdn_state_layout(tc);
+    const auto gdn_layout = make_family_gdn_state_layout(tc);
     if (gdn_layout.num_gdn_states > 0u) {
         state::StateSpec gdn;
         gdn.state_id = state::kStateIdGdn;
@@ -255,38 +501,14 @@ std::vector<state::StateSpec> make_qwen4_state_specs(
     return specs;
 }
 
-std::uint32_t compute_effective_attention_layers(
-    const shelf::qwen_hybrid::QwenHybridConfig& tc,
-    std::uint32_t loop_depth,
-    std::uint32_t core_start,
-    std::uint32_t core_end) noexcept {
-    std::uint32_t base = static_cast<std::uint32_t>(
-        shelf::qwen_hybrid::count_layer_topology(tc).attention_layers);
-    if (loop_depth <= 1u || core_end <= core_start || core_end > tc.num_hidden_layers) {
-        return base;
-    }
-    const std::uint32_t extra = loop_depth - 1u;
-    for (std::uint32_t l = core_start; l < core_end; ++l) {
-        if (!shelf::qwen_hybrid::layer_is_gdn(tc, l)) base += extra;
-    }
-    return base;
+template <typename Config>
+std::uint32_t compute_effective_attention_layers(const Config& tc) noexcept {
+    return static_cast<std::uint32_t>(count_layer_topology(tc).attention_layers);
 }
 
-std::uint32_t compute_effective_gdn_layers(
-    const shelf::qwen_hybrid::QwenHybridConfig& tc,
-    std::uint32_t loop_depth,
-    std::uint32_t core_start,
-    std::uint32_t core_end) noexcept {
-    std::uint32_t base = static_cast<std::uint32_t>(
-        shelf::qwen_hybrid::count_layer_topology(tc).gdn_layers);
-    if (loop_depth <= 1u || core_end <= core_start || core_end > tc.num_hidden_layers) {
-        return base;
-    }
-    const std::uint32_t extra = loop_depth - 1u;
-    for (std::uint32_t l = core_start; l < core_end; ++l) {
-        if (shelf::qwen_hybrid::layer_is_gdn(tc, l)) base += extra;
-    }
-    return base;
+template <typename Config>
+std::uint32_t compute_effective_gdn_layers(const Config& tc) noexcept {
+    return static_cast<std::uint32_t>(count_layer_topology(tc).gdn_layers);
 }
 
 void merge_workspace_req(std::vector<weights::FormatWorkspaceRequirement>& out,
@@ -311,8 +533,6 @@ ModelCapabilities make_qwen35_dense_capabilities(bool tie_word_embeddings) {
     caps.family_id = "qwen35_dense";
     caps.display_name = "dense";
     caps.parallel.supports_tp = true;
-    caps.parallel.supports_pp = true;
-    caps.parallel.supports_ep = false;
     caps.parallel.preferred_tp_combine = runtime::TpCombineBackend::StreamSignal;
     caps.spec.supports_dflash2 = true;
     caps.spec.dflash2_requires_host_token_ids = false;
@@ -320,30 +540,6 @@ ModelCapabilities make_qwen35_dense_capabilities(bool tie_word_embeddings) {
     caps.spec.dflash2_max_drafts = 0u;
     caps.spec.supports_embedded_drafter = true;
     caps.supports_prefix_cache = true;
-    caps.supports_looped_adapter = true;
-    caps.supports_rotg4_kv = true;
-    caps.allow_rope_override = true;
-    caps.embed_tensor_name = "model.language_model.embed_tokens.weight";
-    caps.lm_head_tensor_name = "model.language_model.lm_head.weight";
-    caps.tie_word_embeddings = tie_word_embeddings;
-    return caps;
-}
-
-ModelCapabilities make_qwen35_moe_capabilities(bool tie_word_embeddings) {
-    ModelCapabilities caps;
-    caps.family_id = "qwen35_moe";
-    caps.display_name = "moe";
-    caps.parallel.supports_tp = true;
-    caps.parallel.supports_pp = true;
-    caps.parallel.supports_ep = true;
-    caps.parallel.preferred_tp_combine = runtime::TpCombineBackend::Event;
-    caps.spec.supports_dflash2 = true;
-    caps.spec.dflash2_requires_host_token_ids = false;
-    caps.spec.dflash2_supports_private_weights = true;
-    caps.spec.dflash2_max_drafts = 0u;
-    caps.spec.supports_embedded_drafter = true;
-    caps.supports_prefix_cache = true;
-    caps.supports_looped_adapter = false;
     caps.supports_rotg4_kv = true;
     caps.allow_rope_override = true;
     caps.embed_tensor_name = "model.language_model.embed_tokens.weight";
@@ -358,10 +554,6 @@ ModelCapabilities make_qwen4_capabilities(const shelf::qwen4::Qwen4TextConfig& t
     caps.family_id = "qwen4";
     caps.display_name = "moe";
     caps.parallel.supports_tp = true;
-    caps.parallel.supports_pp = !is_qwen4_moe_fp8;
-    caps.parallel.supports_ep = true;
-    caps.parallel.pipeline_hidden_width =
-        static_cast<std::uint32_t>(tc.hc_count * tc.hidden_size);
     caps.parallel.preferred_tp_combine = is_qwen4_moe_fp8
         ? runtime::TpCombineBackend::Event
         : runtime::TpCombineBackend::StreamSignal;
@@ -375,7 +567,6 @@ ModelCapabilities make_qwen4_capabilities(const shelf::qwen4::Qwen4TextConfig& t
         static_cast<std::uint32_t>(tc.hc_count * tc.hidden_size);
     caps.spec.embedded_drafter_per_rank = true;
     caps.supports_prefix_cache = true;
-    caps.supports_looped_adapter = !is_qwen4_moe_fp8;
     caps.supports_rotg4_kv = true;
     caps.allow_rope_override = true;
     caps.embed_tensor_name = "model.language_model.embed_tokens.weight";
@@ -389,12 +580,9 @@ ModelCapabilities make_plamo3_capabilities() {
     caps.family_id = "plamo3";
     caps.display_name = "plamo3";
     caps.parallel.supports_tp = false;
-    caps.parallel.supports_pp = false;
-    caps.parallel.supports_ep = false;
     caps.spec.supports_dflash2 = false;
     caps.spec.supports_embedded_drafter = false;
     caps.supports_prefix_cache = true;
-    caps.supports_looped_adapter = false;
     caps.supports_rotg4_kv = false;
     caps.max_context_limit = 2048u;
     caps.fixed_auto_context = true;
@@ -410,18 +598,44 @@ ModelCapabilities make_hunyuan_dense_capabilities(const shelf::hunyuan_dense::Co
     caps.family_id = "hunyuan_v1_dense";
     caps.display_name = "hunyuan_v1_dense";
     caps.parallel.supports_tp = false;
-    caps.parallel.supports_pp = false;
-    caps.parallel.supports_ep = false;
-    caps.spec.supports_dflash2 = false;
+    caps.spec.supports_dflash2 = true;
+    caps.spec.dflash2_requires_host_token_ids = false;
+    caps.spec.dflash2_supports_private_weights = false;
+    caps.spec.dflash2_max_drafts = 15u;
     caps.spec.supports_embedded_drafter = false;
     caps.supports_prefix_cache = true;
-    caps.supports_looped_adapter = false;
     caps.supports_rotg4_kv = false;
     caps.max_context_limit = static_cast<std::uint32_t>(cfg.max_position_embeddings);
     caps.allow_rope_override = true;
     caps.embed_tensor_name = "model.embed_tokens.weight";
     caps.lm_head_tensor_name = "lm_head.weight";
     caps.tie_word_embeddings = cfg.tie_word_embeddings;
+    return caps;
+}
+
+ModelCapabilities make_muse_glimmer_capabilities(const shelf::muse_glimmer::Config& cfg) {
+    ModelCapabilities caps;
+    caps.family_id = "muse_glimmer";
+    caps.display_name = "muse_glimmer";
+    caps.parallel.supports_tp = true;
+    caps.parallel.preferred_tp_combine = runtime::TpCombineBackend::StreamSignal;
+    caps.spec.supports_dflash2 = true;
+    caps.spec.dflash2_requires_host_token_ids = false;
+    caps.spec.dflash2_supports_private_weights = false;
+    caps.spec.default_dflash2_drafts = 15u;
+    caps.spec.dflash2_max_drafts = 15u;
+    caps.spec.supports_embedded_drafter = false;
+    caps.supports_prefix_cache = true;
+    caps.supports_rotg4_kv = cfg.head_dim == 0u ||
+        kernel::rotg4_head_dim_supported(static_cast<std::uint32_t>(cfg.head_dim));
+    caps.default_rotg4_kv_dtype = "rotg4:k5v4";
+    caps.max_context_limit = static_cast<std::uint32_t>(cfg.max_position_embeddings);
+    caps.allow_rope_override = false;
+    caps.embed_tensor_name = cfg.tensor_prefix + "embed_tokens.weight";
+    caps.lm_head_tensor_name = "lm_head.weight";
+    caps.tie_word_embeddings = cfg.tie_word_embeddings;
+    caps.output_multiplier = static_cast<float>(cfg.output_multiplier);
+    caps.final_logit_softcapping = static_cast<float>(cfg.final_logit_softcapping);
     return caps;
 }
 
@@ -444,8 +658,16 @@ public:
     const runtime::ModelGeometry& geometry() const noexcept override { return geometry_; }
     ModelFamily family() const noexcept override { return ModelFamily::Dense; }
     bool runs_grouped_experts() const noexcept override { return false; }
-    const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const noexcept override {
-        return model_->text_config();
+    const ModelRuntimeInfo& runtime_info() const noexcept override { return runtime_info_; }
+    ModelInfo model_info() const override {
+        ModelInfo info = make_hybrid_model_info(model_->text_config(), caps_);
+        info.has_intermediate_size = true;
+        info.intermediate_size = model_->text_config().ffn.intermediate_size;
+        return info;
+    }
+    state::GdnStatePoolLayout gdn_state_layout() const noexcept override {
+        return make_hybrid_gdn_layout(
+            model_->text_config(), effective_gdn_layers());
     }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t) const override {
@@ -508,13 +730,18 @@ public:
                 __FILE__, __LINE__);
         }
         runtime::mtp::MtpDrafterInput input;
-        input.geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
+        input.geometry = make_mtp_draft_geometry(model_->text_config());
         input.embed_tokens = &model_->weights().embed_tokens;
         input.token_row_intermediate = model_->text_config().ffn.intermediate_size;
-        auto lowered = shelf::qwen35::lower_qwen35_mtp_to_primitives(
-            model_->text_config(), model_->weights(), options.rope_profile, lm_head_override);
-        if (!lowered.ok()) return lowered.status();
-        input.lowered = lowered.release();
+        auto direct_mtp = shelf::qwen35::build_qwen35_mtp_direct_forward(
+            model_->text_config(), model_->weights(), options.rope_profile, lm_head_override,
+            options.max_batch_rows != 0u ? options.max_batch_rows : 64u,
+            options.verify_drafts() + 2u);
+        if (!direct_mtp.ok()) return direct_mtp.status();
+        auto built_mtp = direct_mtp.release();
+        input.lowered.weights = std::move(built_mtp.weights);
+        input.lowered.parameters = std::move(built_mtp.parameters);
+        input.direct_forward = std::move(built_mtp.hooks);
         return input;
     }
 
@@ -522,7 +749,7 @@ public:
         const runtime::mtp::MtpDrafterConfig& options) const override {
         if (!has_mtp_block()) return 0u;
         const auto draft_geometry =
-            shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
+            make_mtp_draft_geometry(model_->text_config());
         const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(model_->text_config());
         const bool exl3_ws = shelf::qwen35::uses_exl3_linear(model_->weights());
         return runtime::mtp::mtp_drafter_reserve_bytes(
@@ -539,7 +766,7 @@ public:
         runtime::mtp::MtpDrafterConfig per_request = options;
         per_request.allocate_spec_buffers = false;
         const auto draft_geometry =
-            shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
+            make_mtp_draft_geometry(model_->text_config());
         const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(model_->text_config());
         const bool exl3_ws = shelf::qwen35::uses_exl3_linear(model_->weights());
         const std::size_t drafter = runtime::mtp::mtp_drafter_reserve_bytes(
@@ -550,48 +777,15 @@ public:
         return drafter * max_requests + state;
     }
 
-    Status load_looped_adapter(
-        const std::string& adapter_path,
-        const std::string& model_dir,
-        std::uint32_t loop_depth,
-        gpu::GpuArena& arena,
-        hipStream_t stream) override {
-        if (owned_ == nullptr) {
-            return Status::unsupported("cannot attach looped adapter to borrowed model",
-                                       __FILE__, __LINE__);
-        }
-        auto res = shelf::qwen35::load_looped_adapter_weights(
-            adapter_path, owned_->text_config(), model_dir, loop_depth, arena, stream);
-        if (!res.ok()) return res.status();
-        auto ptr = std::make_shared<shelf::qwen35::LoopedAdapterWeights>(res.release());
-        owned_->set_looped_adapter(std::move(ptr));
-        return Status::make_ok();
+    std::uint32_t effective_attention_layers() const noexcept override {
+        return compute_effective_attention_layers(model_->text_config());
     }
 
-    bool has_looped_adapter() const noexcept override {
-        return model_->looped_adapter() != nullptr;
-    }
-
-    std::uint32_t effective_attention_layers(std::uint32_t loop_depth) const noexcept override {
-        const auto* la = model_->looped_adapter();
-        return compute_effective_attention_layers(
-            model_->text_config(), loop_depth,
-            la != nullptr ? la->meta.core_start : 0u,
-            la != nullptr ? la->meta.core_end : 0u);
-    }
-
-    std::uint32_t effective_gdn_layers(std::uint32_t loop_depth) const noexcept override {
-        const auto* la = model_->looped_adapter();
-        return compute_effective_gdn_layers(
-            model_->text_config(), loop_depth,
-            la != nullptr ? la->meta.core_start : 0u,
-            la != nullptr ? la->meta.core_end : 0u);
+    std::uint32_t effective_gdn_layers() const noexcept override {
+        return compute_effective_gdn_layers(model_->text_config());
     }
 
     const shelf::qwen35::Qwen35Model* dense_model() const noexcept override { return model_; }
-    const shelf::qwen35::LoopedAdapterWeights* looped_adapter() const noexcept override {
-        return model_->looped_adapter();
-    }
 
 private:
     void init_geometry() {
@@ -599,175 +793,14 @@ private:
         geometry_.hidden_size = tc.hidden_size;
         geometry_.vocab_size = tc.vocab_size;
         geometry_.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
+        runtime_info_ = make_hybrid_runtime_info(tc, caps_);
     }
 
     std::unique_ptr<shelf::qwen35::Qwen35Model> owned_;
     const shelf::qwen35::Qwen35Model* model_ = nullptr;
     ModelCapabilities caps_{};
     runtime::ModelGeometry geometry_{};
-};
-
-class Qwen35MoeInstance final : public IModelInstance {
-public:
-    explicit Qwen35MoeInstance(std::unique_ptr<shelf::qwen35::moe::Qwen35MoeModel> owned)
-        : owned_(std::move(owned)),
-          model_(owned_.get()),
-          caps_(make_qwen35_moe_capabilities(model_->text_config().tie_word_embeddings)) {
-        init_geometry();
-    }
-
-    explicit Qwen35MoeInstance(const shelf::qwen35::moe::Qwen35MoeModel& borrowed)
-        : model_(&borrowed),
-          caps_(make_qwen35_moe_capabilities(model_->text_config().tie_word_embeddings)) {
-        init_geometry();
-    }
-
-    const ModelCapabilities& capabilities() const noexcept override { return caps_; }
-    const runtime::ModelGeometry& geometry() const noexcept override { return geometry_; }
-    ModelFamily family() const noexcept override { return ModelFamily::Moe; }
-    bool runs_grouped_experts() const noexcept override { return true; }
-    const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const noexcept override {
-        return model_->text_config();
-    }
-
-    std::vector<state::StateSpec> state_specs(std::uint32_t) const override {
-        return make_hybrid_state_specs(model_->text_config());
-    }
-
-    ModelMemoryReport memory_report() const noexcept override {
-        ModelMemoryReport r;
-        r.host_pinned_embedding_bytes = model_->weights().pinned_host.used();
-        r.host_offload_expert_bytes = model_->weights().host_experts.used();
-        return r;
-    }
-
-    shelf::weights::Exl3LinearShape exl3_linear_shape() const override {
-        return shelf::qwen35::moe::exl3_linear_shape(model_->weights());
-    }
-
-    std::vector<weights::FormatWorkspaceRequirement> workspace_requirements(
-        std::uint32_t max_batch_rows) const override {
-        std::vector<weights::FormatWorkspaceRequirement> out;
-        merge_workspace_req(out, model_->weights().lm_head, max_batch_rows);
-        for (const auto& l : model_->weights().layers) {
-            merge_workspace_req(out, l.ffn.shared_gate_proj, max_batch_rows);
-            merge_workspace_req(out, l.ffn.shared_up_proj, max_batch_rows);
-            merge_workspace_req(out, l.ffn.shared_down_proj, max_batch_rows);
-        }
-        return out;
-    }
-
-    Result<runtime::ModelDefinition> build_model_definition(
-        const runtime::ExecutorConfig& config) const override {
-        if (config.tp != nullptr && config.tp->tp_size > 1u &&
-            config.tp->global_num_experts == 0u) {
-            return Status::unsupported(
-                "a model with grouped experts needs a tensor parallel context that states its "
-                "expert range: the expert planes are not part of the matrix partition contract",
-                __FILE__, __LINE__);
-        }
-        runtime::ExecutorConfig resolved = config;
-        resolved.exl3_linear_shape = exl3_linear_shape();
-        return shelf::qwen35::moe::build_moe_model_definition(*model_, resolved);
-    }
-
-    const weights::MatrixWeight& embed_tokens() const noexcept override {
-        return model_->weights().embed_tokens;
-    }
-    const weights::MatrixWeight& lm_head() const noexcept override {
-        return model_->weights().lm_head;
-    }
-
-    bool has_mtp_block() const noexcept override {
-        return model_->weights().mtp.has_value();
-    }
-
-    Result<runtime::mtp::MtpDrafterInput> mtp_drafter_input(
-        const runtime::mtp::MtpDrafterConfig& options,
-        const weights::MatrixWeight* lm_head_override) const override {
-        if (!has_mtp_block()) {
-            return Status::unsupported(
-                "the loaded model has no MTP block: load it with the MTP option",
-                __FILE__, __LINE__);
-        }
-        runtime::mtp::MtpDrafterInput input;
-        input.geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
-        input.embed_tokens = &model_->weights().embed_tokens;
-        const std::size_t rows = runtime::mtp::mtp_drafter_rows(options);
-        input.token_row_intermediate = model_->text_config().ffn.shared_expert_intermediate_size;
-        input.grouped_executor_bytes =
-            shelf::qwen35::moe::moe_executor_grouped_bytes(model_->text_config(), rows);
-        auto lowered = shelf::qwen35::moe::lower_qwen35_moe_mtp_to_primitives(
-            model_->text_config(), model_->weights(), options.rope_profile.attention_factor,
-            lm_head_override);
-        if (!lowered.ok()) return lowered.status();
-        input.lowered = lowered.release();
-        return input;
-    }
-
-    std::size_t mtp_drafter_reserve_bytes(
-        const runtime::mtp::MtpDrafterConfig& options) const override {
-        if (!has_mtp_block()) return 0u;
-        const std::size_t rows =
-            runtime::padded_row_count(runtime::mtp::mtp_drafter_rows(options));
-        const std::size_t grouped =
-            shelf::qwen35::moe::moe_executor_grouped_bytes(model_->text_config(), rows);
-        const bool exl3_ws = shelf::qwen35::moe::uses_exl3_linear(model_->weights());
-        const auto draft_geometry =
-            shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
-        const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(model_->text_config());
-        return runtime::mtp::mtp_drafter_reserve_bytes(
-            draft_geometry, options, model_->text_config().ffn.shared_expert_intermediate_size,
-            grouped, exl3_ws, shelf::weights::Exl3LinearShape{}, &target_gdn, 0u, false, 0u);
-    }
-
-    std::size_t mtp_spec_batch_reserve_bytes(
-        const runtime::mtp::MtpDrafterConfig& options,
-        std::size_t max_requests) const override {
-        if (!has_mtp_block()) return 0u;
-        const auto requests = static_cast<std::uint32_t>(max_requests);
-        const auto spec_rows = runtime::mtp::mtp_spec_rows(requests, options.num_drafts, options.copy_drafts);
-        const std::size_t rows = runtime::mtp::mtp_drafter_rows(options);
-        const std::size_t grouped =
-            shelf::qwen35::moe::moe_executor_grouped_bytes(model_->text_config(), rows);
-        const bool exl3_ws = shelf::qwen35::moe::uses_exl3_linear(model_->weights());
-        runtime::mtp::MtpDrafterConfig per_request = options;
-        per_request.allocate_spec_buffers = false;
-        const auto draft_geometry =
-            shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
-        const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(model_->text_config());
-        const std::size_t drafter = runtime::mtp::mtp_drafter_reserve_bytes(
-            draft_geometry, per_request, model_->text_config().ffn.shared_expert_intermediate_size,
-            grouped, exl3_ws, shelf::weights::Exl3LinearShape{}, &target_gdn);
-        const std::size_t state =
-            runtime::mtp::mtp_batch_rank_state_reserve_bytes(target_gdn, spec_rows);
-        return drafter * max_requests + state;
-    }
-
-    std::uint32_t effective_attention_layers(std::uint32_t loop_depth) const noexcept override {
-        return compute_effective_attention_layers(model_->text_config(), loop_depth, 0u, 0u);
-    }
-
-    std::uint32_t effective_gdn_layers(std::uint32_t loop_depth) const noexcept override {
-        return compute_effective_gdn_layers(model_->text_config(), loop_depth, 0u, 0u);
-    }
-
-    const shelf::qwen35::moe::Qwen35MoeModel* moe_model() const noexcept override {
-        return model_;
-    }
-
-private:
-    void init_geometry() {
-        const auto& tc = model_->text_config();
-        geometry_.hidden_size = tc.hidden_size;
-        geometry_.vocab_size = tc.vocab_size;
-        geometry_.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
-    }
-
-    std::unique_ptr<shelf::qwen35::moe::Qwen35MoeModel> owned_;
-    const shelf::qwen35::moe::Qwen35MoeModel* model_ = nullptr;
-    ModelCapabilities caps_{};
-    runtime::ModelGeometry geometry_{};
+    ModelRuntimeInfo runtime_info_{};
 };
 
 void note_qwen4_head_override(const weights::MatrixWeight* lm_head,
@@ -820,8 +853,13 @@ public:
     const runtime::ModelGeometry& geometry() const noexcept override { return geometry_; }
     ModelFamily family() const noexcept override { return ModelFamily::Qwen4Exp; }
     bool runs_grouped_experts() const noexcept override { return true; }
-    const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const noexcept override {
-        return model_->text_config();
+    const ModelRuntimeInfo& runtime_info() const noexcept override { return runtime_info_; }
+    ModelInfo model_info() const override {
+        return make_hybrid_model_info(model_->text_config(), caps_);
+    }
+    state::GdnStatePoolLayout gdn_state_layout() const noexcept override {
+        return make_hybrid_gdn_layout(
+            model_->text_config(), effective_gdn_layers());
     }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t max_seq_len) const override {
@@ -894,23 +932,31 @@ public:
                 __FILE__, __LINE__);
         }
         runtime::mtp::MtpDrafterInput input;
-        input.geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
+        input.geometry = make_mtp_draft_geometry(model_->text_config());
         input.embed_tokens = &model_->weights().embed_tokens;
         const std::size_t rows = runtime::mtp::mtp_drafter_rows(options);
         input.token_row_intermediate = model_->text_config().ffn.shared_expert_intermediate_size;
         input.grouped_executor_bytes = shelf::qwen4::mtp_grouped_executor_bytes(
             model_->text_config(), rows, options.max_seq_len + 1u);
-        shelf::qwen4::Qwen4LowerOptions lower_options;
-        lower_options.max_context_tokens = options.max_seq_len + 1u;
-        auto lowered = shelf::qwen4::lower_qwen4_mtp_to_primitives(
-            model_->text_config(), model_->weights(), lower_options, lm_head_override);
-        if (!lowered.ok()) return lowered.status();
-        input.lowered = lowered.release();
+        shelf::qwen4::Qwen4DirectOptions direct_options;
+        direct_options.max_context_tokens = options.max_seq_len + 1u;
+        direct_options.rope_attention_factor = options.rope_profile.attention_factor;
+        direct_options.max_batch_rows = static_cast<std::uint32_t>(std::max<std::size_t>(rows, 16u));
+        direct_options.max_output_rows = static_cast<std::uint32_t>(std::max<std::size_t>(rows, 16u));
+        auto built = shelf::qwen4::build_qwen4_mtp_direct_forward(
+            model_->text_config(), model_->weights(), direct_options, lm_head_override);
+        if (!built.ok()) return built.status();
+        auto result = built.release();
+        input.lowered.weights = std::move(result.weights);
+        input.lowered.parameters = std::move(result.parameters);
+        input.direct_forward = std::move(result.hooks);
+        input.has_host_experts = model_->weights().host_expert_bytes() != 0u;
         input.exl3_linear_shape = shelf::qwen4::exp::mtp_exl3_linear_shape(model_->weights());
         input.async_verify = shelf::qwen4::mtp_async_verify_profile(model_->text_config());
         note_qwen4_head_override(lm_head_override, input.exl3_linear_shape);
         input.hidden_width = mtp_token_hidden_width();
         input.wide_hidden = true;
+        input.batch_backend = shelf::qwen4::mcu_batch_mtp_backend();
         input.coarse_lm_head = lm_head_override ? lm_head_override : &model_->weights().lm_head;
         return input;
     }
@@ -925,8 +971,8 @@ public:
         auto shape = shelf::qwen4::exp::mtp_exl3_linear_shape(model_->weights());
         note_qwen4_sharded_head_reserve(model_->weights().lm_head, model_->text_config(), shape);
         const auto draft_geometry =
-            shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
-        const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(model_->text_config());
+            make_mtp_draft_geometry(model_->text_config());
+        const auto target_gdn = shelf::qwen4::make_gdn_state_layout(model_->text_config());
         return runtime::mtp::mtp_drafter_reserve_bytes(
             draft_geometry, options, model_->text_config().ffn.shared_expert_intermediate_size,
             grouped, true, shape, &target_gdn, mtp_token_hidden_width(), true,
@@ -946,12 +992,12 @@ public:
         runtime::mtp::MtpDrafterConfig per_request = options;
         per_request.allocate_spec_buffers = false;
         const auto draft_geometry =
-            shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
-        const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(model_->text_config());
+            make_mtp_draft_geometry(model_->text_config());
+        const auto target_gdn = shelf::qwen4::make_gdn_state_layout(model_->text_config());
         const std::size_t shared = runtime::mtp::mtp_shared_draft_reserve_bytes(
             draft_geometry, per_request, model_->text_config().ffn.shared_expert_intermediate_size,
             grouped, true, shape, requests, mtp_token_hidden_width(), true);
-        if (!resolve_mtp_fused_verify()) return shared;
+        if (options.serial_verify) return shared;
         return shared + runtime::mtp::mtp_batch_rank_state_reserve_bytes(target_gdn, spec_rows) +
                shelf::qwen4::qwen4_spec_state_extra_bytes(
                    model_->text_config(), options.max_seq_len + 1u, spec_rows);
@@ -964,63 +1010,16 @@ public:
             model_->text_config(), max_seq_len + 1u, spec_rows);
     }
 
-    Status load_looped_adapter(
-        const std::string& adapter_path,
-        const std::string& model_dir,
-        std::uint32_t loop_depth,
-        gpu::GpuArena& arena,
-        hipStream_t stream) override {
-        if (owned_ == nullptr) {
-            return Status::unsupported("cannot attach looped adapter to borrowed model",
-                                       __FILE__, __LINE__);
-        }
-        auto res = shelf::qwen4::exp::load_looped_adapter_weights(
-            adapter_path, owned_->text_config(), model_dir, loop_depth, arena, stream);
-        if (!res.ok()) return res.status();
-        auto ptr = std::make_shared<shelf::qwen4::exp::Qwen4ExpLoopedAdapterWeights>(res.release());
-        owned_->set_looped_adapter(std::move(ptr));
-        return Status::make_ok();
+    std::uint32_t effective_attention_layers() const noexcept override {
+        return compute_effective_attention_layers(model_->text_config());
     }
 
-    bool has_looped_adapter() const noexcept override {
-        return model_->looped_adapter() != nullptr;
-    }
-
-    float resolve_loop_cd_alpha(
-        std::uint32_t loop_depth,
-        runtime::LoopGateMode gate,
-        float requested_alpha) const noexcept override {
-        if (loop_depth < 2u || gate == runtime::LoopGateMode::Off) return 0.0f;
-        if (requested_alpha < 0.0f) {
-            if (const auto* la = model_->looped_adapter(); la != nullptr) {
-                return la->meta.loop_cd_omega;
-            }
-        }
-        return runtime::resolve_effective_loop_cd_alpha(loop_depth, gate, requested_alpha);
-    }
-
-    std::uint32_t effective_attention_layers(std::uint32_t loop_depth) const noexcept override {
-        const auto* la = model_->looped_adapter();
-        return compute_effective_attention_layers(
-            model_->text_config(), loop_depth,
-            la != nullptr ? la->meta.core_start : 0u,
-            la != nullptr ? la->meta.core_end : 0u);
-    }
-
-    std::uint32_t effective_gdn_layers(std::uint32_t loop_depth) const noexcept override {
-        const auto* la = model_->looped_adapter();
-        return compute_effective_gdn_layers(
-            model_->text_config(), loop_depth,
-            la != nullptr ? la->meta.core_start : 0u,
-            la != nullptr ? la->meta.core_end : 0u);
+    std::uint32_t effective_gdn_layers() const noexcept override {
+        return compute_effective_gdn_layers(model_->text_config());
     }
 
     const shelf::qwen4::exp::Qwen4ExpModel* qwen4exp_model() const noexcept override {
         return model_;
-    }
-    const shelf::qwen4::exp::Qwen4ExpLoopedAdapterWeights*
-    qwen4exp_looped_adapter() const noexcept override {
-        return model_->looped_adapter();
     }
 
 private:
@@ -1029,6 +1028,7 @@ private:
         geometry_.hidden_size = tc.hidden_size;
         geometry_.vocab_size = tc.vocab_size;
         geometry_.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
+        runtime_info_ = make_hybrid_runtime_info(tc, caps_);
     }
 
     std::unique_ptr<shelf::qwen4::exp::Qwen4ExpModel> owned_;
@@ -1036,6 +1036,7 @@ private:
     std::shared_ptr<shelf::moe::ExpertCache> moe_cache_;
     ModelCapabilities caps_{};
     runtime::ModelGeometry geometry_{};
+    ModelRuntimeInfo runtime_info_{};
 };
 
 class Qwen4MoeInstance final : public IModelInstance {
@@ -1057,8 +1058,13 @@ public:
     const runtime::ModelGeometry& geometry() const noexcept override { return geometry_; }
     ModelFamily family() const noexcept override { return ModelFamily::Qwen4Moe; }
     bool runs_grouped_experts() const noexcept override { return true; }
-    const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const noexcept override {
-        return model_->text_config();
+    const ModelRuntimeInfo& runtime_info() const noexcept override { return runtime_info_; }
+    ModelInfo model_info() const override {
+        return make_hybrid_model_info(model_->text_config(), caps_);
+    }
+    state::GdnStatePoolLayout gdn_state_layout() const noexcept override {
+        return make_hybrid_gdn_layout(
+            model_->text_config(), effective_gdn_layers());
     }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t max_seq_len) const override {
@@ -1113,21 +1119,28 @@ public:
                 __FILE__, __LINE__);
         }
         runtime::mtp::MtpDrafterInput input;
-        input.geometry = shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
+        input.geometry = make_mtp_draft_geometry(model_->text_config());
         input.embed_tokens = &model_->weights().embed_tokens;
         const std::size_t rows = runtime::mtp::mtp_drafter_rows(options);
         input.token_row_intermediate = model_->text_config().ffn.shared_expert_intermediate_size;
         input.grouped_executor_bytes = shelf::qwen4::moe::mtp_grouped_executor_bytes(*model_, rows);
-        shelf::qwen4::Qwen4LowerOptions lower_options;
-        lower_options.max_context_tokens = options.max_seq_len + 1u;
-        auto lowered = shelf::qwen4::lower_qwen4_mtp_to_primitives(
-            model_->text_config(), model_->weights(), lower_options, lm_head_override);
-        if (!lowered.ok()) return lowered.status();
-        input.lowered = lowered.release();
+        shelf::qwen4::Qwen4DirectOptions direct_options;
+        direct_options.max_context_tokens = options.max_seq_len + 1u;
+        direct_options.rope_attention_factor = options.rope_profile.attention_factor;
+        direct_options.max_batch_rows = static_cast<std::uint32_t>(std::max<std::size_t>(rows, 16u));
+        direct_options.max_output_rows = static_cast<std::uint32_t>(std::max<std::size_t>(rows, 16u));
+        auto built = shelf::qwen4::build_qwen4_mtp_direct_forward(
+            model_->text_config(), model_->weights(), direct_options, lm_head_override);
+        if (!built.ok()) return built.status();
+        auto result = built.release();
+        input.lowered.weights = std::move(result.weights);
+        input.lowered.parameters = std::move(result.parameters);
+        input.direct_forward = std::move(result.hooks);
         input.exl3_linear_shape = shelf::qwen4::moe::mtp_exl3_linear_shape(model_->weights());
         note_qwen4_head_override(lm_head_override, input.exl3_linear_shape);
         input.hidden_width = mtp_token_hidden_width();
         input.wide_hidden = true;
+        input.batch_backend = shelf::qwen4::mcu_batch_mtp_backend();
         input.coarse_lm_head = lm_head_override ? lm_head_override : &model_->weights().lm_head;
         return input;
     }
@@ -1141,8 +1154,8 @@ public:
         auto shape = shelf::qwen4::moe::mtp_exl3_linear_shape(model_->weights());
         note_qwen4_sharded_head_reserve(model_->weights().lm_head, model_->text_config(), shape);
         const auto draft_geometry =
-            shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
-        const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(model_->text_config());
+            make_mtp_draft_geometry(model_->text_config());
+        const auto target_gdn = shelf::qwen4::make_gdn_state_layout(model_->text_config());
         return runtime::mtp::mtp_drafter_reserve_bytes(
             draft_geometry, options, model_->text_config().ffn.shared_expert_intermediate_size,
             grouped, false, shape, &target_gdn,
@@ -1162,12 +1175,12 @@ public:
         runtime::mtp::MtpDrafterConfig per_request = options;
         per_request.allocate_spec_buffers = false;
         const auto draft_geometry =
-            shelf::qwen_hybrid::make_mtp_draft_geometry(model_->text_config());
-        const auto target_gdn = shelf::qwen35::make_qwen35_gdn_state_layout(model_->text_config());
+            make_mtp_draft_geometry(model_->text_config());
+        const auto target_gdn = shelf::qwen4::make_gdn_state_layout(model_->text_config());
         const std::size_t shared = runtime::mtp::mtp_shared_draft_reserve_bytes(
             draft_geometry, per_request, model_->text_config().ffn.shared_expert_intermediate_size,
             grouped, false, shape, requests, mtp_token_hidden_width(), true);
-        if (!resolve_mtp_fused_verify()) return shared;
+        if (options.serial_verify) return shared;
         return shared + runtime::mtp::mtp_batch_rank_state_reserve_bytes(target_gdn, spec_rows) +
                shelf::qwen4::qwen4_spec_state_extra_bytes(
                    model_->text_config(), options.max_seq_len + 1u, spec_rows);
@@ -1180,12 +1193,12 @@ public:
             model_->text_config(), max_seq_len + 1u, spec_rows);
     }
 
-    std::uint32_t effective_attention_layers(std::uint32_t loop_depth) const noexcept override {
-        return compute_effective_attention_layers(model_->text_config(), loop_depth, 0u, 0u);
+    std::uint32_t effective_attention_layers() const noexcept override {
+        return compute_effective_attention_layers(model_->text_config());
     }
 
-    std::uint32_t effective_gdn_layers(std::uint32_t loop_depth) const noexcept override {
-        return compute_effective_gdn_layers(model_->text_config(), loop_depth, 0u, 0u);
+    std::uint32_t effective_gdn_layers() const noexcept override {
+        return compute_effective_gdn_layers(model_->text_config());
     }
 
     const shelf::qwen4::moe::Qwen4MoeModel* qwen4moe_model() const noexcept override {
@@ -1198,12 +1211,14 @@ private:
         geometry_.hidden_size = tc.hidden_size;
         geometry_.vocab_size = tc.vocab_size;
         geometry_.num_layers = static_cast<std::uint32_t>(tc.num_hidden_layers);
+        runtime_info_ = make_hybrid_runtime_info(tc, caps_);
     }
 
     std::unique_ptr<shelf::qwen4::moe::Qwen4MoeModel> owned_;
     const shelf::qwen4::moe::Qwen4MoeModel* model_ = nullptr;
     ModelCapabilities caps_{};
     runtime::ModelGeometry geometry_{};
+    ModelRuntimeInfo runtime_info_{};
 };
 
 class Plamo3Instance final : public IModelInstance {
@@ -1212,18 +1227,17 @@ public:
         : config_(std::move(cfg)),
           weights_(std::move(weights)),
           caps_(make_plamo3_capabilities()) {
-        hybrid_.vocab_size = config_.vocab_size;
-        hybrid_.hidden_size = config_.hidden_size;
-        hybrid_.num_hidden_layers = config_.num_hidden_layers;
-        hybrid_.num_attention_heads = config_.num_attention_heads;
-        hybrid_.num_key_value_heads = config_.num_key_value_heads;
-        hybrid_.attention_head_dim = config_.head_dim;
-        hybrid_.rms_norm_eps = static_cast<float>(config_.rms_norm_eps);
-        hybrid_.rope_theta = static_cast<float>(config_.local_rope.theta);
-        hybrid_.partial_rotary_factor = 1.0f;
-        hybrid_.layer_types.assign(config_.num_hidden_layers, 1);
-        hybrid_.stop_tokens = {1, 16};
-        hybrid_.declared_model_type = "plamo3";
+        runtime_info_.vocab_size = static_cast<std::uint32_t>(config_.vocab_size);
+        runtime_info_.hidden_size = static_cast<std::uint32_t>(config_.hidden_size);
+        runtime_info_.num_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
+        runtime_info_.num_full_attention_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
+        runtime_info_.max_position_embeddings = static_cast<std::uint32_t>(config_.max_position_embeddings);
+        runtime_info_.num_attention_heads = static_cast<std::uint32_t>(config_.num_attention_heads);
+        runtime_info_.num_kv_heads = static_cast<std::uint32_t>(config_.num_key_value_heads);
+        runtime_info_.head_dim = static_cast<std::uint32_t>(config_.head_dim);
+        runtime_info_.stop_tokens = {1, 16};
+        runtime_info_.supports_prefix_cache = caps_.supports_prefix_cache;
+        runtime_info_.has_recurrent_state = false;
         geometry_.hidden_size = config_.hidden_size;
         geometry_.vocab_size = config_.vocab_size;
         geometry_.num_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
@@ -1233,12 +1247,11 @@ public:
     const runtime::ModelGeometry& geometry() const noexcept override { return geometry_; }
     ModelFamily family() const noexcept override { return ModelFamily::Plamo3; }
     bool runs_grouped_experts() const noexcept override { return false; }
-    const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const noexcept override {
-        return hybrid_;
-    }
+    const ModelRuntimeInfo& runtime_info() const noexcept override { return runtime_info_; }
+    ModelInfo model_info() const override { return make_dense_model_info(runtime_info_, caps_); }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t) const override {
-        return make_hybrid_state_specs(hybrid_);
+        return make_dense_kv_state_specs(config_.num_hidden_layers);
     }
 
     ModelMemoryReport memory_report() const noexcept override { return {}; }
@@ -1270,7 +1283,7 @@ public:
 
     Result<runtime::ModelDefinition> build_model_definition(
         const runtime::ExecutorConfig& config) const override {
-        if (config.tp != nullptr || config.stage.enabled ||
+        if (config.tp != nullptr ||
             config.target_hidden_tap_count != 0u || config.emit_normed_token_hidden ||
             config.external_hidden_input) {
             return Status::unsupported(
@@ -1287,20 +1300,20 @@ public:
         return weights_.lm_head;
     }
 
-    std::uint32_t effective_attention_layers(std::uint32_t) const noexcept override {
+    std::uint32_t effective_attention_layers() const noexcept override {
         return static_cast<std::uint32_t>(config_.num_hidden_layers);
     }
 
-    std::uint32_t effective_gdn_layers(std::uint32_t) const noexcept override {
+    std::uint32_t effective_gdn_layers() const noexcept override {
         return 0u;
     }
 
 private:
     shelf::plamo3::Config config_;
-    shelf::qwen_hybrid::QwenHybridConfig hybrid_;
     shelf::plamo3::ModelWeights weights_;
     ModelCapabilities caps_{};
     runtime::ModelGeometry geometry_{};
+    ModelRuntimeInfo runtime_info_{};
 };
 
 class HunyuanDenseInstance final : public IModelInstance {
@@ -1310,19 +1323,17 @@ public:
         : config_(std::move(cfg)),
           weights_(std::move(weights)),
           caps_(make_hunyuan_dense_capabilities(config_)) {
-        hybrid_.vocab_size = config_.vocab_size;
-        hybrid_.hidden_size = config_.hidden_size;
-        hybrid_.num_hidden_layers = config_.num_hidden_layers;
-        hybrid_.num_attention_heads = config_.num_attention_heads;
-        hybrid_.num_key_value_heads = config_.num_key_value_heads;
-        hybrid_.attention_head_dim = config_.head_dim;
-        hybrid_.rms_norm_eps = static_cast<float>(config_.rms_norm_eps);
-        hybrid_.rope_theta = static_cast<float>(config_.rope_theta);
-        hybrid_.partial_rotary_factor = 1.0f;
-        hybrid_.tie_word_embeddings = config_.tie_word_embeddings;
-        hybrid_.layer_types.assign(config_.num_hidden_layers, 1);
-        hybrid_.stop_tokens = config_.stop_tokens;
-        hybrid_.declared_model_type = "hunyuan_v1_dense";
+        runtime_info_.vocab_size = static_cast<std::uint32_t>(config_.vocab_size);
+        runtime_info_.hidden_size = static_cast<std::uint32_t>(config_.hidden_size);
+        runtime_info_.num_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
+        runtime_info_.num_full_attention_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
+        runtime_info_.max_position_embeddings = static_cast<std::uint32_t>(config_.max_position_embeddings);
+        runtime_info_.num_attention_heads = static_cast<std::uint32_t>(config_.num_attention_heads);
+        runtime_info_.num_kv_heads = static_cast<std::uint32_t>(config_.num_key_value_heads);
+        runtime_info_.head_dim = static_cast<std::uint32_t>(config_.head_dim);
+        runtime_info_.stop_tokens = config_.stop_tokens;
+        runtime_info_.supports_prefix_cache = caps_.supports_prefix_cache;
+        runtime_info_.has_recurrent_state = false;
         geometry_.hidden_size = config_.hidden_size;
         geometry_.vocab_size = config_.vocab_size;
         geometry_.num_layers = static_cast<std::uint32_t>(config_.num_hidden_layers);
@@ -1332,12 +1343,11 @@ public:
     const runtime::ModelGeometry& geometry() const noexcept override { return geometry_; }
     ModelFamily family() const noexcept override { return ModelFamily::HunyuanDense; }
     bool runs_grouped_experts() const noexcept override { return false; }
-    const shelf::qwen_hybrid::QwenHybridConfig& hybrid_config() const noexcept override {
-        return hybrid_;
-    }
+    const ModelRuntimeInfo& runtime_info() const noexcept override { return runtime_info_; }
+    ModelInfo model_info() const override { return make_dense_model_info(runtime_info_, caps_); }
 
     std::vector<state::StateSpec> state_specs(std::uint32_t) const override {
-        return make_hybrid_state_specs(hybrid_);
+        return make_dense_kv_state_specs(config_.num_hidden_layers);
     }
 
     ModelMemoryReport memory_report() const noexcept override { return {}; }
@@ -1369,9 +1379,8 @@ public:
 
     Result<runtime::ModelDefinition> build_model_definition(
         const runtime::ExecutorConfig& config) const override {
-        if (config.tp != nullptr || config.stage.enabled ||
-            config.target_hidden_tap_count != 0u || config.emit_normed_token_hidden ||
-            config.external_hidden_input) {
+        if (config.tp != nullptr ||
+            config.emit_normed_token_hidden || config.external_hidden_input) {
             return Status::unsupported(
                 "hunyuan_v1_dense: requested executor mode is not supported", __FILE__, __LINE__);
         }
@@ -1386,20 +1395,202 @@ public:
         return weights_.lm_head;
     }
 
-    std::uint32_t effective_attention_layers(std::uint32_t) const noexcept override {
+    std::uint32_t effective_attention_layers() const noexcept override {
         return static_cast<std::uint32_t>(config_.num_hidden_layers);
     }
 
-    std::uint32_t effective_gdn_layers(std::uint32_t) const noexcept override {
+    std::uint32_t effective_gdn_layers() const noexcept override {
         return 0u;
     }
 
 private:
     shelf::hunyuan_dense::Config config_;
-    shelf::qwen_hybrid::QwenHybridConfig hybrid_;
     shelf::hunyuan_dense::ModelWeights weights_;
     ModelCapabilities caps_{};
     runtime::ModelGeometry geometry_{};
+    ModelRuntimeInfo runtime_info_{};
+};
+
+std::uint32_t muse_glimmer_effective_attention_layers(const shelf::muse_glimmer::Config& cfg) noexcept {
+    std::uint32_t num_global = 0u;
+    std::uint32_t num_swa = 0u;
+    for (std::size_t i = 0u; i < cfg.num_hidden_layers; ++i) {
+        if (cfg.is_sliding(i)) ++num_swa;
+        else ++num_global;
+    }
+    return (num_swa > 0u && num_global > 0u)
+        ? num_global
+        : static_cast<std::uint32_t>(cfg.num_hidden_layers);
+}
+
+std::vector<state::StateSpec> make_muse_glimmer_state_specs(const shelf::muse_glimmer::Config& cfg) {
+    std::uint32_t num_global = 0u;
+    std::uint32_t num_swa = 0u;
+    for (std::size_t i = 0u; i < cfg.num_hidden_layers; ++i) {
+        if (cfg.is_sliding(i)) ++num_swa;
+        else ++num_global;
+    }
+    const bool use_ring = (num_swa > 0u && num_global > 0u);
+    auto specs = make_dense_kv_state_specs(use_ring ? num_global : cfg.num_hidden_layers);
+    if (use_ring) {
+        state::StateSpec swa;
+        swa.state_id = state::kStateIdSwaRing;
+        swa.debug_name = "swa_ring";
+        swa.trait = state::StateTrait::FixedSlotRecurrent;
+        swa.num_layers = num_swa;
+        swa.participates_in_prefix_cache = true;
+        swa.participates_in_spec_rollback = false;
+        swa.participates_in_kv_banker = false;
+        specs.push_back(std::move(swa));
+    }
+    return specs;
+}
+
+class MuseGlimmerInstance final : public IModelInstance {
+public:
+    MuseGlimmerInstance(shelf::muse_glimmer::Config cfg,
+                        shelf::muse_glimmer::ModelWeights weights)
+        : owned_(std::make_unique<shelf::muse_glimmer::MuseGlimmerModel>(
+              shelf::muse_glimmer::MuseGlimmerModel{std::move(cfg), std::move(weights)})),
+          model_(owned_.get()),
+          caps_(make_muse_glimmer_capabilities(model_->config)) {
+        init_geometry();
+    }
+
+    explicit MuseGlimmerInstance(const shelf::muse_glimmer::MuseGlimmerModel& borrowed)
+        : model_(&borrowed),
+          caps_(make_muse_glimmer_capabilities(model_->config)) {
+        init_geometry();
+    }
+
+    const ModelCapabilities& capabilities() const noexcept override { return caps_; }
+    const runtime::ModelGeometry& geometry() const noexcept override { return geometry_; }
+    ModelFamily family() const noexcept override { return ModelFamily::MuseGlimmer; }
+    bool runs_grouped_experts() const noexcept override { return false; }
+    const ModelRuntimeInfo& runtime_info() const noexcept override { return runtime_info_; }
+    ModelInfo model_info() const override { return make_dense_model_info(runtime_info_, caps_); }
+
+    std::vector<state::StateSpec> state_specs(std::uint32_t) const override {
+        return make_muse_glimmer_state_specs(model_->config);
+    }
+
+    ModelMemoryReport memory_report() const noexcept override { return {}; }
+
+    shelf::weights::Exl3LinearShape exl3_linear_shape() const override {
+        shelf::weights::Exl3LinearShape shape;
+        shelf::weights::note_exl3_int8_decode_accum(model_->weights.lm_head, shape);
+        for (const auto& layer : model_->weights.layers) {
+            for (const auto* w : {&layer.q_proj, &layer.k_proj, &layer.v_proj,
+                                  &layer.attn_gate_proj, &layer.o_proj,
+                                  &layer.mlp_gate_proj, &layer.mlp_up_proj,
+                                  &layer.mlp_down_proj}) {
+                shelf::weights::note_exl3_linear(*w, shape);
+            }
+        }
+        return shape;
+    }
+
+    std::vector<weights::FormatWorkspaceRequirement> workspace_requirements(
+        std::uint32_t max_batch_rows) const override {
+        std::vector<weights::FormatWorkspaceRequirement> out;
+        merge_workspace_req(out, model_->weights.lm_head, max_batch_rows);
+        for (const auto& layer : model_->weights.layers) {
+            for (const auto* w : {&layer.q_proj, &layer.k_proj, &layer.v_proj,
+                                  &layer.attn_gate_proj, &layer.o_proj,
+                                  &layer.mlp_gate_proj, &layer.mlp_up_proj,
+                                  &layer.mlp_down_proj}) {
+                merge_workspace_req(out, *w, max_batch_rows);
+            }
+        }
+        return out;
+    }
+
+    Result<runtime::ModelDefinition> build_model_definition(
+        const runtime::ExecutorConfig& config) const override {
+        if (config.emit_normed_token_hidden || config.external_hidden_input) {
+            return Status::unsupported(
+                "muse_glimmer: requested executor mode is not supported", __FILE__, __LINE__);
+        }
+        return shelf::muse_glimmer::build_model_definition(
+            model_->config, model_->weights, config, exl3_linear_shape());
+    }
+
+    const weights::MatrixWeight& embed_tokens() const noexcept override {
+        return model_->weights.embed_tokens;
+    }
+    const weights::MatrixWeight& lm_head() const noexcept override {
+        return model_->weights.lm_head;
+    }
+
+    std::uint32_t effective_attention_layers() const noexcept override {
+        return muse_glimmer_effective_attention_layers(model_->config);
+    }
+
+    std::uint32_t effective_gdn_layers() const noexcept override {
+        return 0u;
+    }
+
+    std::size_t kv_aux_bytes_per_page(
+        kernel::KVCacheDType dtype, std::uint32_t) const noexcept override {
+        const auto& cfg = model_->config;
+        if (!shelf::muse_glimmer::muse_glimmer_sparse_env_enabled() ||
+            cfg.head_dim != 128u ||
+            (dtype != kernel::KVCacheDType::ROTG4 && dtype != kernel::KVCacheDType::BF16)) {
+            return 0u;
+        }
+        std::uint32_t num_global = 0u;
+        for (std::size_t i = 0u; i < cfg.num_hidden_layers; ++i) {
+            if (!cfg.is_sliding(i)) ++num_global;
+        }
+        return static_cast<std::size_t>(num_global) * cfg.num_key_value_heads *
+               (2u * cfg.head_dim * sizeof(std::uint8_t));
+    }
+
+    std::size_t kv_aux_fixed_bytes(
+        kernel::KVCacheDType dtype, std::uint32_t max_logical_pages,
+        std::uint32_t max_batch_rows) const noexcept override {
+        const auto& cfg = model_->config;
+        if (!shelf::muse_glimmer::muse_glimmer_sparse_env_enabled() ||
+            cfg.head_dim != 128u ||
+            (dtype != kernel::KVCacheDType::ROTG4 && dtype != kernel::KVCacheDType::BF16)) {
+            return 0u;
+        }
+        std::uint32_t num_global = 0u;
+        for (std::size_t i = 0u; i < cfg.num_hidden_layers; ++i) {
+            if (!cfg.is_sliding(i)) ++num_global;
+        }
+        return shelf::muse_glimmer::MuseGlimmerSparseState::required_bytes(
+            num_global, 0u, max_logical_pages,
+            static_cast<std::uint32_t>(cfg.num_attention_heads),
+            static_cast<std::uint32_t>(cfg.num_key_value_heads),
+            static_cast<std::uint32_t>(cfg.head_dim),
+            max_batch_rows) + 4096u;
+    }
+
+private:
+    void init_geometry() {
+        const auto& cfg = model_->config;
+        runtime_info_.vocab_size = static_cast<std::uint32_t>(cfg.vocab_size);
+        runtime_info_.hidden_size = static_cast<std::uint32_t>(cfg.hidden_size);
+        runtime_info_.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
+        runtime_info_.num_full_attention_layers = muse_glimmer_effective_attention_layers(cfg);
+        runtime_info_.max_position_embeddings = static_cast<std::uint32_t>(cfg.max_position_embeddings);
+        runtime_info_.num_attention_heads = static_cast<std::uint32_t>(cfg.num_attention_heads);
+        runtime_info_.num_kv_heads = static_cast<std::uint32_t>(cfg.num_key_value_heads);
+        runtime_info_.head_dim = static_cast<std::uint32_t>(cfg.head_dim);
+        runtime_info_.stop_tokens = cfg.stop_tokens;
+        runtime_info_.supports_prefix_cache = caps_.supports_prefix_cache;
+        runtime_info_.has_recurrent_state = false;
+        geometry_.hidden_size = cfg.hidden_size;
+        geometry_.vocab_size = cfg.vocab_size;
+        geometry_.num_layers = static_cast<std::uint32_t>(cfg.num_hidden_layers);
+    }
+
+    std::unique_ptr<shelf::muse_glimmer::MuseGlimmerModel> owned_;
+    const shelf::muse_glimmer::MuseGlimmerModel* model_ = nullptr;
+    ModelCapabilities caps_{};
+    runtime::ModelGeometry geometry_{};
+    ModelRuntimeInfo runtime_info_{};
 };
 
 Result<std::optional<runtime::EffectiveRopeProfile>> resolve_qwen_rope(
@@ -1449,10 +1640,7 @@ Result<ModelProbeResult> hunyuan_probe(const std::string& model_dir, const Confi
     res.geometry.hidden_size = cfg.value().hidden_size;
     res.geometry.vocab_size = cfg.value().vocab_size;
     res.geometry.num_layers = static_cast<std::uint32_t>(cfg.value().num_hidden_layers);
-    shelf::qwen_hybrid::QwenHybridConfig hybrid;
-    hybrid.num_hidden_layers = cfg.value().num_hidden_layers;
-    hybrid.layer_types.assign(cfg.value().num_hidden_layers, 1);
-    res.required_states = make_hybrid_state_specs(hybrid);
+    res.required_states = make_dense_kv_state_specs(cfg.value().num_hidden_layers);
     return res;
 }
 
@@ -1484,9 +1672,6 @@ Result<std::unique_ptr<IModelInstance>> hunyuan_load(
     if (config.load_embedded_drafter) {
         return Status::unsupported("hunyuan_v1_dense has no MTP block", __FILE__, __LINE__);
     }
-    if (!config.external_drafter_dir.empty()) {
-        return Status::unsupported("--mtp-dir requires qwen35moe MTP", __FILE__, __LINE__);
-    }
     auto cfg = shelf::hunyuan_dense::read_config(config.model_dir);
     if (!cfg.ok()) return cfg.status();
     shelf::hunyuan_dense::LoadOptions opts;
@@ -1506,14 +1691,124 @@ Status hunyuan_select_tp(const std::string&, runtime::TpCoordinatorConfig&) {
                                __FILE__, __LINE__);
 }
 
-Result<runtime::PipelineStageModelBuilder> hunyuan_select_pp(const std::string&) {
-    return Status::unsupported("hunyuan_v1_dense: runtime path is not connected",
-                               __FILE__, __LINE__);
-}
-
 Result<AutoParallelConfig> hunyuan_resolve_auto_parallel(const std::string&, std::uint32_t) {
     return Status::unsupported(
-        "hunyuan_v1_dense does not support multi-GPU TP/EP; use a single --device",
+        "hunyuan_v1_dense does not support multi-GPU TP; use a single --device",
+        __FILE__, __LINE__);
+}
+
+bool muse_glimmer_matches(const ConfigJsonDocument& doc) {
+    if (doc.root.contains("architectures") && doc.root["architectures"].is_array()) {
+        for (const auto& item : doc.root["architectures"]) {
+            if (item.is_string() && item.get<std::string>() == "DFlash2DraftModel") {
+                return false;
+            }
+        }
+    }
+    const std::string mt = json_string_or(doc.root, "model_type");
+    if (mt == "muse_glimmer" || mt == "muse_glimmer_text") return true;
+    if (doc.root.contains("text_config") && doc.root["text_config"].is_object()) {
+        const std::string tmt = json_string_or(doc.root["text_config"], "model_type");
+        if (tmt == "muse_glimmer_text" || tmt == "muse_glimmer") return true;
+    }
+    return false;
+}
+
+Result<ModelProbeResult> muse_glimmer_probe(const std::string& model_dir, const ConfigJsonDocument&) {
+    auto cfg = shelf::muse_glimmer::read_config(model_dir);
+    if (!cfg.ok()) return cfg.status();
+    ModelProbeResult res;
+    res.capabilities = make_muse_glimmer_capabilities(cfg.value());
+    res.model_class = ModelClass::MuseGlimmer;
+    res.geometry.hidden_size = cfg.value().hidden_size;
+    res.geometry.vocab_size = cfg.value().vocab_size;
+    res.geometry.num_layers = static_cast<std::uint32_t>(cfg.value().num_hidden_layers);
+    res.required_states = make_muse_glimmer_state_specs(cfg.value());
+    return res;
+}
+
+Result<std::optional<runtime::EffectiveRopeProfile>> muse_glimmer_resolve_rope(
+    const std::string& model_dir,
+    const std::string& rope_factor,
+    std::uint32_t max_seq_len) {
+    if (rope_factor != "auto") {
+        return Status::invalid_argument(
+            "muse_glimmer: --rope-factor override is not supported", __FILE__, __LINE__);
+    }
+    auto cfg = shelf::muse_glimmer::read_config(model_dir);
+    if (!cfg.ok()) return cfg.status();
+    if (cfg.value().max_position_embeddings > 0u &&
+        max_seq_len > cfg.value().max_position_embeddings) {
+        return Status::invalid_argument(
+            "muse_glimmer: --max-seq-len exceeds max_position_embeddings",
+            __FILE__, __LINE__);
+    }
+    return std::optional<runtime::EffectiveRopeProfile>{};
+}
+
+Result<std::unique_ptr<IModelInstance>> muse_glimmer_load(
+    const ModelLoadConfig& config,
+    gpu::GpuArena& arena,
+    weights::PinnedHostArena*,
+    hipStream_t stream) {
+    if (resolve_moe_cpu(config)) {
+        return Status::unsupported("CPU MoE requires a Qwen4Exp checkpoint", __FILE__, __LINE__);
+    }
+    if (config.load_embedded_drafter) {
+        return Status::unsupported("muse_glimmer has no MTP block", __FILE__, __LINE__);
+    }
+    auto cfg = shelf::muse_glimmer::read_config(config.model_dir);
+    if (!cfg.ok()) return cfg.status();
+    shelf::muse_glimmer::LoadOptions opts;
+    opts.verify_quantized_payload_crc = config.verify_payload_crc;
+    if (const auto lm_int8 = resolve_lm_head_int8(config); lm_int8.has_value()) {
+        opts.quantize_lm_head_int8_w32 = *lm_int8;
+    }
+    auto weights = shelf::muse_glimmer::load_weights(
+        config.model_dir, cfg.value(), arena, stream, opts);
+    if (!weights.ok()) return weights.status();
+    return std::unique_ptr<IModelInstance>(
+        std::make_unique<MuseGlimmerInstance>(cfg.release(), weights.release()));
+}
+
+Status muse_glimmer_select_tp(const std::string&, runtime::TpCoordinatorConfig& config) {
+    config.combine_backend = runtime::TpCombineBackend::StreamSignal;
+    config.build_rank_model = &shelf::muse_glimmer::build_tp_rank_model;
+    return Status::make_ok();
+}
+
+Result<AutoParallelConfig> muse_glimmer_resolve_auto_parallel(const std::string& model_dir,
+                                                              std::uint32_t device_count) {
+    if (!is_power_of_two_degree(device_count)) {
+        return unsupported_auto_device_count(device_count);
+    }
+    auto cfg_res = shelf::muse_glimmer::read_config(model_dir);
+    if (!cfg_res.ok()) return cfg_res.status();
+    const auto& cfg = cfg_res.value();
+    auto tp_ctx = shelf::muse_glimmer::make_tensor_parallel_context(cfg, device_count, 0u);
+    if (!tp_ctx.ok()) {
+        return Status::unsupported(
+            "muse_glimmer geometry is not compatible with automatic TP for this device count; "
+            "specify --tensor-parallel explicitly",
+            __FILE__, __LINE__);
+    }
+    auto encoding = parallel_encoding(model_dir, false);
+    if (!encoding.ok()) return encoding.status();
+    const std::size_t align =
+        (encoding.value() == ParallelEncoding::Exl3 || encoding.value() == ParallelEncoding::Fp8)
+            ? 128u
+            : (encoding.value() == ParallelEncoding::Mxfp4 ? 64u : 1u);
+    const std::size_t local_q =
+        static_cast<std::size_t>(tp_ctx.value().local_attention_heads) * cfg.head_dim;
+    const std::size_t local_kv =
+        static_cast<std::size_t>(tp_ctx.value().local_key_value_heads) * cfg.head_dim;
+    const std::size_t local_inter = tp_ctx.value().local_intermediate_size;
+    if ((local_q % align) == 0u && (local_kv % align) == 0u && (local_inter % align) == 0u) {
+        return AutoParallelConfig{device_count};
+    }
+    return Status::unsupported(
+        "muse_glimmer geometry is not compatible with automatic TP for this device count; "
+        "specify --tensor-parallel explicitly",
         __FILE__, __LINE__);
 }
 
@@ -1532,10 +1827,7 @@ Result<ModelProbeResult> plamo3_probe(const std::string& model_dir, const Config
     res.geometry.hidden_size = cfg.value().hidden_size;
     res.geometry.vocab_size = cfg.value().vocab_size;
     res.geometry.num_layers = static_cast<std::uint32_t>(cfg.value().num_hidden_layers);
-    shelf::qwen_hybrid::QwenHybridConfig hybrid;
-    hybrid.num_hidden_layers = cfg.value().num_hidden_layers;
-    hybrid.layer_types.assign(cfg.value().num_hidden_layers, 1);
-    res.required_states = make_hybrid_state_specs(hybrid);
+    res.required_states = make_dense_kv_state_specs(cfg.value().num_hidden_layers);
     return res;
 }
 
@@ -1570,9 +1862,6 @@ Result<std::unique_ptr<IModelInstance>> plamo3_load(
     if (config.load_embedded_drafter) {
         return Status::unsupported("plamo3 has no MTP block", __FILE__, __LINE__);
     }
-    if (!config.external_drafter_dir.empty()) {
-        return Status::unsupported("--mtp-dir requires qwen35moe MTP", __FILE__, __LINE__);
-    }
     auto cfg = shelf::plamo3::read_config(config.model_dir);
     if (!cfg.ok()) return cfg.status();
     auto weights = shelf::plamo3::load_weights(
@@ -1586,13 +1875,9 @@ Status plamo3_select_tp(const std::string&, runtime::TpCoordinatorConfig&) {
     return Status::unsupported("plamo3: runtime path is not connected", __FILE__, __LINE__);
 }
 
-Result<runtime::PipelineStageModelBuilder> plamo3_select_pp(const std::string&) {
-    return Status::unsupported("plamo3: runtime path is not connected", __FILE__, __LINE__);
-}
-
 Result<AutoParallelConfig> plamo3_resolve_auto_parallel(const std::string&, std::uint32_t) {
     return Status::unsupported(
-        "plamo3 does not support multi-GPU TP/EP; use a single --device",
+        "plamo3 does not support multi-GPU TP; use a single --device",
         __FILE__, __LINE__);
 }
 
@@ -1622,9 +1907,6 @@ Result<std::unique_ptr<IModelInstance>> qwen4_load(
     gpu::GpuArena& arena,
     weights::PinnedHostArena*,
     hipStream_t stream) {
-    if (!config.external_drafter_dir.empty()) {
-        return Status::unsupported("--mtp-dir requires qwen35moe MTP", __FILE__, __LINE__);
-    }
     auto cls = classify_model_dir(config.model_dir);
     if (!cls.ok()) return cls.status();
     const bool is_moe_fp8 = cls.value().checkpoint == CheckpointContract::Qwen4Moe;
@@ -1666,8 +1948,6 @@ Result<std::unique_ptr<IModelInstance>> qwen4_load(
 Status qwen4_select_tp(const std::string& model_dir, runtime::TpCoordinatorConfig& config) {
     auto cls = classify_model_dir(model_dir);
     if (!cls.ok()) return cls.status();
-    if (config.backbone_tp_size != 0u && cls.value().checkpoint != CheckpointContract::Qwen4Exp)
-        return Status::unsupported("--backbone-tp requires a Qwen4Exp model", __FILE__, __LINE__);
     if (cls.value().checkpoint == CheckpointContract::Qwen4Moe) {
         config.combine_backend = runtime::TpCombineBackend::Event;
         config.build_rank_model = &shelf::qwen4::moe::build_qwen4moe_tp_rank_model;
@@ -1682,19 +1962,9 @@ Status qwen4_select_tp(const std::string& model_dir, runtime::TpCoordinatorConfi
     return Status::make_ok();
 }
 
-Result<runtime::PipelineStageModelBuilder> qwen4_select_pp(const std::string& model_dir) {
-    auto cls = classify_model_dir(model_dir);
-    if (!cls.ok()) return cls.status();
-    if (cls.value().checkpoint == CheckpointContract::Qwen4Moe) {
-        return Status::unsupported("qwen4_moe FP8: pipeline parallel is not connected",
-                                   __FILE__, __LINE__);
-    }
-    return &shelf::qwen4::exp::build_pipeline_stage_model;
-}
-
 Result<AutoParallelConfig> qwen4_resolve_auto_parallel(const std::string& model_dir,
                                                        std::uint32_t device_count) {
-    if (device_count != 2u && device_count != 4u) {
+    if (!is_power_of_two_degree(device_count)) {
         return unsupported_auto_device_count(device_count);
     }
     auto cls = classify_model_dir(model_dir);
@@ -1713,120 +1983,18 @@ Result<AutoParallelConfig> qwen4_resolve_auto_parallel(const std::string& model_
     }
     if (!hybrid_heads_divisible(tc, 1u, false))
         return Status::unsupported("Qwen4 requires attention and GDN heads", __FILE__, __LINE__);
-    const bool tp_heads_ok = hybrid_heads_divisible(tc, device_count, !is_moe_fp8);
+    const bool tp_heads_ok = hybrid_heads_divisible(tc, device_count, true);
     const auto inter = static_cast<std::uint32_t>(tc.ffn.moe_intermediate_size);
-    const bool auto_mod4 = is_exl3 && device_count == 4u &&
+    const bool auto_mod4 = is_exl3 &&
         quantization::exl3::exl3_mod4_needed(inter, device_count);
-    const bool tp_ffn_ok = tc.ffn.num_experts > 0u && tc.ffn.num_experts % device_count == 0u &&
+    const bool tp_ffn_ok = tc.ffn.num_experts > 0u &&
         inter > 0u && (auto_mod4 || inter % (device_count * (is_mxfp4 ? 64u : 128u)) == 0u);
     if (tp_heads_ok && tp_ffn_ok) {
-        return AutoParallelConfig{device_count, 1u, 0u};
-    }
-    if (tc.ffn.num_experts > 0u && (tc.ffn.num_experts % device_count) == 0u) {
-        AutoParallelConfig out{1u, device_count, 0u};
-        if (!is_moe_fp8 && hybrid_heads_divisible(tc, 2u, false)) {
-            out.backbone_tp = 2u;
-        }
-        return out;
+        return AutoParallelConfig{device_count};
     }
     return Status::unsupported(
-        "qwen4 geometry is not compatible with automatic TP/EP for this device count; "
-        "specify --tensor-parallel / --expert-parallel / --pipeline-parallel explicitly",
-        __FILE__, __LINE__);
-}
-
-bool qwen35_moe_matches(const ConfigJsonDocument& doc) {
-    if (doc.text().contains("ple_layer_ids") && doc.text().contains("hc_count")) return false;
-    const std::string mt = json_string_or(doc.root, "model_type");
-    if (mt == "hunyuan_v1_dense" || mt == "plamo3" || mt == "inkling2_loop") return false;
-    auto it = doc.text().find("num_experts");
-    return it != doc.text().end() && it->is_number_integer() && it->get<std::int64_t>() > 0;
-}
-
-Result<ModelProbeResult> qwen35_moe_probe(const std::string& model_dir, const ConfigJsonDocument&) {
-    auto tc = shelf::qwen35::moe::read_qwen35_moe_text_config(model_dir);
-    if (!tc.ok()) return tc.status();
-    ModelProbeResult res;
-    res.capabilities = make_qwen35_moe_capabilities(tc.value().tie_word_embeddings);
-    res.capabilities.supports_rotg4_kv = tc.value().attention_head_dim == 256u;
-    res.model_class = ModelClass::Moe;
-    res.geometry.hidden_size = tc.value().hidden_size;
-    res.geometry.vocab_size = tc.value().vocab_size;
-    res.geometry.num_layers = static_cast<std::uint32_t>(tc.value().num_hidden_layers);
-    res.required_states = make_hybrid_state_specs(tc.value());
-    return res;
-}
-
-Result<std::unique_ptr<IModelInstance>> qwen35_moe_load(
-    const ModelLoadConfig& config,
-    gpu::GpuArena& arena,
-    weights::PinnedHostArena*,
-    hipStream_t stream) {
-    if (resolve_moe_cpu(config)) {
-        return Status::unsupported("CPU MoE requires a Qwen4Exp checkpoint", __FILE__, __LINE__);
-    }
-    if (!config.external_drafter_dir.empty() && !config.load_embedded_drafter) {
-        return Status::unsupported("--mtp-dir requires qwen35moe MTP", __FILE__, __LINE__);
-    }
-    shelf::qwen35::moe::Qwen35MoeLoadOptions opts;
-    opts.mtp_dir = config.external_drafter_dir;
-    opts.verify_quantized_payload_crc = config.verify_payload_crc;
-    opts.load_mtp_layers = config.load_embedded_drafter;
-    opts.moe_host_experts = resolve_moe_host_experts(config);
-    auto loaded = shelf::qwen35::moe::Qwen35MoeModel::load_from_safetensors(
-        config.model_dir, arena, stream, opts);
-    if (!loaded.ok()) return loaded.status();
-    return std::unique_ptr<IModelInstance>(
-        std::make_unique<Qwen35MoeInstance>(
-            std::make_unique<shelf::qwen35::moe::Qwen35MoeModel>(loaded.release())));
-}
-
-Status qwen35_moe_select_tp(const std::string&, runtime::TpCoordinatorConfig& config) {
-    if (config.backbone_tp_size != 0u) {
-        return Status::unsupported("--backbone-tp requires a Qwen4Exp model", __FILE__, __LINE__);
-    }
-    config.combine_backend = runtime::TpCombineBackend::Event;
-    config.build_rank_model = &shelf::qwen35::moe::build_tp_rank_model;
-    return Status::make_ok();
-}
-
-Result<runtime::PipelineStageModelBuilder> qwen35_moe_select_pp(const std::string&) {
-    return &shelf::qwen35::moe::build_pipeline_stage_model;
-}
-
-Result<AutoParallelConfig> qwen35_moe_resolve_auto_parallel(const std::string& model_dir,
-                                                            std::uint32_t device_count) {
-    if (device_count != 2u && device_count != 4u) {
-        return unsupported_auto_device_count(device_count);
-    }
-    auto tc_res = shelf::qwen35::moe::read_qwen35_moe_text_config(model_dir);
-    if (!tc_res.ok()) return tc_res.status();
-    const auto& tc = tc_res.value();
-    std::error_code ec;
-    if (std::filesystem::exists(std::filesystem::path(model_dir) /
-                                quantization::manifest::kQuantizedMetadataFile, ec) || ec)
-        return Status::unsupported("qwen35_moe requires an HF model directory", __FILE__, __LINE__);
-    auto encoding = parallel_encoding(model_dir, true);
-    if (!encoding.ok()) return encoding.status();
-    if (encoding.value() != ParallelEncoding::Exl3 && encoding.value() != ParallelEncoding::Mxfp4)
-        return Status::unsupported("qwen35_moe routed experts require EXL3 or MXFP4", __FILE__, __LINE__);
-    if (!hybrid_heads_divisible(tc, 1u, false))
-        return Status::unsupported("qwen35_moe requires attention and GDN heads", __FILE__, __LINE__);
-    const bool tp_heads_ok = hybrid_heads_divisible(tc, device_count, false);
-    const std::size_t moe_inter = tc.ffn.moe_intermediate_size;
-    const std::size_t shared_inter = tc.ffn.shared_expert_intermediate_size;
-    const bool tp_ffn_ok = encoding.value() == ParallelEncoding::Mxfp4 &&
-        tc.ffn.num_experts % device_count == 0u && moe_inter > 0u && shared_inter > 0u &&
-        moe_inter % (device_count * 128u) == 0u && shared_inter % (device_count * 64u) == 0u;
-    if (tp_heads_ok && tp_ffn_ok) {
-        return AutoParallelConfig{device_count, 1u, 0u};
-    }
-    if (tc.ffn.num_experts > 0u && (tc.ffn.num_experts % device_count) == 0u) {
-        return AutoParallelConfig{1u, device_count, 0u};
-    }
-    return Status::unsupported(
-        "qwen35_moe geometry is not compatible with automatic TP/EP for this device count; "
-        "specify --tensor-parallel / --expert-parallel / --pipeline-parallel explicitly",
+        "qwen4 geometry is not compatible with automatic TP for this device count; "
+        "specify --tensor-parallel explicitly",
         __FILE__, __LINE__);
 }
 
@@ -1870,9 +2038,6 @@ Result<std::unique_ptr<IModelInstance>> qwen35_dense_load(
     if (resolve_moe_cpu(config)) {
         return Status::unsupported("CPU MoE requires a Qwen4Exp checkpoint", __FILE__, __LINE__);
     }
-    if (!config.external_drafter_dir.empty()) {
-        return Status::unsupported("--mtp-dir requires qwen35moe MTP", __FILE__, __LINE__);
-    }
     shelf::qwen35::Qwen35LoadOptions opts;
     opts.verify_quantized_payload_crc = config.verify_payload_crc;
     opts.load_mtp_layers = config.load_embedded_drafter;
@@ -1885,21 +2050,14 @@ Result<std::unique_ptr<IModelInstance>> qwen35_dense_load(
 }
 
 Status qwen35_dense_select_tp(const std::string&, runtime::TpCoordinatorConfig& config) {
-    if (config.backbone_tp_size != 0u) {
-        return Status::unsupported("--backbone-tp requires a Qwen4Exp model", __FILE__, __LINE__);
-    }
     config.combine_backend = runtime::TpCombineBackend::StreamSignal;
     config.build_rank_model = &shelf::qwen35::build_tp_rank_model;
     return Status::make_ok();
 }
 
-Result<runtime::PipelineStageModelBuilder> qwen35_dense_select_pp(const std::string&) {
-    return &shelf::qwen35::build_pipeline_stage_model;
-}
-
 Result<AutoParallelConfig> qwen35_dense_resolve_auto_parallel(const std::string& model_dir,
                                                               std::uint32_t device_count) {
-    if (device_count != 2u && device_count != 4u) {
+    if (!is_power_of_two_degree(device_count)) {
         return unsupported_auto_device_count(device_count);
     }
     auto tc_res = shelf::qwen35::read_qwen35_text_config(model_dir);
@@ -1909,16 +2067,16 @@ Result<AutoParallelConfig> qwen35_dense_resolve_auto_parallel(const std::string&
     if (!encoding.ok()) return encoding.status();
     const bool block_aligned = encoding.value() == ParallelEncoding::Exl3 ||
                                encoding.value() == ParallelEncoding::Fp8;
-    const bool tp_heads_ok = shelf::qwen_hybrid::build_hybrid_partition(tc, device_count, 0u).ok();
+    const bool tp_heads_ok = hybrid_heads_divisible(tc, device_count, true);
     const std::size_t inter = tc.ffn.intermediate_size;
     const std::size_t divisor = device_count * (block_aligned ? 128u :
         encoding.value() == ParallelEncoding::Mxfp4 ? 64u : 1u);
     if (tp_heads_ok && inter > 0u && (inter % divisor) == 0u) {
-        return AutoParallelConfig{device_count, 1u, 0u};
+        return AutoParallelConfig{device_count};
     }
     return Status::unsupported(
         "qwen35_dense geometry is not compatible with automatic TP for this device count; "
-        "specify --tensor-parallel or --pipeline-parallel explicitly",
+        "specify --tensor-parallel explicitly",
         __FILE__, __LINE__);
 }
 
@@ -1929,8 +2087,17 @@ const ModelDescriptor kHunyuanDenseDescriptor{
     &hunyuan_resolve_rope,
     &hunyuan_load,
     &hunyuan_select_tp,
-    &hunyuan_select_pp,
     &hunyuan_resolve_auto_parallel,
+};
+
+const ModelDescriptor kMuseGlimmerDescriptor{
+    "muse_glimmer",
+    &muse_glimmer_matches,
+    &muse_glimmer_probe,
+    &muse_glimmer_resolve_rope,
+    &muse_glimmer_load,
+    &muse_glimmer_select_tp,
+    &muse_glimmer_resolve_auto_parallel,
 };
 
 const ModelDescriptor kPlamo3Descriptor{
@@ -1940,7 +2107,6 @@ const ModelDescriptor kPlamo3Descriptor{
     &plamo3_resolve_rope,
     &plamo3_load,
     &plamo3_select_tp,
-    &plamo3_select_pp,
     &plamo3_resolve_auto_parallel,
 };
 
@@ -1951,19 +2117,7 @@ const ModelDescriptor kQwen4Descriptor{
     &resolve_qwen_rope,
     &qwen4_load,
     &qwen4_select_tp,
-    &qwen4_select_pp,
     &qwen4_resolve_auto_parallel,
-};
-
-const ModelDescriptor kQwen35MoeDescriptor{
-    "qwen35_moe",
-    &qwen35_moe_matches,
-    &qwen35_moe_probe,
-    &resolve_qwen_rope,
-    &qwen35_moe_load,
-    &qwen35_moe_select_tp,
-    &qwen35_moe_select_pp,
-    &qwen35_moe_resolve_auto_parallel,
 };
 
 const ModelDescriptor kQwen35DenseDescriptor{
@@ -1973,7 +2127,6 @@ const ModelDescriptor kQwen35DenseDescriptor{
     &resolve_qwen_rope,
     &qwen35_dense_load,
     &qwen35_dense_select_tp,
-    &qwen35_dense_select_pp,
     &qwen35_dense_resolve_auto_parallel,
 };
 
@@ -1982,9 +2135,9 @@ const ModelDescriptor kQwen35DenseDescriptor{
 const std::vector<const ModelDescriptor*>& registered_model_descriptors() {
     static const std::vector<const ModelDescriptor*> kDescriptors = {
         &kHunyuanDenseDescriptor,
+        &kMuseGlimmerDescriptor,
         &kPlamo3Descriptor,
         &kQwen4Descriptor,
-        &kQwen35MoeDescriptor,
         &kQwen35DenseDescriptor,
     };
     return kDescriptors;
@@ -2005,22 +2158,7 @@ Result<const ModelDescriptor*> find_model_descriptor(const std::string& model_di
     return Status::unsupported("unsupported model architecture", __FILE__, __LINE__);
 }
 
-Status validate_backbone_tp(const std::string& model_dir, std::uint32_t degree) {
-    if (degree == 0u) return Status::make_ok();
-    if (degree > 2u)
-        return Status::invalid_argument("--backbone-tp must be 0, 1 or 2", __FILE__, __LINE__);
-    const auto descriptor = find_model_descriptor(model_dir);
-    if (!descriptor.ok() && descriptor.status().code() != Status::Code::unsupported)
-        return descriptor.status();
-    if (descriptor.ok() && descriptor.value() == &kQwen4Descriptor) {
-        const auto cls = classify_model_dir(model_dir);
-        if (!cls.ok()) return cls.status();
-        if (cls.value().checkpoint == CheckpointContract::Qwen4Exp) return Status::make_ok();
-    }
-    return Status::unsupported("--backbone-tp requires a Qwen4Exp model", __FILE__, __LINE__);
-}
-
-Result<ModelProbeResult> probe_model(const std::string& model_dir) {
+Result<ModelProbeResult> probe_model(const std::string& model_dir, bool inspect_mtp) {
     auto doc = read_config_json(model_dir);
     if (!doc.ok()) return doc.status();
     if (json_string_or(doc.value().root, "model_type") == "inkling2_loop") {
@@ -2029,7 +2167,13 @@ Result<ModelProbeResult> probe_model(const std::string& model_dir) {
     }
     for (const ModelDescriptor* desc : registered_model_descriptors()) {
         if (desc->matches_config != nullptr && desc->matches_config(doc.value())) {
-            return desc->probe(model_dir, doc.value());
+            auto result = desc->probe(model_dir, doc.value());
+            if (inspect_mtp && result.ok() && result.value().capabilities.spec.supports_embedded_drafter) {
+                auto& model = result.value();
+                model.capabilities.spec.has_embedded_mtp_weights =
+                    checkpoint_has_embedded_mtp(model_dir, model.model_class, doc.value().text());
+            }
+            return result;
         }
     }
     return Status::unsupported("unsupported model architecture", __FILE__, __LINE__);
@@ -2049,8 +2193,6 @@ ModelCapabilities default_capabilities_for_class(ModelClass model_class) {
     switch (model_class) {
         case ModelClass::Dense:
             return make_qwen35_dense_capabilities(false);
-        case ModelClass::Moe:
-            return make_qwen35_moe_capabilities(false);
         case ModelClass::Qwen4Exp: {
             shelf::qwen4::Qwen4TextConfig tc{};
             return make_qwen4_capabilities(tc, false);
@@ -2064,6 +2206,10 @@ ModelCapabilities default_capabilities_for_class(ModelClass model_class) {
         case ModelClass::HunyuanDense: {
             shelf::hunyuan_dense::Config cfg{};
             return make_hunyuan_dense_capabilities(cfg);
+        }
+        case ModelClass::MuseGlimmer: {
+            shelf::muse_glimmer::Config cfg{};
+            return make_muse_glimmer_capabilities(cfg);
         }
     }
     return make_qwen35_dense_capabilities(false);
@@ -2083,14 +2229,6 @@ Status validate_session_config(const ModelCapabilities& caps,
         const std::string msg = caps.display_name + ": parallel execution is not supported";
         return Status::unsupported(msg.c_str(), __FILE__, __LINE__);
     }
-    if (request.pipeline_parallel > 1u && !caps.parallel.supports_pp) {
-        const std::string msg = caps.display_name + ": pipeline parallel is not supported";
-        return Status::unsupported(msg.c_str(), __FILE__, __LINE__);
-    }
-    if (request.expert_parallel > 1u && !caps.parallel.supports_ep) {
-        const std::string msg = caps.display_name + ": expert parallel is not supported";
-        return Status::unsupported(msg.c_str(), __FILE__, __LINE__);
-    }
     if (request.mtp && !caps.spec.supports_embedded_drafter) {
         const std::string msg = caps.display_name + ": speculative execution is not supported";
         return Status::unsupported(msg.c_str(), __FILE__, __LINE__);
@@ -2107,11 +2245,6 @@ std::unique_ptr<IModelInstance> borrow_model_instance(const shelf::qwen35::Qwen3
 }
 
 std::unique_ptr<IModelInstance> borrow_model_instance(
-    const shelf::qwen35::moe::Qwen35MoeModel& model) {
-    return std::make_unique<Qwen35MoeInstance>(model);
-}
-
-std::unique_ptr<IModelInstance> borrow_model_instance(
     const shelf::qwen4::exp::Qwen4ExpModel& model) {
     return std::make_unique<Qwen4ExpInstance>(model);
 }
@@ -2119,6 +2252,11 @@ std::unique_ptr<IModelInstance> borrow_model_instance(
 std::unique_ptr<IModelInstance> borrow_model_instance(
     const shelf::qwen4::moe::Qwen4MoeModel& model) {
     return std::make_unique<Qwen4MoeInstance>(model);
+}
+
+std::unique_ptr<IModelInstance> borrow_model_instance(
+    const shelf::muse_glimmer::MuseGlimmerModel& model) {
+    return std::make_unique<MuseGlimmerInstance>(model);
 }
 
 }

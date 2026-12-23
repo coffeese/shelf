@@ -61,7 +61,7 @@ RX 9060 XT（`gfx1200`、16 WGP）向けには `-DCMAKE_HIP_ARCHITECTURES=gfx120
 | `SHELF_LOAD_LIBSTDCXX_FIRST` | ROCm 10 以上で ON、それ未満・不明時は OFF | ROCm C++ ライブラリ互換のため `libstdc++.so.6` を `libc++abi.so` より先にリンクする |
 | `CMAKE_HIP_ARCHITECTURES` | `gfx1201` | 対象 GPU アーキテクチャ（`gfx1201`、`gfx1200`（実験的・実機未検証）、または `"gfx1201;gfx1200"`） |
 
-`SHELF_ENABLE_KV_TIER=OFF`（既定）では外部 Rust 依存を一切リンクしない。`ON` にすると `target/release/libkv_tier.a` と `include/kv_tier.h` が `shelf_runtime` へリンクされ、`SHELF_HAS_KV_TIER=1` が定義されて `shelf-compute` の `--kv-tier-dir` / `--kv-tier-l2-mib` / `--kv-tier-l3-mib` が有効になる（設計と検証は [../developer/prefix_cache.md](../developer/prefix_cache.md#kv-tier-連携オプショナル-l2-ram--l3-nvme-オフロード) を参照）。
+`SHELF_ENABLE_KV_TIER=OFF`（既定）では外部 Rust 依存を一切リンクしない。`ON` にすると `target/release/libkv_tier.a` と `include/kv_tier.h` が `shelf_runtime` へリンクされ、`SHELF_HAS_KV_TIER=1` が定義されて `shelf-compute` の `--kv-tier-dir` が有効になる（L2 1,024 MiB / L3 8,192 MiB 固定）（設計と検証は [../developer/prefix_cache.md](../developer/prefix_cache.md#kv-tier-連携オプショナル-l2-ram--l3-nvme-オフロード) を参照）。
 
 外部 model を要する optional / external test の model directory は CMake option ではなく環境変数（`SHELF_MODEL_DIR` 等）で指定する。環境変数の一覧は [env_vars.md](env_vars.md) を参照する。指定が無い test は exit 77 で skip する。
 
@@ -72,7 +72,7 @@ RX 9060 XT（`gfx1200`、16 WGP）向けには `-DCMAKE_HIP_ARCHITECTURES=gfx120
 cmake -S . -B build -DSHELF_HIP_GRAPH=OFF
 ```
 
-実行時に verify Graph を無効にするには `SHELF_GRAPH_VERIFY=0`、PLaMo 3 の Graph を無効にするには `SHELF_PLAMO_HIP_GRAPH=0` を指定する。[環境変数の一覧](env_vars.md#4-hip-graphgdnrotg4-kvplamo-3-制御)
+verify Graph および PLaMo 3 の Graph は既定で常時有効である。[環境変数の一覧](env_vars.md#4-hip-graphgdnrotg4-kvplamo-3-制御)
 
 Qwen3.5 系の DFlash2 target は条件を満たす単一要求で greedy・sampled の両方に verify Graph を使う。RotG4 KV の append と attention も capture の対象になる。[DFlash2 の Graph 再利用条件](../developer/dflash2.md#graph-cache)
 
@@ -94,7 +94,7 @@ Shelf 本体は Clang + libc++ でビルドするが、ROCm の C++ ライブラ
 ### 起動時のその他の注意点
 
 - **`libhipblaslt.so.1` が見つからない**: 実行ファイルは `libhipblaslt.so.1` に直接リンクされているため、欠落すると起動前に動的リンカエラーになる。`LD_LIBRARY_PATH` に `${ROCM_PATH}/lib` と `${SHELF_LIBCXX_LLVM_ROOT}/lib` が含まれているか、ビルド時の RPATH が有効か確認する。
-- **デスクトップ表示と GPU を共有する環境（NixOS 等）**: 表示コンポジタが VRAM を消費するため、`--arena-gib auto` では 16 GiB カード等でメモリ上限に当たりやすい。`--arena-gib 14` のように明示指定する（[recipes/qwen3.8-27b-128k-16gib.md](recipes/qwen3.8-27b-128k-16gib.md)）。
+- **デスクトップ表示と GPU を共有する環境（NixOS 等）**: 表示コンポジタが VRAM を消費するため、`--arena-gib auto` では 16 GiB カード等でメモリ上限に当たりやすい。`--arena-gib 14` のように明示指定する（[画面出力と兼用する場合](README.md#画面出力と兼用する場合)）。
 - **複数 GPU 環境での device 選択**: `rocm-smi` と ROCr の番号が一致しないことがある。使用する GPU を固定したい場合は `rocm-smi --showproductname --showuniqueid` で UUID を確認し、`ROCR_VISIBLE_DEVICES=GPU-<UUID> HIP_VISIBLE_DEVICES=0` で絞り込む。
 
 ## 成果物

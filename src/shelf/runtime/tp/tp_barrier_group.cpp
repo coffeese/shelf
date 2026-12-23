@@ -12,13 +12,7 @@ namespace shelf::runtime {
 
 namespace {
 
-bool tp_debug_enabled() {
-    static const bool enabled = [] {
-        const char* e = std::getenv("SHELF_TP_DEBUG");
-        return e != nullptr && e[0] != '\0' && e[0] != '0';
-    }();
-    return enabled;
-}
+constexpr bool tp_debug_enabled() { return false; }
 
 }  // namespace
 
@@ -104,11 +98,12 @@ Status TpBarrierGroup::abort_status() const noexcept {
     return abort_status_;
 }
 
-Result<bool> TpBarrierGroup::agree_on_megakernel(bool eligible) {
+Result<bool> TpBarrierGroup::agree_on_megakernel(bool eligible, TpMegakernelPlan plan) {
     std::unique_lock<std::mutex> lock(mutex_);
     if (aborted_) return abort_status_;
     const uint64_t epoch = open_barrier_;
-    all_eligible_ = all_eligible_ && eligible;
+    if (arrived_ == 0) pending_plan_ = plan;
+    all_eligible_ = all_eligible_ && eligible && pending_plan_ == plan;
     if (++arrived_ == rank_count_) {
         agreed_eligible_ = all_eligible_;
         all_eligible_ = true;
@@ -231,15 +226,20 @@ Status TpBarrierGroup::argmax_reduce(int rank, const TpArgmaxInvocation& invocat
     ++arrived_;
     if (arrived_ == rank_count_) {
         Status st = Status::make_ok();
+        uint64_t expected_offset = 0u;
         for (int r = 0; r < rank_count_; ++r) {
             const auto& lane = argmax_invocations_[r];
-            if (lane.rows != invocation.rows || lane.out_ids == nullptr || lane.local_logits == nullptr ||
-                lane.vocab != invocation.vocab || lane.local_cols != invocation.local_cols ||
-                lane.row_stride < lane.vocab || lane.local_offset != static_cast<uint64_t>(r) * lane.local_cols ||
-                static_cast<uint64_t>(lane.local_cols) * rank_count_ != lane.vocab) {
+            if (lane.rows != invocation.rows || lane.out_ids == nullptr ||
+                lane.local_logits == nullptr || lane.vocab != invocation.vocab ||
+                lane.local_cols == 0u || lane.row_stride < lane.vocab ||
+                lane.local_offset != expected_offset) {
                 st = Status::invalid_argument("inconsistent TP argmax shards", __FILE__, __LINE__);
                 break;
             }
+            expected_offset += lane.local_cols;
+        }
+        if (st.ok() && expected_offset != invocation.vocab) {
+            st = Status::invalid_argument("inconsistent TP argmax shards", __FILE__, __LINE__);
         }
         for (int r = 0; st.ok() && r < rank_count_; ++r)
             st = transport_->begin_argmax(r, argmax_invocations_[r]);
@@ -274,6 +274,10 @@ Status TpBarrierGroup::reserve(std::size_t bytes) {
     return transport_->reserve(bytes);
 }
 
+uint32_t TpBarrierGroup::rank_count() const noexcept {
+    return rank_count_ > 0 ? static_cast<uint32_t>(rank_count_) : 0u;
+}
+
 bool TpBarrierGroup::supports_combine_fusion() const noexcept {
     return transport_ != nullptr && transport_->supports_combine_fusion();
 }
@@ -284,6 +288,27 @@ bool TpBarrierGroup::supports_fused_moe_oneshot() const noexcept {
 
 bool TpBarrierGroup::supports_fused_moe_twoshot() const noexcept {
     return transport_ != nullptr && transport_->supports_fused_moe_twoshot();
+}
+
+bool TpBarrierGroup::supports_sp_prefill() const noexcept {
+    return transport_ != nullptr && transport_->supports_sp_prefill();
+}
+
+Status TpBarrierGroup::allgather_bf16(int rank, void* ptr, uint32_t rows, uint32_t split_row,
+                                      uint32_t features, uint32_t row_stride, hipStream_t stream) {
+    if (rank < 0 || rank >= rank_count_) {
+        return Status::invalid_argument("tp barrier rank out of range", __FILE__, __LINE__);
+    }
+    if (aborted_flag_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return abort_status_;
+    }
+    if (transport_ == nullptr) {
+        return Status::invalid_state("tp barrier group has no transport", __FILE__, __LINE__);
+    }
+    Status st = transport_->allgather_bf16(rank, ptr, rows, split_row, features, row_stride, stream);
+    if (!st.ok()) abort(st);
+    return st;
 }
 
 Status TpBarrierGroup::peer_write_target(int rank, std::size_t bytes, hipStream_t stream,

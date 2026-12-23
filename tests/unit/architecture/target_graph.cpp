@@ -41,7 +41,8 @@ void check_cmake_target_edges(const fs::path& root) {
         const char* forbidden;
     };
     const std::vector<EdgeRule> forbidden_edges = {
-        {"shelf_qwen_hybrid", "shelf_qwen35"},
+        {"shelf_qwen35", "shelf_qwen4"},
+        {"shelf_qwen4", "shelf_qwen35"},
         {"shelf_weights", "shelf_qwen35"},
         {"shelf_runtime", "shelf_qwen35"},
         {"shelf_engine", "shelf_qwen35"},
@@ -56,20 +57,12 @@ void check_cmake_target_edges(const fs::path& root) {
         {"shelf_mtp", "shelf_hunyuan_dense"},
         {"shelf_mtp", "shelf_qwen_hybrid"},
         {"shelf_mtp", "shelf_qwen_backbone"},
-        // MTP is a family-neutral drafter: it shares the runtime, not the DFlash2
-        // decoder. The DFlash2 path reaches MTP through shelf_qwen35_runtime instead.
         {"shelf_mtp", "shelf_dflash2"},
         {"shelf_runtime", "shelf_qwen_hybrid"},
         {"shelf_inference_execution", "shelf_qwen_hybrid"},
         {"shelf_inference_state", "shelf_qwen_hybrid"},
         {"shelf_moe", "shelf_qwen35"},
         {"shelf_moe", "shelf_qwen4"},
-        {"shelf_qwen_backbone", "shelf_qwen35"},
-        {"shelf_qwen_backbone", "shelf_qwen35_runtime"},
-        {"shelf_qwen_backbone", "shelf_qwen4"},
-        {"shelf_qwen_backbone", "shelf_qwen_hybrid"},
-        {"shelf_qwen_backbone", "shelf_models"},
-        {"shelf_qwen_backbone", "shelf_engine"},
         {"shelf_model_common", "shelf_qwen35"},
         {"shelf_model_common", "shelf_qwen35_runtime"},
         {"shelf_model_common", "shelf_qwen4"},
@@ -83,6 +76,54 @@ void check_cmake_target_edges(const fs::path& root) {
         {"shelf_inference_execution", "shelf_qwen_backbone"},
         {"shelf_weights", "shelf_qwen_backbone"},
         {"shelf_io", "shelf_qwen_backbone"},
+        {"shelf_logit_processors", "shelf_runtime"},
+        {"shelf_logit_processors", "shelf_qwen35"},
+        {"shelf_logit_processors", "shelf_qwen4"},
+        {"shelf_logit_processors", "shelf_mistral5_model"},
+        {"shelf_logit_processors", "shelf_hy4_model"},
+        {"shelf_prefix_radix", "shelf_runtime"},
+        {"shelf_prefix_radix", "shelf_inference_state"},
+        {"shelf_prefix_radix", "shelf_qwen35"},
+        {"shelf_prefix_radix", "shelf_qwen4"},
+        {"shelf_prefix_radix", "shelf_mistral5_model"},
+        {"shelf_prefix_radix", "shelf_hy4_model"},
+        {"shelf_tp_host", "shelf_runtime"},
+        {"shelf_tp_host", "shelf_qwen35"},
+        {"shelf_tp_host", "shelf_qwen4"},
+        {"shelf_tp_host", "shelf_mistral5_model"},
+        {"shelf_tp_host", "shelf_hy4_model"},
+        {"shelf_quant_io", "shelf_runtime"},
+        {"shelf_quant_io", "shelf_qwen35"},
+        {"shelf_quant_io", "shelf_qwen4"},
+        {"shelf_quant_io", "shelf_mistral5_model"},
+        {"shelf_quant_io", "shelf_hy4_model"},
+        {"shelf_kernels_device", "shelf_runtime"},
+        {"shelf_kernels_device", "shelf_inference_state"},
+        {"shelf_kernels_device", "shelf_inference_execution"},
+        {"shelf_kernels_device", "shelf_models"},
+        {"shelf_kernels_device", "shelf_qwen35"},
+        {"shelf_kernels_device", "shelf_qwen4"},
+        {"shelf_kernels_device", "shelf_mistral5_model"},
+        {"shelf_kernels_device", "shelf_hy4_model"},
+        {"shelf_opaque_state", "shelf_runtime"},
+        {"shelf_opaque_state", "shelf_models"},
+        {"shelf_opaque_state", "shelf_kernels_optimized"},
+        {"shelf_opaque_state", "shelf_kernels_fused"},
+        {"shelf_opaque_state", "shelf_kernels_arch"},
+        {"shelf_engine_core", "shelf_runtime"},
+        {"shelf_engine_core", "shelf_models"},
+        {"shelf_engine_core", "shelf_qwen35"},
+        {"shelf_engine_core", "shelf_qwen4"},
+        {"shelf_engine_core", "shelf_mistral5_model"},
+        {"shelf_engine_core", "shelf_hy4_model"},
+        {"shelf_kernels_optimized", "shelf_runtime"},
+        {"shelf_kernels_optimized", "shelf_inference_state"},
+        {"shelf_kernels_fused", "shelf_runtime"},
+        {"shelf_kernels_fused", "shelf_inference_state"},
+        {"shelf_kernels_arch", "shelf_runtime"},
+        {"shelf_kernels_arch", "shelf_inference_state"},
+        {"shelf_mistral5_model", "shelf_kernels_arch"},
+        {"shelf_hy4_model", "shelf_kernels_arch"},
     };
     for (const auto& rule : forbidden_edges) {
         const std::vector<std::string> links = linked_targets(text, rule.target);
@@ -98,13 +139,21 @@ void check_cmake_target_edges(const fs::path& root) {
         ++context.passed;
     }
 
+    for (const char* removed_target : {"shelf_qwen_backbone", "shelf_qwen_hybrid"}) {
+        if (contains(text, removed_target)) {
+            fail(std::string("cmake/targets.cmake still defines or references ") + removed_target);
+        } else {
+            ++context.passed;
+        }
+    }
+
     for (const char* source : {
              "src/shelf/models/common/model_identity.cpp",
-             "src/shelf/models/common/qwen_backbone/rope/profile.cpp",
-             "src/shelf/models/common/qwen_backbone/hyper_connection/lowering.cpp",
-             "src/shelf/models/common/qwen_backbone/ple/lowering.cpp",
-             "src/shelf/models/common/qwen_backbone/ple/table.cpp",
-             "src/shelf/models/common/qwen_backbone/ple/input.cpp",
+             "src/shelf/models/common/rope_profile.cpp",
+             "src/shelf/models/common/weight_slot.cpp",
+             "src/shelf/models/common/tensor_partition.cpp",
+             "src/shelf/models/qwen4/ple/table.cpp",
+             "src/shelf/models/qwen4/ple/input.cpp",
          }) {
         std::size_t occurrences = 0;
         std::size_t pos = 0;
@@ -118,17 +167,6 @@ void check_cmake_target_edges(const fs::path& root) {
         } else {
             ++context.passed;
         }
-    }
-
-    // The Qwen35 target builds on the shared hybrid target.
-    {
-        const char* family = "shelf_qwen35";
-        bool hybrid = false;
-        for (const auto& lib : linked_targets(text, family)) {
-            if (lib == "shelf_qwen_hybrid") hybrid = true;
-        }
-        if (!hybrid) fail(std::string(family) + " does not link shelf_qwen_hybrid");
-        else ++context.passed;
     }
 
     // The compute application depends on the engine, not on a family or on shelf::models
@@ -237,10 +275,9 @@ void check_family_target_graph(const fs::path& root) {
             }
         }
     }
-    // Lower contract layers must not reach a concrete family through any target.
     for (const char* layer : {
-             "shelf_runtime", "shelf_weights", "shelf_io", "shelf_qwen_backbone",
-             "shelf_model_common", "shelf_qwen_hybrid", "shelf_moe", "shelf_mtp",
+             "shelf_runtime", "shelf_weights", "shelf_io",
+             "shelf_model_common", "shelf_moe", "shelf_mtp",
              "shelf_inference_state", "shelf_inference_execution",
              "shelf_inference_scheduling", "shelf_kernels_optimized"}) {
         for (const auto& family : families) {
@@ -251,7 +288,6 @@ void check_family_target_graph(const fs::path& root) {
             }
         }
     }
-    // The selection layer is the one place allowed to connect families.
     for (const auto& family : {std::string("shelf_qwen35"), std::string("shelf_qwen4")}) {
         if (!target_reaches(graph, "shelf_models", family)) {
             fail("shelf_models does not reach " + family);
@@ -259,10 +295,9 @@ void check_family_target_graph(const fs::path& root) {
             ++context.passed;
         }
     }
-    // Qwen families build on the shared backbone.
     for (const auto& family : {std::string("shelf_qwen35"), std::string("shelf_qwen4")}) {
-        if (!target_reaches(graph, family, "shelf_qwen_backbone")) {
-            fail(family + " does not reach shelf_qwen_backbone");
+        if (!target_reaches(graph, family, "shelf_model_common")) {
+            fail(family + " does not reach shelf_model_common");
         } else {
             ++context.passed;
         }
@@ -281,6 +316,28 @@ void check_family_target_graph(const fs::path& root) {
         }
     } else {
         ++context.passed;
+    }
+    for (const char* kernel_target : {"shelf_kernels_optimized", "shelf_kernels_fused",
+                                      "shelf_kernels_arch"}) {
+        for (const char* forbidden_upper : {"shelf_runtime", "shelf_inference_state"}) {
+            if (target_reaches(graph, kernel_target, forbidden_upper)) {
+                fail(std::string(kernel_target) + " links (directly or transitively) " +
+                     forbidden_upper);
+            } else {
+                ++context.passed;
+            }
+        }
+    }
+    for (const char* standalone_model : {"shelf_mistral5_model", "shelf_hy4_model"}) {
+        for (const char* forbidden_dep : {"shelf_kernels_arch", "shelf_runtime",
+                                          "shelf_inference_state"}) {
+            if (target_reaches(graph, standalone_model, forbidden_dep)) {
+                fail(std::string(standalone_model) + " links (directly or transitively) " +
+                     forbidden_dep);
+            } else {
+                ++context.passed;
+            }
+        }
     }
 }
 

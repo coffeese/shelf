@@ -1,7 +1,6 @@
 #include <shelf/models/qwen35/weights/model_weights.h>
 #include <shelf/core/gpu/staged_upload.h>
 #include <shelf/models/qwen35/model/qwen35_config.h>
-#include <shelf/models/common/qwen_hybrid/weight_loader.h>
 #include <shelf/models/qwen35/model/tensor_parallel_context.h>
 #include <shelf/models/qwen35/weights/tensor_parallel_plan.h>
 #include <shelf/quantization/bundle/hf_manifest.h>
@@ -28,7 +27,153 @@ using shelf::weights::SafetensorsCollection;
 using Tensor = gpu::Tensor;
 
 std::string layer_prefix(std::size_t layer) {
-    return shelf::qwen_hybrid::layer_tensor_prefix(layer);
+    return layer_tensor_prefix(layer);
+}
+
+Status load_quantized_matrix_into(
+    const shelf::quantization::bundle::QuantizedModelReader& reader,
+    const std::string& name,
+    gpu::GpuArena& arena,
+    hipStream_t stream,
+    const shelf::weights::WeightLoadOptions& weight_options,
+    shelf::weights::MatrixWeight& dst) {
+    auto m = shelf::weights::load_quantized_matrix(reader, name, arena, stream, weight_options);
+    if (!m.ok()) return m.status();
+    dst = m.release();
+    return Status::make_ok();
+}
+
+Status load_quantized_small_into(
+    const shelf::quantization::bundle::QuantizedModelReader& reader,
+    const std::string& name,
+    gpu::GpuArena& arena,
+    hipStream_t stream,
+    gpu::Tensor& dst,
+    const shelf::weights::WeightLoadOptions& weight_options = {}) {
+    auto t = shelf::weights::load_quantized_small(reader, name, arena, stream, weight_options);
+    if (!t.ok()) return t.status();
+    dst = t.release();
+    return Status::make_ok();
+}
+
+Status load_model_level_quantized(
+    const shelf::quantization::bundle::QuantizedModelReader& reader,
+    const Qwen35TextConfig& config,
+    gpu::GpuArena& arena,
+    hipStream_t stream,
+    const shelf::weights::ModelLoadOptions& options,
+    Qwen35ModelWeights& weights) {
+    const bool need_embedding =
+        options.load_embedding ||
+        (options.load_lm_head && config.tie_word_embeddings);
+    if (need_embedding) {
+        shelf::weights::WeightLoadOptions embed_options = options.weights;
+        if (options.embedding_host_pinned && !config.tie_word_embeddings) {
+            embed_options.pinned_host = &weights.pinned_host;
+        }
+        auto embed = shelf::weights::load_quantized_matrix(
+            reader, "model.language_model.embed_tokens.weight", arena, stream,
+            embed_options);
+        if (!embed.ok()) return embed.status();
+        weights.embed_tokens = embed.release();
+    }
+
+    if (config.tie_word_embeddings) {
+        weights.lm_head = weights.embed_tokens;
+        weights.lm_head_tied = true;
+    } else if (options.load_lm_head) {
+        shelf::weights::WeightLoadOptions head_options = options.weights;
+        head_options.quantize_int8_w32 = options.quantize_lm_head_int8_w32;
+        auto head = shelf::weights::load_quantized_matrix(
+            reader, "model.language_model.lm_head.weight", arena, stream, head_options);
+        if (!head.ok()) {
+            head = shelf::weights::load_quantized_matrix(
+                reader, "lm_head.weight", arena, stream, head_options);
+            if (!head.ok()) return head.status();
+        }
+        weights.lm_head = head.release();
+        weights.lm_head_tied = false;
+    } else {
+        weights.lm_head_tied = false;
+    }
+
+    if (options.load_final_norm) {
+        auto norm = shelf::weights::load_quantized_small(
+            reader, "model.language_model.norm.weight", arena, stream);
+        if (!norm.ok()) return norm.status();
+        weights.final_norm_weight = norm.release();
+    }
+    return Status::make_ok();
+}
+
+Status load_layer_body_quantized(
+    gpu::GpuArena& arena,
+    hipStream_t stream,
+    const shelf::quantization::bundle::QuantizedModelReader& reader,
+    const Qwen35TextConfig& config,
+    std::size_t layer,
+    const shelf::weights::ModelLoadOptions& options,
+    Qwen35LayerWeights& w) {
+    const std::string prefix = layer_tensor_prefix(layer);
+    const bool is_gdn = layer_is_gdn(config, layer);
+    w.is_gdn = is_gdn;
+
+    Status st = load_quantized_small_into(reader, prefix + "input_layernorm.weight", arena, stream,
+                                          w.input_layernorm_weight);
+    if (!st.ok()) return st;
+    st = load_quantized_small_into(reader, prefix + "post_attention_layernorm.weight", arena, stream,
+                                   w.post_attention_layernorm_weight);
+    if (!st.ok()) return st;
+
+    if (is_gdn) {
+        st = load_quantized_matrix_into(reader, prefix + "linear_attn.in_proj_a.weight", arena, stream,
+                                        options.weights, w.attn_in_proj_a);
+        if (!st.ok()) return st;
+        st = load_quantized_matrix_into(reader, prefix + "linear_attn.in_proj_b.weight", arena, stream,
+                                        options.weights, w.attn_in_proj_b);
+        if (!st.ok()) return st;
+        st = load_quantized_matrix_into(reader, prefix + "linear_attn.in_proj_qkv.weight", arena, stream,
+                                        options.weights, w.attn_in_proj_qkv);
+        if (!st.ok()) return st;
+        st = load_quantized_matrix_into(reader, prefix + "linear_attn.in_proj_z.weight", arena, stream,
+                                        options.weights, w.attn_in_proj_z);
+        if (!st.ok()) return st;
+        st = load_quantized_small_into(reader, prefix + "linear_attn.conv1d.weight", arena, stream,
+                                       w.attn_conv1d_weight, options.weights);
+        if (!st.ok()) return st;
+        st = load_quantized_matrix_into(reader, prefix + "linear_attn.out_proj.weight", arena, stream,
+                                        options.weights, w.attn_out_proj);
+        if (!st.ok()) return st;
+        st = load_quantized_small_into(reader, prefix + "linear_attn.norm.weight", arena, stream,
+                                       w.attn_norm_weight);
+        if (!st.ok()) return st;
+        st = load_quantized_small_into(reader, prefix + "linear_attn.dt_bias", arena, stream,
+                                       w.attn_dt_bias, options.weights);
+        if (!st.ok()) return st;
+        st = load_quantized_small_into(reader, prefix + "linear_attn.A_log", arena, stream,
+                                       w.attn_A_log, options.weights);
+        if (!st.ok()) return st;
+    } else {
+        st = load_quantized_matrix_into(reader, prefix + "self_attn.q_proj.weight", arena, stream,
+                                        options.weights, w.attn_q_proj);
+        if (!st.ok()) return st;
+        st = load_quantized_matrix_into(reader, prefix + "self_attn.k_proj.weight", arena, stream,
+                                        options.weights, w.attn_k_proj);
+        if (!st.ok()) return st;
+        st = load_quantized_matrix_into(reader, prefix + "self_attn.v_proj.weight", arena, stream,
+                                        options.weights, w.attn_v_proj);
+        if (!st.ok()) return st;
+        st = load_quantized_matrix_into(reader, prefix + "self_attn.o_proj.weight", arena, stream,
+                                        options.weights, w.attn_o_proj);
+        if (!st.ok()) return st;
+        st = load_quantized_small_into(reader, prefix + "self_attn.q_norm.weight", arena, stream,
+                                       w.attn_q_norm_weight);
+        if (!st.ok()) return st;
+        st = load_quantized_small_into(reader, prefix + "self_attn.k_norm.weight", arena, stream,
+                                       w.attn_k_norm_weight);
+        if (!st.ok()) return st;
+    }
+    return Status::make_ok();
 }
 
 const std::vector<std::string>& mtp_required_tensors() {
@@ -319,18 +464,8 @@ Result<Qwen35ModelWeights> load_qwen35_weights_bf16(
     Qwen35ModelWeights weights;
     weights.layers.resize(config.num_hidden_layers);
 
-    const bool stage_load = options.stage.enabled;
     const std::uint32_t num_layers =
         static_cast<std::uint32_t>(config.num_hidden_layers);
-    if (stage_load &&
-        (options.stage.layers.layer_lo >= options.stage.layers.layer_hi ||
-         options.stage.layers.layer_hi > num_layers)) {
-        return Status::invalid_argument("invalid pipeline stage range", __FILE__, __LINE__);
-    }
-    const std::uint32_t layer_lo = stage_load ? options.stage.layers.layer_lo : 0u;
-    const std::uint32_t layer_hi = stage_load ? options.stage.layers.layer_hi : num_layers;
-    const bool load_embedding = !stage_load || options.stage.first();
-    const bool load_final = !stage_load || options.stage.last(num_layers);
 
     shelf::weights::WeightLoadOptions embed_load = options.weights;
     embed_load.preshuffle = false;
@@ -340,24 +475,15 @@ Result<Qwen35ModelWeights> load_qwen35_weights_bf16(
     head_load.pinned_host = nullptr;
     gpu::ScopedStagedH2DUploader upload_scope;
 
-    if (load_embedding) {
-        auto m = shelf::weights::load_bf16_matrix(
-            collection, "model.language_model.embed_tokens.weight", arena, stream, embed_load);
-        if (!m.ok()) return m.status();
-        weights.embed_tokens = m.release();
-    }
+    auto m = shelf::weights::load_bf16_matrix(
+        collection, "model.language_model.embed_tokens.weight", arena, stream, embed_load);
+    if (!m.ok()) return m.status();
+    weights.embed_tokens = m.release();
 
     if (config.tie_word_embeddings) {
-        if (!load_embedding && load_final) {
-            auto m = shelf::weights::load_bf16_matrix(
-                collection, "model.language_model.embed_tokens.weight", arena, stream,
-                embed_load);
-            if (!m.ok()) return m.status();
-            weights.embed_tokens = m.release();
-        }
         weights.lm_head = weights.embed_tokens;
         weights.lm_head_tied = true;
-    } else if (load_final) {
+    } else {
         auto m = shelf::weights::load_bf16_matrix(
             collection, "model.language_model.lm_head.weight", arena, stream, head_load);
         if (!m.ok()) {
@@ -367,23 +493,19 @@ Result<Qwen35ModelWeights> load_qwen35_weights_bf16(
         }
         weights.lm_head = m.release();
         weights.lm_head_tied = false;
-    } else {
-        weights.lm_head_tied = false;
     }
 
-    if (load_final) {
-        auto t = shelf::weights::load_bf16_tensor(
-            collection, "model.language_model.norm.weight", arena, stream);
-        if (!t.ok()) return t.status();
-        weights.final_norm_weight = t.release();
-    }
+    auto t = shelf::weights::load_bf16_tensor(
+        collection, "model.language_model.norm.weight", arena, stream);
+    if (!t.ok()) return t.status();
+    weights.final_norm_weight = t.release();
 
-    for (std::uint32_t l = layer_lo; l < layer_hi; ++l) {
+    for (std::uint32_t l = 0u; l < num_layers; ++l) {
         Status st = load_layer_bf16(arena, stream, collection, l, options, weights.layers[l]);
         if (!st.ok()) return st;
     }
 
-    if (options.load_mtp_layers && !stage_load) {
+    if (options.load_mtp_layers) {
         Status mtp = load_mtp_bf16(arena, stream, collection, options, weights);
         if (!mtp.ok()) return mtp;
     }
@@ -521,42 +643,28 @@ Result<Qwen35ModelWeights> load_qwen35_weights_quantized_impl(
     Qwen35TextConfig config = config_result.release();
 
     std::vector<std::string> requested;
-    const bool stage_load = options.stage.enabled;
     const std::uint32_t num_layers =
         static_cast<std::uint32_t>(config.num_hidden_layers);
-    if (stage_load &&
-        (options.stage.layers.layer_lo >= options.stage.layers.layer_hi ||
-         options.stage.layers.layer_hi > num_layers)) {
-        return Status::invalid_argument("invalid pipeline stage range", __FILE__, __LINE__);
-    }
-    const std::uint32_t layer_lo = stage_load ? options.stage.layers.layer_lo : 0u;
-    const std::uint32_t layer_hi = stage_load ? options.stage.layers.layer_hi : num_layers;
-    const bool load_embedding = !stage_load || options.stage.first();
-    const bool load_final = !stage_load || options.stage.last(num_layers);
 
-    if (load_embedding) {
+    requested.push_back("model.language_model.embed_tokens.weight");
+    if (config.tie_word_embeddings) {
         requested.push_back("model.language_model.embed_tokens.weight");
+    } else {
+        requested.push_back("model.language_model.lm_head.weight");
     }
-    if (load_final) {
-        if (config.tie_word_embeddings) {
-            requested.push_back("model.language_model.embed_tokens.weight");
-        } else {
-            requested.push_back("model.language_model.lm_head.weight");
-        }
-        requested.push_back("model.language_model.norm.weight");
-    }
-    for (std::uint32_t l = layer_lo; l < layer_hi; ++l) {
+    requested.push_back("model.language_model.norm.weight");
+    for (std::uint32_t l = 0u; l < num_layers; ++l) {
         std::vector<std::string> layer_names =
-            shelf::qwen_hybrid::hf_quantized_layer_body_names(config, l);
+            hf_layer_body_names(layer_tensor_prefix(l), layer_is_gdn(config, l));
         requested.insert(requested.end(), layer_names.begin(), layer_names.end());
         const std::vector<std::string> ffn = dense_ffn_names(l);
         requested.insert(requested.end(), ffn.begin(), ffn.end());
     }
-    if (options.load_mtp_layers && !stage_load) {
+    if (options.load_mtp_layers) {
         const auto& mtp_names = mtp_required_tensors();
         requested.insert(requested.end(), mtp_names.begin(), mtp_names.end());
     }
-    auto reader_result = shelf::qwen_hybrid::open_quantized_model_reader(
+    auto reader_result = open_qwen35_quantized_model_reader(
         model_dir, requested, options.verify_quantized_payload_crc);
     if (!reader_result.ok()) return reader_result.status();
     shelf::quantization::bundle::QuantizedModelReader reader = reader_result.release();
@@ -577,27 +685,26 @@ Result<Qwen35ModelWeights> load_qwen35_weights_quantized_impl(
     weights.layers.resize(config.num_hidden_layers);
 
     shelf::weights::ModelLoadOptions hybrid_options = options;
-    hybrid_options.load_embedding = load_embedding;
-    hybrid_options.load_lm_head = load_final;
-    hybrid_options.load_final_norm = load_final;
-    hybrid_options.quantize_lm_head_int8_w32 =
-        load_final && !config.tie_word_embeddings;
+    hybrid_options.load_embedding = true;
+    hybrid_options.load_lm_head = true;
+    hybrid_options.load_final_norm = true;
+    hybrid_options.quantize_lm_head_int8_w32 = !config.tie_word_embeddings;
     hybrid_options.embedding_host_pinned = true;
     gpu::ScopedStagedH2DUploader upload_scope;
 
-    Status model_level = shelf::qwen_hybrid::load_hybrid_model_level_quantized(
+    Status model_level = load_model_level_quantized(
         reader, config, arena, stream, hybrid_options, weights);
     if (!model_level.ok()) return model_level;
 
-    for (std::uint32_t l = layer_lo; l < layer_hi; ++l) {
-        Status st = shelf::qwen_hybrid::load_hybrid_layer_body_quantized(
+    for (std::uint32_t l = 0u; l < num_layers; ++l) {
+        Status st = load_layer_body_quantized(
             arena, stream, reader, config, l, options, weights.layers[l]);
         if (!st.ok()) return st;
         st = load_dense_ffn_quantized(arena, stream, reader, l, options.weights, weights.layers[l]);
         if (!st.ok()) return st;
     }
 
-    if (options.load_mtp_layers && !stage_load) {
+    if (options.load_mtp_layers) {
         Status mtp = load_mtp_quantized(arena, stream, reader, options.weights, weights);
         if (!mtp.ok()) return mtp;
     }
@@ -615,7 +722,53 @@ Result<Qwen35ModelWeights> load_qwen35_weights_quantized_impl(
     return weights;
 }
 
-}  // namespace
+}
+
+std::string layer_tensor_prefix(std::size_t layer) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "model.language_model.layers.%zu.", layer);
+    return std::string(buf);
+}
+
+std::vector<std::string> hf_layer_body_names(const std::string& prefix, bool is_gdn) {
+    std::vector<std::string> names;
+    names.push_back(prefix + "input_layernorm.weight");
+    names.push_back(prefix + "post_attention_layernorm.weight");
+    if (is_gdn) {
+        names.push_back(prefix + "linear_attn.in_proj_a.weight");
+        names.push_back(prefix + "linear_attn.in_proj_b.weight");
+        names.push_back(prefix + "linear_attn.in_proj_qkv.weight");
+        names.push_back(prefix + "linear_attn.in_proj_z.weight");
+        names.push_back(prefix + "linear_attn.conv1d.weight");
+        names.push_back(prefix + "linear_attn.out_proj.weight");
+        names.push_back(prefix + "linear_attn.norm.weight");
+        names.push_back(prefix + "linear_attn.dt_bias");
+        names.push_back(prefix + "linear_attn.A_log");
+    } else {
+        names.push_back(prefix + "self_attn.q_proj.weight");
+        names.push_back(prefix + "self_attn.k_proj.weight");
+        names.push_back(prefix + "self_attn.v_proj.weight");
+        names.push_back(prefix + "self_attn.o_proj.weight");
+        names.push_back(prefix + "self_attn.q_norm.weight");
+        names.push_back(prefix + "self_attn.k_norm.weight");
+    }
+    return names;
+}
+
+Result<shelf::quantization::bundle::QuantizedModelReader> open_qwen35_quantized_model_reader(
+    const std::string& model_dir,
+    const std::vector<std::string>& logical_names,
+    bool verify_payload_crc) {
+    namespace qqb = shelf::quantization::bundle;
+    namespace qqm = shelf::quantization::manifest;
+    const fs::path dir(model_dir);
+    if (fs::exists(dir / qqm::kQuantizedMetadataFile)) {
+        return qqb::QuantizedModelReader::open(model_dir, verify_payload_crc);
+    }
+    auto source = qqb::synthesize_hf_quantized_source(model_dir, logical_names, verify_payload_crc);
+    if (!source.ok()) return source.status();
+    return qqb::QuantizedModelReader::open_hf_source(source.release(), verify_payload_crc);
+}
 
 Result<Qwen35ModelWeights> load_qwen35_weights_from_quantized_safetensors(
     const std::string& model_dir,

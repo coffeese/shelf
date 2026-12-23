@@ -1,6 +1,8 @@
 #include "support/test_harness.h"
 
-#include <shelf/runtime/gpu_mcu/execution/multi_req_batch_options.h>
+#include <shelf/models/qwen4/kernels/qwen4_35b/mcu_symbols.h>
+#include <shelf/components/gpu_mcu/execution/multi_req_batch_abi.h>
+#include <shelf/components/gpu_mcu/execution/multi_req_batch_options.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -58,23 +60,28 @@ bool write_text(const std::string& path, const std::string& content) {
 
 int main(int argc, char** argv) {
     shelf_test::TestContext ctx;
+    setenv("SHELF_MCU", "0", 1);
     unsetenv("SHELF_MCU_BATCH_DECODE");
     unsetenv("SHELF_MCU_BATCH_DECODE_MIN_ROWS");
     unsetenv("SHELF_MCU_BATCH_BURST");
+    unsetenv("SHELF_HEAD_SCREEN_HOT");
+    ctx.check(mcu::mcu_batch_decode_hot(1u, 32u, 1940u) == 32u, "single GPU hot default");
+    ctx.check(mcu::mcu_batch_decode_hot(2u, 32u, 970u) == 64u, "TP2 hot default");
+    ctx.check(mcu::mcu_batch_decode_hot(2u, 32u, 31u) == 31u, "TP2 short vocabulary");
+    ctx.check(mcu::mcu_batch_decode_hot(2u, 0u, 970u) == 0u, "TP2 disabled refinement");
+
     ctx.check(!mcu::mcu_batch_decode_enabled() && mcu::mcu_batch_decode_min_rows() == 2u &&
-              mcu::mcu_batch_decode_burst_cap() == 16u, "default batch options");
+              mcu::mcu_batch_decode_burst_cap() == 16u, "default batch options under SHELF_MCU=0");
+    setenv("SHELF_MCU", "1", 1);
+    ctx.check(!mcu::mcu_batch_decode_enabled(true), "TP2 FP8 requires explicit batch decode");
+    setenv("SHELF_MCU_BATCH_DECODE", "0", 1);
+    ctx.check(!mcu::mcu_batch_decode_enabled(true), "TP2 FP8 disabled");
+    setenv("SHELF_MCU", "0", 1);
     setenv("SHELF_MCU_BATCH_DECODE", "1", 1);
-    setenv("SHELF_MCU_BATCH_DECODE_MIN_ROWS", "1", 1);
-    ctx.check(mcu::mcu_batch_decode_enabled() && mcu::mcu_batch_decode_min_rows() == 1u,
-              "explicit single request");
-    for (uint32_t n = 1u; n <= 32u; ++n) {
-        setenv("SHELF_MCU_BATCH_BURST", std::to_string(n).c_str(), 1);
-        ctx.check(mcu::mcu_batch_decode_burst_cap() == n, "valid burst length");
-    }
-    for (const auto* invalid : {"", "0", "-1", "33", "2oops", "99999999999999999999"}) {
-        setenv("SHELF_MCU_BATCH_BURST", invalid, 1);
-        ctx.check(mcu::mcu_batch_decode_burst_cap() == 16u, "invalid burst length");
-    }
+    ctx.check(mcu::mcu_batch_decode_enabled(true), "TP2 FP8 explicit batch decode");
+    unsetenv("SHELF_MCU");
+    ctx.check(mcu::mcu_batch_decode_min_rows() == 2u, "fixed min rows default");
+    ctx.check(mcu::mcu_batch_decode_burst_cap() == 16u, "fixed burst cap default");
 
     ctx.check(sizeof(mcu::McuMultiReqSlotDesc) == 64u, "McuMultiReqSlotDesc is 64B");
     ctx.check(alignof(mcu::McuMultiReqSlotDesc) == 16u, "McuMultiReqSlotDesc is 16B aligned");
@@ -266,6 +273,38 @@ int main(int argc, char** argv) {
     const std::string j4 = mcu::format_multireq_plan_json(c4);
     ctx.check(j4.find("\"worker_cus_used\": 62") != std::string::npos, "json has worker_cus_used=62");
     ctx.check(j4.find("\"worker_grid_blocks\": 124") != std::string::npos, "json has worker_grid_blocks=124");
+
+    ctx.check(std::strcmp(mcu::kGpuMcuQwen4BatchDecodeTp2SingleRotG4Symbol,
+                          "shelf_gpu_mcu_qwen4_35b_batch_decode_tp2_single_rotg4") == 0,
+              "TP=2 single rotg4 symbol");
+    ctx.check(std::strcmp(mcu::kGpuMcuQwen4BatchDecodeM16Tp2RotG4Symbol,
+                          "shelf_gpu_mcu_qwen4_35b_batch_decode_m16_tp2_rotg4") == 0,
+              "TP=2 m16 rotg4 symbol");
+    mcu::McuMultiReqFinalizeArgs fin{};
+    mcu::McuMultiReqLoopStepArgs ls{};
+    ctx.check(fin.tp_size == 1u && fin.vocab_col_offset == 0u, "finalize default tp_size=1");
+    ctx.check(ls.tp_size == 1u && ls.vocab_col_offset == 0u, "loop step default tp_size=1");
+
+    ctx.check(!mcu::mcu_tp2_burst_ready(16u, 4u, true), "prefill interrupt must yield after one step");
+    ctx.check(!mcu::mcu_tp2_burst_ready(16u, 4u, false), "unscheduled requests prevent a burst");
+    ctx.check(!mcu::mcu_tp2_burst_ready(4u, 4u, true), "interrupt takes precedence over row count");
+    ctx.check(mcu::mcu_tp2_burst_ready(16u, 16u, false), "all decode rows can advance together");
+    mcu::McuMultiReqBurstContext a{}, b{};
+    a.executed = b.executed = true;
+    a.max_burst_steps = b.max_burst_steps = mcu::kMultiReqMaxBurstSteps;
+    a.steps_executed = b.steps_executed = mcu::kMultiReqMaxBurstSteps;
+    for (uint32_t rows = 1u; rows <= mcu::kMultiReqPrimaryMaxConcurrency; ++rows) {
+        ctx.check(mcu::mcu_tp2_burst_matches(a, b, rows), "TP2 matching burst");
+        auto& last = b.step_tokens[b.steps_executed - 1u][rows - 1u];
+        last = 1;
+        ctx.check(!mcu::mcu_tp2_burst_matches(a, b, rows), "TP2 final token mismatch");
+        last = 0;
+    }
+    b.executed = false;
+    ctx.check(!mcu::mcu_tp2_burst_matches(a, b, 1u), "TP2 asymmetric burst");
+    b.executed = true;
+    a.steps_executed = b.steps_executed = mcu::kMultiReqMaxBurstSteps + 1u;
+    ctx.check(!mcu::mcu_tp2_burst_matches(a, b, 1u), "TP2 invalid burst length");
 
     if (argc == 3 && std::strcmp(argv[1], "--dump-plans") == 0) {
         const std::string dir = argv[2];

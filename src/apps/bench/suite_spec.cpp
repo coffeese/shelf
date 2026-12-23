@@ -1,6 +1,6 @@
 #include "suite_spec.h"
 
-#include <shelf/runtime/loop_gate.h>
+#include <shelf/runtime/tp/parallel_topology.h>
 
 #include <nlohmann/json.hpp>
 
@@ -21,6 +21,8 @@ namespace shelf::bench {
 namespace {
 
 using nlohmann::json;
+
+constexpr int kMaxServeConcurrencies = 8192;
 
 constexpr std::array<uint32_t, 64> kSha256K = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
@@ -288,7 +290,7 @@ bool json_get_concurrencies(const json& val, std::vector<int>& out) {
     out.clear();
     if (val.is_number_integer()) {
         int c = 0;
-        if (!json_get_int(val, c) || c < 1 || c > 64) return false;
+        if (!json_get_int(val, c) || c < 1 || c > kMaxServeConcurrencies) return false;
         out = {c};
         return true;
     }
@@ -297,7 +299,7 @@ bool json_get_concurrencies(const json& val, std::vector<int>& out) {
         parsed.reserve(val.size());
         for (const auto& item : val) {
             int c = 0;
-            if (!json_get_int(item, c) || c < 1 || c > 64) return false;
+            if (!json_get_int(item, c) || c < 1 || c > kMaxServeConcurrencies) return false;
             parsed.push_back(c);
         }
         out = std::move(parsed);
@@ -307,7 +309,7 @@ bool json_get_concurrencies(const json& val, std::vector<int>& out) {
         std::vector<int> parsed;
         if (!parse_int_list_string(val.get<std::string>(), parsed)) return false;
         for (int c : parsed) {
-            if (c < 1 || c > 64) return false;
+            if (c < 1 || c > kMaxServeConcurrencies) return false;
         }
         out = std::move(parsed);
         return true;
@@ -548,8 +550,7 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
             "mode", "context", "ctx", "tokens", "gen", "prefill_chunk", "warmup",
             "compute_logits", "tokens_file", "token_file", "tokens_offset",
             "gap_keepalive", "gap_keepalive_flags", "decode_backend",
-            "output", "perf_stats_output",
-            "loop_depth", "loop_gate", "loop_cd_alpha"
+            "output", "perf_stats_output"
         };
         for (const auto& kv : obj.items()) {
             if (!kAllowed.count(kv.key())) {
@@ -567,8 +568,6 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
         tg.model_dir = defaults.model_dir;
         tg.devices = defaults.devices;
         tg.tp = defaults.tp;
-        tg.ep = defaults.ep;
-        tg.backbone_tp = defaults.backbone_tp;
         tg.page_tokens = page_tokens;
         tg.kv_cache_dtype = kv_cache_dtype;
         tg.rotg4_format = rotg4_format;
@@ -578,10 +577,6 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
         tg.tokens_file = defaults.tokens_file;
         tg.tokens_offset = defaults.tokens_offset;
         tg.decode_backend = defaults.decode_backend;
-        tg.loop_adapter = defaults.loop_adapter;
-        tg.loop_depth = defaults.loop_depth;
-        tg.loop_gate = defaults.loop_gate;
-        tg.loop_cd_alpha = defaults.loop_cd_alpha;
         if (defaults.prefill_chunk > 0) tg.prefill_chunk = defaults.prefill_chunk;
 
         if (obj.contains("mode")) {
@@ -681,40 +676,6 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
                 return false;
             }
             tg.perf_stats_output = obj["perf_stats_output"].get<std::string>();
-        }
-        if (obj.contains("loop_depth")) {
-            if (!json_get_int(obj["loop_depth"], tg.loop_depth) ||
-                tg.loop_depth <= 0 || tg.loop_depth > 32) {
-                error = ctx + " (tg): invalid 'loop_depth' (expected 1..32)";
-                return false;
-            }
-        }
-        if (obj.contains("loop_gate")) {
-            if (!obj["loop_gate"].is_string()) {
-                error = ctx + " (tg): 'loop_gate' must be a string";
-                return false;
-            }
-            tg.loop_gate = obj["loop_gate"].get<std::string>();
-            shelf::runtime::LoopGateMode parsed = shelf::runtime::LoopGateMode::Think;
-            if (!shelf::runtime::parse_loop_gate_mode(tg.loop_gate, parsed)) {
-                error = ctx + " (tg): invalid 'loop_gate' (expected think | always | off)";
-                return false;
-            }
-        }
-        if (obj.contains("loop_cd_alpha")) {
-            if (!json_get_double(obj["loop_cd_alpha"], tg.loop_cd_alpha) ||
-                tg.loop_cd_alpha > 2.0 ||
-                !std::isfinite(static_cast<float>(tg.loop_cd_alpha))) {
-                error = ctx + " (tg): invalid 'loop_cd_alpha'";
-                return false;
-            }
-        }
-        if (tg.loop_depth == 0) {
-            tg.loop_depth = tg.loop_adapter.empty() ? 1 : 2;
-        }
-        if (tg.loop_depth > 1 && tg.loop_adapter.empty()) {
-            error = ctx + " (tg): loop_depth > 1 requires loop_adapter";
-            return false;
         }
         out.tg = std::move(tg);
         return true;
@@ -843,8 +804,6 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
         q.tokens_file = defaults.tokens_file;
         q.devices = defaults.devices;
         q.tp = defaults.tp;
-        q.ep = defaults.ep;
-        q.backbone_tp = defaults.backbone_tp;
         q.page_tokens = page_tokens;
         q.kv_cache_dtype = kv_cache_dtype;
         q.kv_dtype = kv_dtype;
@@ -895,8 +854,8 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
         const char* bs_key = obj.contains("batch_size") ? "batch_size"
                            : (obj.contains("concurrency") ? "concurrency" : nullptr);
         if (bs_key != nullptr) {
-            if (!json_get_int(obj[bs_key], q.batch_size) || q.batch_size < 1 || q.batch_size > 64) {
-                error = ctx + " (quality): invalid '" + bs_key + "' (expected 1..64)";
+            if (!json_get_int(obj[bs_key], q.batch_size) || q.batch_size < 1 || q.batch_size > 128) {
+                error = ctx + " (quality): invalid '" + bs_key + "' (expected 1..128)";
                 return false;
             }
         }
@@ -951,7 +910,7 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
         "prompt_tokens", "prompt_len", "max_new_tokens", "gen",
         "prompt_file", "input_ids_file", "tokens_file", "token_file", "tokens_offset",
         "unique_prompts", "warmup", "repeats", "runs", "min_tok_s_per_user",
-        "temperature", "top_p", "top_k", "seed", "ignore_eos",
+        "temperature", "top_p", "min_p", "top_k", "seed", "ignore_eos",
         "prefill_chunk", "max_seq_len", "max_num_batched_tokens",
         "prefill_decode_interval", "prefix_cache",
         "mtp_drafts", "mtp_window", "mtp_sink",
@@ -1017,7 +976,8 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
                          : (obj.contains("concurrency") ? "concurrency" : nullptr);
     if (conc_key != nullptr) {
         if (!json_get_concurrencies(obj[conc_key], sv.concurrencies)) {
-            error = ctx + " (serve): invalid '" + conc_key + "' (expected 1..64)";
+            error = ctx + " (serve): invalid '" + conc_key + "' (expected 1.." +
+                    std::to_string(kMaxServeConcurrencies) + ")";
             return false;
         }
     }
@@ -1108,6 +1068,14 @@ bool parse_case_object(const json& obj, const SuiteOptions& defaults,
             return false;
         }
         sv.top_p = static_cast<float>(p);
+    }
+    if (obj.contains("min_p")) {
+        double p = 0.0;
+        if (!json_get_double(obj["min_p"], p) || p < 0.0 || p > 1.0) {
+            error = ctx + " (serve): invalid 'min_p'";
+            return false;
+        }
+        sv.min_p = static_cast<float>(p);
     }
     if (obj.contains("top_k")) {
         if (!json_get_int(obj["top_k"], sv.top_k) || sv.top_k < 0) {
@@ -1319,7 +1287,7 @@ bool parse_shorthand_to_json(const std::string& raw, json& out, std::string& err
             static const std::set<std::string> kStringKeys = {
                 "name", "mode", "kv_cache_dtype", "rope_factor",
                 "tokens_file", "token_file", "prompt_file", "input_ids_file",
-                "decode_backend", "output", "perf_stats_output", "loop_gate",
+                "decode_backend", "output", "perf_stats_output",
                 "dump", "dump_logits", "compare", "reference_logits",
                 "dflash2_model_dir", "dflash2_dir", "dfly_dir", "spec_budget_policy"
             };
@@ -1329,7 +1297,7 @@ bool parse_shorthand_to_json(const std::string& raw, json& out, std::string& err
                 "dflash2_adaptive", "dfly_adaptive"
             };
             static const std::set<std::string> kDoubleKeys = {
-                "loop_cd_alpha", "min_tok_s_per_user", "temperature", "top_p"
+                "min_tok_s_per_user", "temperature", "top_p", "min_p"
             };
             if (key == "concurrencies") {
                 std::vector<int> list;
@@ -1473,15 +1441,12 @@ void print_suite_usage(FILE* out) {
         "  --spec PATH                  JSON manifest file path (or - for stdin)\n"
         "  --case SPEC                  inline case as JSON object or kind:k=v,... (repeatable)\n"
         "  --json-out PATH              write structured JSON report to PATH (default stdout; - for stdout)\n"
-        "  --device LIST                comma separated GPUs, one per TP * EP rank (default 0; e.g. --device 0,1)\n"
-        "  --tensor-parallel N          tensor parallel degree 1 | 2 | 4 (default 1)\n"
-        "  --expert-parallel N          expert parallel degree 1 | 2 | 4 (default 1, alias --ep)\n"
-        "  --backbone-tp N              backbone TP degree within EP stage 0 | 1 | 2 (default 0 = auto)\n"
-        "  --arena-gib N                VRAM arena limit in GiB or auto (default auto = free VRAM minus 0.8 GiB)\n"
+        "  --device LIST                comma separated GPUs, one per TP rank (default 0; e.g. --device 0,1)\n"
+        "  --tensor-parallel N          tensor parallel degree: a power of two (1, 2, 4, 8, ...) (default 1)\n"
+        "  --arena-gib N                VRAM arena limit in GiB or auto (default auto = free VRAM minus 1.125 GiB)\n"
         "  --page-tokens N              default KV page size in tokens (default 16)\n"
         "  --kv-cache-dtype SPEC        default KV cache dtype: bf16|fp8|rotg4[:FORMAT] (default bf16)\n"
         "  --kv-vram-tokens N           cap RotG4 VRAM KV tokens and offload older pages to Host L2 (default 0 = full VRAM)\n"
-        "  --kv-vram-sink-tokens N      leading sink tokens kept resident in VRAM when L2 offload is active (default 512)\n"
         "  --kv-l2-cache-mb MODE        far VRAM 8-way LRU cache for L2 Host KV: auto | 0 | N (default auto)\n"
         "  --rope-factor FACTOR         default RoPE scaling: auto | 1 | 2 | 4 (default auto)\n"
         "  --prefill-chunk N            default prefill chunk size (default 0 = auto)\n"
@@ -1490,23 +1455,15 @@ void print_suite_usage(FILE* out) {
         "  --max-concurrent-requests N  default max concurrent requests for serve cases (default 0 = auto)\n"
         "  --prefill-decode-interval N  prefill chunks per decode step for serve cases (default 1)\n"
         "  --prefix-cache 0|1           default prefix cache enable for serve cases (default 1)\n"
-        "  --ple-dir PATH               optional PLE table directory override\n"
         "  --tokens-file PATH           default PSKLDTOK corpus file for cases\n"
-        "  --tokens-offset N            default corpus offset (default 0)\n"
-        "  --decode-backend TYPE        default decode backend: hip (default hip)\n"
         "  --mtp                        preload MTP drafter weights for single-load serve cases\n"
-        "  --mtp-dir PATH               external MTP drafter weights directory\n"
         "  --mtp-drafts N               default MTP draft token count (default 0 = model default)\n"
-        "  --mtp-window N               default MTP drafter attention window (default 4096)\n"
-        "  --mtp-sink N                 default MTP drafter sink tokens (default 64)\n"
         "  --ngram                      enable online n-gram speculation by default\n"
         "  --no-ngram                   disable online n-gram speculation by default\n"
-        "  --ngram-drafts N             default online n-gram draft count (default 15)\n"
-        "  --ngram-min-match N          default online n-gram minimum match length (default 0 = auto)\n"
-        "  --ngram-max-match N          default online n-gram maximum match length (default 32)\n"
         "  --dflash2-model-dir PATH     default DFlash2 drafter model directory\n"
         "  --dflash2-drafts N           default DFlash2 draft token count (default 7)\n"
-        "  --dflash2-adaptive           enable DFlash2 adaptive K by default\n"
+        "  --dflash2-adaptive           enable DFlash2 adaptive K by default (default ON)\n"
+        "  --no-dflash2-adaptive        disable DFlash2 adaptive K by default (use fixed K)\n"
         "  --dflash2-max-sessions N     default max DFlash2 concurrent sessions (default 0 = auto)\n"
         "  --engram-dir PATH            Hy4-Flash Engram directory\n"
         "  --placement PATH             Hy4-Flash multi-GPU expert placement JSON\n"
@@ -1517,23 +1474,7 @@ void print_suite_usage(FILE* out) {
         "  --spec-budget-policy MODE    default speculative budget policy: auto | concentrate | balanced (default auto)\n"
         "  --kv-pool-tokens N           Hy4-Flash paged KV pool token capacity (default 0 = auto)\n"
         "  --moe-cpu                    use AVX2 cold experts (single GPU, EXL3)\n"
-        "  --moe-host-experts N         routed experts per layer kept in host memory (default 0)\n"
-        "  --moe-cache-swap-budget N    expert cache swap budget (default 96)\n"
-        "  --moe-cache-min-gain N       minimum frequency gain to swap (default 150)\n"
-        "  --moe-cache-rebalance-steps N  rebalance interval in steps (default 4)\n"
-        "  --moe-cache-rebalance-routes N  rebalance interval in routes (0 = auto)\n"
-        "  --moe-cache-decay N          halve expert frequency at this count (default 4096)\n"
-        "  --moe-cache-log-interval N   expert cache hit-rate log interval (default 64)\n"
-        "  --moe-cache-oracle 0|1       log cache oracle decisions (default 0)\n"
-        "  --ple-hot-cache-gib N        pinned host block cache for PLE (default 0)\n"
-        "  --ple-prefault 0|1           prefault mmap PLE table on load when RAM allows (default 1)\n"
-        "  --lm-head-int8 0|1           quantize the BF16 lm head to INT8 W32 on load (default 1)\n"
-        "  --pcie-frac F                share of PCIe the runtime may use (default 0.25)\n"
-        "  --pcie-gbps F                assumed PCIe bandwidth in GB/s (default 25)\n"
-        "  --loop-adapter PATH          retrofitted looped Qwen adapter safetensors or directory\n"
-        "  --loop-depth T               default recurrent middle-layer loop passes T >= 1\n"
-        "  --loop-gate MODE             default LoopCD-Hidden gate: think | always | off (default think)\n"
-        "  --loop-cd-alpha F            default LoopCD-Hidden extrapolation alpha (< 0 = auto)\n");
+        "  --moe-host-experts N         routed experts per layer kept in host memory (default 0)\n");
 }
 
 bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
@@ -1562,29 +1503,6 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
             out = argv[++i];
             return true;
         };
-        auto record_u32_env = [&](const char* env_name) -> bool {
-            std::string raw;
-            if (!need_value(raw)) return false;
-            uint32_t parsed = 0;
-            if (!parse_u32_strict(raw, parsed)) {
-                error = "invalid value for " + key;
-                return false;
-            }
-            opts.env_overrides.emplace_back(env_name, raw);
-            return true;
-        };
-        auto record_pos_double_env = [&](const char* env_name) -> bool {
-            std::string raw;
-            if (!need_value(raw)) return false;
-            double parsed = 0.0;
-            if (!parse_double_strict(raw, parsed) || parsed <= 0.0) {
-                error = "invalid value for " + key;
-                return false;
-            }
-            opts.env_overrides.emplace_back(env_name, raw);
-            return true;
-        };
-
         if (key == "-h" || key == "--help") {
             help_requested = true;
             return true;
@@ -1616,30 +1534,14 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 return false;
             }
             opts.cli_set.devices = true;
-        } else if (key == "--tensor-parallel" || key == "--tp") {
+        } else if (key == "--tensor-parallel") {
             std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.tp) ||
-                (opts.tp != 1 && opts.tp != 2 && opts.tp != 4)) {
-                if (error.empty()) error = "invalid --tensor-parallel (expected 1, 2 or 4)";
+            if (!need_value(raw) || !parse_int_strict(raw, opts.tp) || opts.tp < 1 ||
+                !shelf::runtime::is_power_of_two_degree(static_cast<std::uint32_t>(opts.tp))) {
+                if (error.empty()) error = "invalid --tensor-parallel (expected a power of two: 1, 2, 4, 8, ...)";
                 return false;
             }
             opts.cli_set.tp = true;
-        } else if (key == "--expert-parallel" || key == "--ep") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.ep) ||
-                (opts.ep != 1 && opts.ep != 2 && opts.ep != 4)) {
-                if (error.empty()) error = "invalid --expert-parallel (expected 1, 2 or 4)";
-                return false;
-            }
-            opts.cli_set.ep = true;
-        } else if (key == "--backbone-tp") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.backbone_tp) ||
-                (opts.backbone_tp != 0 && opts.backbone_tp != 1 && opts.backbone_tp != 2)) {
-                if (error.empty()) error = "invalid --backbone-tp (expected 0, 1 or 2)";
-                return false;
-            }
-            opts.cli_set.backbone_tp = true;
         } else if (key == "--arena-gib") {
             std::string raw;
             if (!need_value(raw)) return false;
@@ -1677,14 +1579,7 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 return false;
             }
             opts.cli_set.kv_vram_tokens = true;
-        } else if (key == "--kv-vram-sink-tokens") {
-            std::string raw;
-            if (!need_value(raw) || !parse_u32_strict(raw, opts.kv_vram_sink_tokens) ||
-                opts.kv_vram_sink_tokens >= shelf::state::kDefaultVramSinkTokens) {
-                if (error.empty()) error = "invalid --kv-vram-sink-tokens";
-                return false;
-            }
-            opts.cli_set.kv_vram_sink_tokens = true;
+
         } else if (key == "--kv-l2-cache-mb") {
             std::string raw;
             if (!need_value(raw) ||
@@ -1726,8 +1621,8 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
         } else if (key == "--max-concurrent-requests") {
             std::string raw;
             if (!need_value(raw) || !parse_int_strict(raw, opts.max_concurrent_requests) ||
-                opts.max_concurrent_requests < 0 || opts.max_concurrent_requests > 64) {
-                if (error.empty()) error = "invalid --max-concurrent-requests (expected 0..64)";
+                opts.max_concurrent_requests < 0 || opts.max_concurrent_requests > kMaxServeConcurrencies) {
+                if (error.empty()) error = "invalid --max-concurrent-requests (expected 0..8192)";
                 return false;
             }
             opts.cli_set.max_concurrent_requests = true;
@@ -1746,27 +1641,9 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 return false;
             }
             opts.cli_set.prefix_cache = true;
-        } else if (key == "--ple-dir") {
-            if (!need_value(opts.ple_dir)) return false;
-            opts.cli_set.ple_dir = true;
         } else if (key == "--tokens-file") {
             if (!need_value(opts.tokens_file)) return false;
             opts.cli_set.tokens_file = true;
-        } else if (key == "--tokens-offset") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.tokens_offset) || opts.tokens_offset < 0) {
-                if (error.empty()) error = "invalid --tokens-offset";
-                return false;
-            }
-            opts.cli_set.tokens_offset = true;
-        } else if (key == "--decode-backend") {
-            std::string raw;
-            if (!need_value(raw) ||
-                !shelf::runtime::parse_decode_backend(raw.c_str(), &opts.decode_backend)) {
-                if (error.empty()) error = "invalid --decode-backend";
-                return false;
-            }
-            opts.cli_set.decode_backend = true;
         } else if (key == "--mtp") {
             if (has_value) {
                 if (!parse_bool_strict(value, opts.mtp)) {
@@ -1777,9 +1654,6 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 opts.mtp = true;
             }
             opts.cli_set.mtp = true;
-        } else if (key == "--mtp-dir") {
-            if (!need_value(opts.mtp_dir)) return false;
-            opts.cli_set.mtp_dir = true;
         } else if (key == "--mtp-drafts") {
             std::string raw;
             if (!need_value(raw) || !parse_int_strict(raw, opts.mtp_drafts) ||
@@ -1788,50 +1662,14 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 return false;
             }
             opts.cli_set.mtp_drafts = true;
-        } else if (key == "--mtp-window") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.mtp_window) || opts.mtp_window < 0) {
-                if (error.empty()) error = "invalid --mtp-window";
-                return false;
-            }
-            opts.cli_set.mtp_window = true;
-        } else if (key == "--mtp-sink") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.mtp_sink) || opts.mtp_sink < 0) {
-                if (error.empty()) error = "invalid --mtp-sink";
-                return false;
-            }
-            opts.cli_set.mtp_sink = true;
+
         } else if (key == "--ngram") {
             opts.ngram = true;
             opts.cli_set.ngram = true;
         } else if (key == "--no-ngram") {
             opts.ngram = false;
             opts.cli_set.ngram = true;
-        } else if (key == "--ngram-drafts") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.ngram_drafts) ||
-                opts.ngram_drafts < 1 || opts.ngram_drafts > 32) {
-                if (error.empty()) error = "invalid --ngram-drafts";
-                return false;
-            }
-            opts.cli_set.ngram_drafts = true;
-        } else if (key == "--ngram-min-match") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.ngram_min_match) ||
-                opts.ngram_min_match < 0) {
-                if (error.empty()) error = "invalid --ngram-min-match";
-                return false;
-            }
-            opts.cli_set.ngram_min_match = true;
-        } else if (key == "--ngram-max-match") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.ngram_max_match) ||
-                opts.ngram_max_match < 1) {
-                if (error.empty()) error = "invalid --ngram-max-match";
-                return false;
-            }
-            opts.cli_set.ngram_max_match = true;
+
         } else if (key == "--dflash2-model-dir") {
             if (!need_value(opts.dflash2_model_dir)) return false;
             opts.cli_set.dflash2_model_dir = true;
@@ -1843,15 +1681,17 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 return false;
             }
             opts.cli_set.dflash2_drafts = true;
-        } else if (key == "--dflash2-adaptive") {
-            if (has_value) {
-                if (!parse_bool_strict(value, opts.dflash2_adaptive)) {
-                    error = "invalid --dflash2-adaptive";
-                    return false;
-                }
-            } else {
-                opts.dflash2_adaptive = true;
+        } else if (key == "--dflash2-adaptive" || key == "--no-dflash2-adaptive") {
+            bool enabled = key == "--dflash2-adaptive";
+            if (has_value && (!enabled || !parse_bool_strict(value, enabled))) {
+                error = "invalid " + key;
+                return false;
             }
+            if (opts.cli_set.dflash2_adaptive && opts.dflash2_adaptive != enabled) {
+                error = "conflicting DFlash2 adaptive options";
+                return false;
+            }
+            opts.dflash2_adaptive = enabled;
             opts.cli_set.dflash2_adaptive = true;
         } else if (key == "--dflash2-max-sessions") {
             std::string raw;
@@ -1911,73 +1751,16 @@ bool parse_suite_cli(int argc, char** argv, SuiteOptions& opts,
                 return false;
             }
             opts.cli_set.kv_pool_tokens = true;
-        } else if (key == "--loop-adapter") {
-            if (!need_value(opts.loop_adapter)) return false;
-            opts.cli_set.loop_adapter = true;
-        } else if (key == "--loop-depth") {
-            std::string raw;
-            if (!need_value(raw) || !parse_int_strict(raw, opts.loop_depth) ||
-                opts.loop_depth <= 0 || opts.loop_depth > 32) {
-                if (error.empty()) error = "invalid --loop-depth (expected 1..32)";
-                return false;
-            }
-            opts.cli_set.loop_depth = true;
-        } else if (key == "--loop-gate") {
-            std::string raw;
-            shelf::runtime::LoopGateMode parsed = shelf::runtime::LoopGateMode::Think;
-            if (!need_value(raw) || !shelf::runtime::parse_loop_gate_mode(raw, parsed)) {
-                if (error.empty()) error = "invalid --loop-gate (expected think, always, or off)";
-                return false;
-            }
-            opts.loop_gate = raw;
-            opts.cli_set.loop_gate = true;
-        } else if (key == "--loop-cd-alpha") {
-            std::string raw;
-            if (!need_value(raw) || !parse_double_strict(raw, opts.loop_cd_alpha) ||
-                opts.loop_cd_alpha > 2.0 ||
-                !std::isfinite(static_cast<float>(opts.loop_cd_alpha))) {
-                if (error.empty()) error = "invalid --loop-cd-alpha";
-                return false;
-            }
-            opts.cli_set.loop_cd_alpha = true;
         } else if (key == "--moe-cpu") {
-            opts.env_overrides.emplace_back("SHELF_MOE_CPU", "1");
+            opts.moe_cpu = true;
         } else if (key == "--moe-host-experts") {
-            if (!record_u32_env("SHELF_MOE_HOST_EXPERTS")) return false;
-        } else if (key == "--moe-cache-swap-budget") {
-            if (!record_u32_env("SHELF_MOE_CACHE_SWAP_BUDGET")) return false;
-        } else if (key == "--moe-cache-min-gain") {
-            if (!record_u32_env("SHELF_MOE_CACHE_MIN_GAIN")) return false;
-        } else if (key == "--moe-cache-rebalance-steps") {
-            if (!record_u32_env("SHELF_MOE_CACHE_REBALANCE_STEPS")) return false;
-        } else if (key == "--moe-cache-rebalance-routes") {
-            if (!record_u32_env("SHELF_MOE_CACHE_REBALANCE_ROUTES")) return false;
-        } else if (key == "--moe-cache-decay") {
-            if (!record_u32_env("SHELF_MOE_CACHE_DECAY")) return false;
-        } else if (key == "--moe-cache-log-interval") {
-            if (!record_u32_env("SHELF_MOE_CACHE_LOG_INTERVAL")) return false;
-        } else if (key == "--moe-cache-oracle") {
             std::string raw;
-            if (!need_value(raw) || (raw != "0" && raw != "1")) {
-                if (error.empty()) error = "invalid --moe-cache-oracle (expected 0 or 1)";
+            uint32_t parsed = 0;
+            if (!need_value(raw) || !parse_u32_strict(raw, parsed)) {
+                if (error.empty()) error = "invalid --moe-host-experts";
                 return false;
             }
-            opts.env_overrides.emplace_back("SHELF_MOE_CACHE_ORACLE", raw);
-        } else if (key == "--ple-hot-cache-gib") {
-            if (!record_u32_env("SHELF_PLE_HOT_CACHE_GIB")) return false;
-        } else if (key == "--ple-prefault") {
-            std::string raw;
-            if (!need_value(raw) || (raw != "0" && raw != "1")) {
-                if (error.empty()) error = "invalid --ple-prefault (expected 0 or 1)";
-                return false;
-            }
-            opts.env_overrides.emplace_back("SHELF_PLE_PREFAULT", raw);
-        } else if (key == "--lm-head-int8") {
-            if (!record_u32_env("SHELF_LM_HEAD_INT8")) return false;
-        } else if (key == "--pcie-frac") {
-            if (!record_pos_double_env("SHELF_PCIE_FRAC")) return false;
-        } else if (key == "--pcie-gbps") {
-            if (!record_pos_double_env("SHELF_PCIE_GBPS")) return false;
+            opts.moe_host_experts = parsed;
         } else {
             error = "unknown option: " + key;
             return false;
@@ -1997,21 +1780,20 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
 
     static const std::set<std::string> kTopAllowed = {
         "model_dir", "device", "devices",
-        "tensor_parallel", "tp", "expert_parallel", "ep", "backbone_tp",
+        "tensor_parallel", "tp",
         "arena_gib", "page_tokens", "kv_cache_dtype", "rope_factor",
         "kv_vram_tokens", "kv_vram_sink_tokens", "kv_l2_cache_mb",
         "prefill_chunk", "max_seq_len", "max_num_batched_tokens",
         "max_concurrent_requests", "prefill_decode_interval", "prefix_cache",
         "ple_dir",
         "tokens_file", "token_file", "tokens_offset", "decode_backend",
-        "mtp", "mtp_dir", "mtp_drafts", "mtp_window", "mtp_sink",
+        "mtp", "mtp_drafts", "mtp_window", "mtp_sink",
         "ngram", "ngram_drafts", "ngram_min_match", "ngram_max_match",
         "dflash2_model_dir", "dflash2_dir", "dflash2_drafts",
         "dflash2_adaptive", "dflash2_max_sessions",
         "engram_dir", "placement", "dfly_dir", "dfly_drafts", "dfly_adaptive",
         "spec_verify_budget", "spec_budget_policy",
         "kv_pool_tokens",
-        "loop_adapter", "loop_depth", "loop_gate", "loop_cd_alpha",
         "cases"
     };
     for (const auto& kv : doc.items()) {
@@ -2023,7 +1805,6 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
 
     if (!check_alias_conflict(doc, "device", "devices", "spec", error) ||
         !check_alias_conflict(doc, "tensor_parallel", "tp", "spec", error) ||
-        !check_alias_conflict(doc, "expert_parallel", "ep", "spec", error) ||
         !check_alias_conflict(doc, "tokens_file", "token_file", "spec", error) ||
         !check_alias_conflict(doc, "dflash2_model_dir", "dflash2_dir", "spec", error)) {
         return false;
@@ -2050,29 +1831,12 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
                        : (doc.contains("tp") ? "tp" : nullptr);
     if (tp_key != nullptr) {
         int tp = 0;
-        if (!json_get_int(doc[tp_key], tp) || (tp != 1 && tp != 2 && tp != 4)) {
+        if (!json_get_int(doc[tp_key], tp) || tp < 1 ||
+            !shelf::runtime::is_power_of_two_degree(static_cast<std::uint32_t>(tp))) {
             error = std::string("spec: invalid '") + tp_key + "'";
             return false;
         }
         if (!opts.cli_set.tp) opts.tp = tp;
-    }
-    const char* ep_key = doc.contains("expert_parallel") ? "expert_parallel"
-                       : (doc.contains("ep") ? "ep" : nullptr);
-    if (ep_key != nullptr) {
-        int ep = 0;
-        if (!json_get_int(doc[ep_key], ep) || (ep != 1 && ep != 2 && ep != 4)) {
-            error = std::string("spec: invalid '") + ep_key + "'";
-            return false;
-        }
-        if (!opts.cli_set.ep) opts.ep = ep;
-    }
-    if (doc.contains("backbone_tp")) {
-        int btp = 0;
-        if (!json_get_int(doc["backbone_tp"], btp) || (btp != 0 && btp != 1 && btp != 2)) {
-            error = "spec: invalid 'backbone_tp'";
-            return false;
-        }
-        if (!opts.cli_set.backbone_tp) opts.backbone_tp = btp;
     }
     if (doc.contains("arena_gib")) {
         const auto& v = doc["arena_gib"];
@@ -2186,7 +1950,8 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
     }
     if (doc.contains("max_concurrent_requests")) {
         int v = 0;
-        if (!json_get_int(doc["max_concurrent_requests"], v) || v < 0 || v > 64) {
+        if (!json_get_int(doc["max_concurrent_requests"], v) || v < 0 ||
+            v > kMaxServeConcurrencies) {
             error = "spec: invalid 'max_concurrent_requests'";
             return false;
         }
@@ -2249,13 +2014,6 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
             return false;
         }
         if (!opts.cli_set.mtp) opts.mtp = b;
-    }
-    if (doc.contains("mtp_dir")) {
-        if (!doc["mtp_dir"].is_string()) {
-            error = "spec: 'mtp_dir' must be a string";
-            return false;
-        }
-        if (!opts.cli_set.mtp_dir) opts.mtp_dir = doc["mtp_dir"].get<std::string>();
     }
     if (doc.contains("mtp_drafts")) {
         int v = 0;
@@ -2408,40 +2166,6 @@ bool load_suite_spec_json(const std::string& json_text, SuiteOptions& opts,
         }
         if (!opts.cli_set.kv_pool_tokens) opts.kv_pool_tokens = v;
     }
-    if (doc.contains("loop_adapter")) {
-        if (!doc["loop_adapter"].is_string()) {
-            error = "spec: 'loop_adapter' must be a string";
-            return false;
-        }
-        if (!opts.cli_set.loop_adapter) opts.loop_adapter = doc["loop_adapter"].get<std::string>();
-    }
-    if (doc.contains("loop_depth")) {
-        int ld = 0;
-        if (!json_get_int(doc["loop_depth"], ld) || ld <= 0 || ld > 32) {
-            error = "spec: invalid 'loop_depth'";
-            return false;
-        }
-        if (!opts.cli_set.loop_depth) opts.loop_depth = ld;
-    }
-    if (doc.contains("loop_gate")) {
-        shelf::runtime::LoopGateMode gate = shelf::runtime::LoopGateMode::Think;
-        if (!doc["loop_gate"].is_string() ||
-            !shelf::runtime::parse_loop_gate_mode(doc["loop_gate"].get<std::string>(), gate)) {
-            error = "spec: invalid 'loop_gate'";
-            return false;
-        }
-        if (!opts.cli_set.loop_gate) opts.loop_gate = doc["loop_gate"].get<std::string>();
-    }
-    if (doc.contains("loop_cd_alpha")) {
-        double alpha = -1.0;
-        if (!json_get_double(doc["loop_cd_alpha"], alpha) || alpha > 2.0 ||
-            !std::isfinite(static_cast<float>(alpha))) {
-            error = "spec: invalid 'loop_cd_alpha'";
-            return false;
-        }
-        if (!opts.cli_set.loop_cd_alpha) opts.loop_cd_alpha = alpha;
-    }
-
     if (doc.contains("cases")) {
         if (!doc["cases"].is_array()) {
             error = "spec: 'cases' must be a JSON array";
@@ -2478,19 +2202,16 @@ bool finalize_suite_options(SuiteOptions& opts, std::string& error) {
         error = "--model-dir (or spec model_dir) is required";
         return false;
     }
-    const int world_size = opts.tp * opts.ep;
-    if (world_size < 1 || world_size > 4) {
-        error = "tensor_parallel * expert_parallel must be between 1 and 4";
-        return false;
-    }
-    if (opts.ep == 1 && opts.backbone_tp > 1) {
-        error = "--backbone-tp > 1 requires --expert-parallel > 1";
+    const int world_size = opts.tp;
+    if (world_size < 1 ||
+        !shelf::runtime::is_power_of_two_degree(static_cast<std::uint32_t>(world_size))) {
+        error = "tensor_parallel must be a power of two (1, 2, 4, 8, ...)";
         return false;
     }
     if (opts.devices.size() != static_cast<std::size_t>(world_size)) {
         error = "--device expects " + std::to_string(world_size) +
                 " entries for tp=" + std::to_string(opts.tp) +
-                " ep=" + std::to_string(opts.ep) + ", got " +
+                ", got " +
                 std::to_string(opts.devices.size());
         return false;
     }
@@ -2501,13 +2222,6 @@ bool finalize_suite_options(SuiteOptions& opts, std::string& error) {
             error = "--device entries must be unique";
             return false;
         }
-    }
-    if (opts.loop_depth > 1 && opts.loop_adapter.empty()) {
-        error = "--loop-depth > 1 requires --loop-adapter";
-        return false;
-    }
-    if (opts.loop_depth == 0) {
-        opts.loop_depth = opts.loop_adapter.empty() ? 1 : 2;
     }
     if (opts.cases.empty()) {
         error = "suite requires at least one case via --spec or --case";
@@ -2539,8 +2253,6 @@ bool finalize_suite_options(SuiteOptions& opts, std::string& error) {
                 c.tg.model_dir = opts.model_dir;
                 c.tg.devices = opts.devices;
                 c.tg.tp = opts.tp;
-                c.tg.ep = opts.ep;
-                c.tg.backbone_tp = opts.backbone_tp;
                 break;
             case SuiteCaseKind::Batch:
                 any_non_serve = true;
@@ -2555,8 +2267,6 @@ bool finalize_suite_options(SuiteOptions& opts, std::string& error) {
                 c.quality.model_dir = opts.model_dir;
                 c.quality.devices = opts.devices;
                 c.quality.tp = opts.tp;
-                c.quality.ep = opts.ep;
-                c.quality.backbone_tp = opts.backbone_tp;
                 break;
             case SuiteCaseKind::Serve:
                 if (c.serve.mode == ServeMode::DFlash2) {
@@ -2638,9 +2348,6 @@ bool finalize_suite_options(SuiteOptions& opts, std::string& error) {
         }
     }
 
-    if (!opts.ple_dir.empty()) {
-        opts.env_overrides.emplace_back("SHELF_PLE_DIR", opts.ple_dir);
-    }
     return true;
 }
 
@@ -2650,8 +2357,6 @@ std::string serialize_suite_report_json(const SuiteReport& report) {
     root["model_dir"] = report.model_dir;
     root["devices"] = report.devices;
     root["tp"] = report.tp;
-    root["ep"] = report.ep;
-    root["backbone_tp"] = report.backbone_tp;
     root["model_loads"] = report.model_loads;
     root["model_load_ms"] = report.model_load_ms;
     root["total_wall_ms"] = report.total_wall_ms;

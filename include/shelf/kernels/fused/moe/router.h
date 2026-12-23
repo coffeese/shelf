@@ -2,7 +2,7 @@
 
 #include <shelf/kernels/fused/moe/plan_arrays.h>
 #include <shelf/kernels/optimized/linear/config.h>
-#include <shelf/runtime/graph/grouped_row_shape.h>
+#include <shelf/kernels/types/grouped_row_shape.h>
 
 #include <hip/hip_runtime.h>
 
@@ -53,12 +53,6 @@ constexpr uint32_t kMoeRouterMaxExperts = 512u;
 constexpr uint32_t kMoeRouterMaxTopK = 16u;
 constexpr uint32_t kMoeSlotTileTokens = ::shelf::runtime::kGroupedSlotTileRows;
 
-// A selection whose expert this device does not own. The routed-expert split is along the
-// expert axis, so every rank selects the same global top-k but only materializes the slots
-// it owns. sel_weight stays renormalized over the whole selection, which is what makes the
-// ranks' partial sums equal the unsplit result.
-constexpr int32_t kMoeSlotNotOwned = -1;
-
 static_assert(kMxfp4GemmRowTile == ::shelf::runtime::kGroupedRowTile,
               "a group is one grouped GEMM row tile, so the plan and the GEMM tile must match");
 
@@ -79,7 +73,7 @@ constexpr uint32_t moe_group_row_capacity(uint32_t rows, uint32_t experts,
 }
 
 // A row whose logits hold a value that is not finite (NaN, +INF or -INF) is a numeric
-// anomaly: the Qwen3.5 MoE router puts no -INF mask on its logits, so -INF is an anomaly too.
+// anomaly: the MoE router puts no -INF mask on its logits, so -INF is an anomaly too.
 // The kernel keeps the plan usable in that case (the selected experts stay in
 // [0, experts), the weights stay finite, and a row with no finite logit takes the lowest
 // expert indices with weight 0) and reports the anomaly into error_word with
@@ -95,13 +89,6 @@ hipError_t launch_moe_router(
     uint32_t rows,
     uint32_t experts,
     uint32_t top_k,
-    // The expert range this device owns. `experts` is always the logits width, because the
-    // softmax and the top-k selection have to be the same on every rank. A selection inside
-    // the owned range is written as its index in that range, and one outside it as
-    // kMoeSlotNotOwned, so the plan arrays are indexed by the local expert count
-    // `owned_experts` and tile_counts holds owned_experts * moe_slot_tile_count(rows) entries.
-    uint32_t expert_begin,
-    uint32_t owned_experts,
     uint32_t* error_word,
     hipStream_t stream,
     uint32_t* route_freq = nullptr);
@@ -124,9 +111,8 @@ hipError_t launch_moe_decode_plan(const float* logits, uint32_t stride, MoePlanA
                                   uint32_t rows, uint32_t* error_word, uint32_t* route_freq,
                                   hipStream_t stream);
 
-hipError_t launch_moe_decode_plan_512_ep(const float* logits, uint32_t stride, MoePlanArrays plan,
-                                         uint32_t rows, uint32_t expert_begin,
-                                         uint32_t owned_experts, uint32_t top_k,
+hipError_t launch_moe_decode_plan_512(const float* logits, uint32_t stride, MoePlanArrays plan,
+                                         uint32_t rows, uint32_t top_k,
                                          uint32_t* error_word, uint32_t* route_freq,
                                          hipStream_t stream);
 
@@ -193,8 +179,6 @@ hipError_t launch_moe_one_row_router_plan(
     uint32_t* miss_count,
     uint32_t experts,
     uint32_t top_k,
-    uint32_t expert_begin,
-    uint32_t owned_experts,
     uint32_t group_capacity,
     uint32_t* error_word,
     hipStream_t stream);

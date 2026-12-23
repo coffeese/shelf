@@ -22,18 +22,20 @@ PROMPTS = [
 def run(ids, mode, logits_path=None):
     cmd = [str(compute_binary()), "--model-dir", str(model_dir()),
            "--input-ids-file", "/dev/stdin", "--max-new-tokens", "256",
-           "--max-seq-len", "512", "--arena-gib", "auto", "--device",
+           "--max-seq-len", "512", "--kv-cache-dtype", "bf16", "--arena-gib", "auto", "--device",
            os.environ.get("SHELF_TEST_DEVICE", "0"), "--temperature", "0",
            "--top-p", "1", "--top-k", "0", "--seed", "0"]
     if logits_path is not None:
         cmd += ["--dump-logits", str(logits_path)]
-    if mode != "target":
+    if mode == "target":
+        cmd.append("--no-mtp")
+    else:
         cmd += ["--dflash2-model-dir", os.environ["SHELF_DFLASH2_MODEL_DIR"],
                 "--dflash2-drafts", "7"]
     if mode == "chain":
         cmd += ["--dflash2-tree-budget", "0"]
     if mode.startswith("tree"):
-        cmd += ["--dflash2-tree-extra", mode[4:]]
+        cmd += ["--dflash2-tree-budget", str(8 + int(mode[4:]))]
     if mode.startswith("budget"):
         cmd += ["--dflash2-tree-budget", mode[6:]]
     proc = subprocess.run(cmd, input="\n".join(map(str, ids)) + "\n", text=True,
@@ -42,6 +44,14 @@ def run(ids, mode, logits_path=None):
         raise RuntimeError(f"{mode} failed: {proc.stderr[-4000:]}")
     metrics = dict(line.split("=", 1) for line in proc.stdout.splitlines()
                    if line.startswith("DFLASH2_") and "=" in line)
+    if mode == "chain":
+        proposed = int(metrics["DFLASH2_PROPOSED_DRAFTS"])
+        accepted = int(metrics["DFLASH2_ACCEPTED_DRAFTS"])
+        rounds = int(metrics["DFLASH2_ROUNDS"])
+        limit = int(metrics["DFLASH2_DRAFTS"])
+        assert 0 <= accepted <= proposed <= rounds * limit
+        expected = accepted / proposed if proposed else 0.0
+        assert abs(float(metrics["DFLASH2_ACCEPTANCE_RATE"]) - expected) <= 0.00000051
     if mode.startswith(("tree", "budget")):
         rounds = int(metrics["DFLASH2_ROUNDS"])
         elapsed = float(metrics["DFLASH2_ROUND_MS"])

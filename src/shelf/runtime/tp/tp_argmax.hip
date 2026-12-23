@@ -86,7 +86,7 @@ __global__ void tp_argmax_finish_pack(const TpArgmaxPair* partials, TpArgmaxPair
 __global__ void tp_argmax_reduce_kernel(const TpArgmaxPair* pairs, uint32_t pair_stride,
                                         uint32_t ranks, uint32_t rows, int32_t* out_ids) {
 #if !defined(__gfx1200__) && !defined(__gfx1201__) && !defined(__gfx12__)
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
 #endif
     const uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= rows) return;
@@ -128,13 +128,7 @@ uint32_t grid_for(std::size_t count, uint32_t threads) {
 
 }
 
-bool tp_argmax_enabled() noexcept {
-    static const bool enabled = [] {
-        const char* value = std::getenv("SHELF_TP_ARGMAX");
-        return !value || std::strcmp(value, "0") != 0;
-    }();
-    return enabled;
-}
+bool tp_argmax_enabled() noexcept { return true; }
 
 bool tp_greedy_argmax_eligible(const TpGreedyProbe& probe) noexcept {
     return probe.temperature == 0.0f && probe.top_p == 1.0f && probe.min_p == 0.0f &&

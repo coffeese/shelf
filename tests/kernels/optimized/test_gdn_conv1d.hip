@@ -1,10 +1,10 @@
 #include "support/test_harness.h"
 
-#include <shelf/kernels/optimized/gdn/conv1d.h>
+#include <shelf/kernels/arch/gdn/conv1d.h>
 #include <shelf/kernels/correctness/model_dispatch_correctness.h>
 #include <shelf/core/gpu/cleanup.h>
 #include <shelf/core/memory/types.h>
-#include <shelf/runtime/program/device_program.h>
+#include <shelf/runtime/execution/dispatch_view.h>
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 

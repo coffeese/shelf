@@ -1,7 +1,8 @@
 #include <shelf/runtime/tp/tp_transports.h>
-#include <shelf/runtime/tp/p2p_protocol_contract.h>
+#include <shelf/components/tp/p2p_protocol_contract.h>
+#include <shelf/components/gpu_mcu/generated/verified_sync_ops.h>
 #include <shelf/runtime/tp/tp_argmax.h>
-#include <shelf/runtime/gpu_mcu/p2p/p2p_allreduce_mcu.h>
+#include <shelf/components/gpu_mcu/p2p/p2p_allreduce_mcu.h>
 #include <shelf/runtime/stream_bridge.h>
 
 #include <shelf/core/gpu/cleanup.h>
@@ -9,7 +10,6 @@
 #include <shelf/core/gpu/scoped_device.h>
 #include <shelf/core/memory/types.h>
 #include <shelf/kernels/fused/tp_combine.h>
-#include <shelf/kernels/fused/qwen4_35b/megakernel.h>
 
 #include "tp_transport_internal.h"
 
@@ -49,24 +49,21 @@ struct PeerWriteOutputs {
 __global__ __launch_bounds__(32) void tp_graph_barrier_kernel(
     uint32_t* sync_slot, const uint32_t* aborted, uint32_t self_rank, uint32_t peer_mask) {
     if (threadIdx.x != 0u || blockIdx.x != 0u) return;
-    __threadfence_system();
-    const uint32_t epoch = __hip_atomic_load(sync_slot + self_rank, __ATOMIC_RELAXED,
-                                              __HIP_MEMORY_SCOPE_SYSTEM) + 1u;
-    __hip_atomic_store(sync_slot + self_rank, epoch, __ATOMIC_RELEASE,
-                       __HIP_MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_release_system();
+    const uint32_t epoch =
+        gpu_mcu::verified::sync::load_u32_relaxed_system(sync_slot + self_rank) + 1u;
+    gpu_mcu::verified::sync::p2p_publish_epoch32_sys(sync_slot + self_rank, epoch);
     uint32_t rem = peer_mask & ~(1u << self_rank);
     while (rem != 0u) {
         const uint32_t p = static_cast<uint32_t>(__ffs(static_cast<int>(rem)) - 1);
-        const uint32_t seen = __hip_atomic_load(sync_slot + p, __ATOMIC_ACQUIRE,
-                                                __HIP_MEMORY_SCOPE_SYSTEM);
-        if (p2p_generation_reached(seen, epoch)) {
+        if (gpu_mcu::verified::sync::p2p_poll_epoch32_reached_sys(sync_slot + p, epoch)) {
             rem &= ~(1u << p);
         } else {
-            if (__hip_atomic_load(aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) return;
+            if (gpu_mcu::verified::sync::load_u32_acquire_system(aborted) != 0u) return;
             __builtin_amdgcn_s_sleep(2);
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_acquire_system();
 }
 
 __global__ __launch_bounds__(32) void tp_hier_wait_done_kernel(
@@ -76,24 +73,21 @@ __global__ __launch_bounds__(32) void tp_hier_wait_done_kernel(
     uint32_t rem = peer_mask & ~(1u << self_rank);
     while (rem != 0u) {
         const uint32_t p = static_cast<uint32_t>(__ffs(static_cast<int>(rem)) - 1);
-        const uint32_t seen = __hip_atomic_load(done_slot + p, __ATOMIC_ACQUIRE,
-                                                __HIP_MEMORY_SCOPE_SYSTEM);
-        if (p2p_generation_reached(seen, expected_epoch)) {
+        if (gpu_mcu::verified::sync::p2p_poll_epoch32_reached_sys(done_slot + p, expected_epoch)) {
             rem &= ~(1u << p);
         } else {
-            if (__hip_atomic_load(aborted, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) return;
+            if (gpu_mcu::verified::sync::load_u32_acquire_system(aborted) != 0u) return;
             __builtin_amdgcn_s_sleep(2);
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_acquire_system();
 }
 
 __global__ __launch_bounds__(32) void tp_hier_signal_done_kernel(
     uint32_t* done_slot, uint32_t self_rank, uint32_t epoch) {
     if (threadIdx.x != 0u || blockIdx.x != 0u) return;
-    __threadfence_system();
-    __hip_atomic_store(done_slot + self_rank, epoch, __ATOMIC_RELEASE,
-                       __HIP_MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_release_system();
+    gpu_mcu::verified::sync::p2p_publish_epoch32_sys(done_slot + self_rank, epoch);
 }
 
 template <unsigned PeerCount>
@@ -133,7 +127,7 @@ __global__ __launch_bounds__(256) void tp_broadcast_copy_peers_kernel(
             dsts.ptrs[p][i] = val;
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_release_system();
 }
 
 Status launch_broadcast_copy_peers(const std::vector<void*>& dst_ptrs, const void* src,
@@ -208,7 +202,7 @@ struct ThreePeerInputs {
 template <unsigned FixedPeers = 0u, class PeerList>
 __global__ void tp_add_peers_bf16_kernel(const uint16_t* own, PeerList peers, uint32_t peer_count,
                                     uint16_t* out, uint64_t count, bool vectorized) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_acquire_system();
     const auto convert = [](float value) {
         if constexpr (FixedPeers == 3u)
             return static_cast<uint16_t>(isnan(value) ? 0x7fc0u : __bfloat16_as_ushort(__float2bfloat16(value)));
@@ -262,7 +256,7 @@ __global__ void tp_add_peers_bf16_kernel(const uint16_t* own, PeerList peers, ui
 template <unsigned FixedPeers = 0u, class PeerList>
 __global__ void tp_add_peers_f32_kernel(const float* own, PeerList peers, uint32_t peer_count,
                                     float* out, uint64_t count, bool vectorized) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_acquire_system();
     const uint32_t npeers = FixedPeers == 0u ? peer_count : FixedPeers;
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     const uint64_t vectors = vectorized ? count >> 2u : 0u;
@@ -368,33 +362,15 @@ __global__ void tp_copy_f32_kernel(float* out, const float* in, uint64_t count,
     }
 }
 
-bool tp_debug_ring_enabled() {
-    const char* env = std::getenv("SHELF_TP_DEBUG_RING");
-    return env != nullptr && env[0] != '\0' && env[0] != '0';
-}
+constexpr bool tp_debug_ring_enabled() { return false; }
 
-bool tp_reduce_legacy() {
-    const char* env = std::getenv("SHELF_TP_REDUCE");
-    return env != nullptr && std::strcmp(env, "legacy") == 0;
-}
+constexpr bool tp_reduce_legacy() { return false; }
 
-bool tp_oneshot_enabled() {
-    const char* env = std::getenv("SHELF_TP_ONESHOT");
-    return env == nullptr || env[0] == '\0' || env[0] != '0';
-}
+constexpr bool tp_oneshot_enabled() { return true; }
 
-bool tp_peer_write_enabled() {
-    const char* env = std::getenv("SHELF_TP_PEER_WRITE");
-    return env == nullptr || env[0] == '\0' || env[0] != '0';
-}
+constexpr bool tp_peer_write_enabled() { return true; }
 
-bool tp_debug_enabled() {
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHELF_TP_DEBUG");
-        return env != nullptr && env[0] != '\0' && env[0] != '0';
-    }();
-    return enabled;
-}
+constexpr bool tp_debug_enabled() { return false; }
 
 
 uint32_t tp_grid_for(uint64_t count) {
@@ -547,7 +523,7 @@ __global__ __launch_bounds__(256u) void tp_hier_scatter3_u4_kernel(
             dst2[u] = src2[u];
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_release_system();
 }
 
 struct TpRankVectors {
@@ -558,7 +534,7 @@ template <bool KeepF32>
 __global__ __launch_bounds__(256u) void tp_hier_sum_quarter_bcast3_kernel(
     TpRankVectors src, uint4* dst_local, uint4* dst_intra, uint4* dst_cross,
     uint64_t vectors) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          v < vectors; v += stride) {
@@ -599,18 +575,18 @@ __global__ __launch_bounds__(256u) void tp_hier_sum_quarter_bcast3_kernel(
             dst_cross[v] = packed;
         }
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_release_system();
 }
 
 __global__ __launch_bounds__(256u) void tp_hier_copy_u4_kernel(
     const uint4* __restrict__ src, uint4* __restrict__ dst, uint64_t vectors) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          v < vectors; v += stride) {
         dst[v] = src[v];
     }
-    __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_release_system();
 }
 
 struct TpQuadU4Inputs {
@@ -620,7 +596,7 @@ struct TpQuadU4Inputs {
 
 __global__ __launch_bounds__(256u) void tp_hier_gather4_u4_kernel(
     TpQuadU4Inputs in, uint4* __restrict__ dst) {
-    __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    gpu_mcu::verified::sync::fence_acquire_system();
     const uint64_t total = in.vec_bounds[4];
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     for (uint64_t v = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -647,29 +623,11 @@ bool tp_hier_target_views_disjoint(const TpSumTarget& t) noexcept {
            !overlaps(t.norm_weight, t.hc, t.hidden);
 }
 
-bool tp_hier_enabled() {
-    static const bool enabled = [] {
-        const char* env = std::getenv("SHELF_TP_HIER");
-        return env == nullptr || env[0] == '\0' || env[0] != '0';
-    }();
-    return enabled;
-}
+constexpr bool tp_hier_enabled() { return true; }
 
-bool tp_prefill_ti8_enabled() {
-    const char* env = std::getenv("SHELF_TP_PREFILL_TI8");
-    return env == nullptr || env[0] == '\0' || env[0] != '0';
-}
+constexpr bool tp_prefill_ti8_enabled() { return true; }
 
-std::size_t tp_hier_min_bytes() {
-    static const std::size_t min_bytes = [] {
-        const char* env = std::getenv("SHELF_TP_HIER_MIN_BYTES");
-        if (env != nullptr && env[0] != '\0') {
-            return static_cast<std::size_t>(std::strtoull(env, nullptr, 10));
-        }
-        return static_cast<std::size_t>(262144u);
-    }();
-    return min_bytes;
-}
+constexpr std::size_t tp_hier_min_bytes() { return static_cast<std::size_t>(262144u); }
 
 std::size_t pcie_common_prefix_depth(const std::string& a, const std::string& b) noexcept {
     if (a.empty() || b.empty()) return 0u;
@@ -852,6 +810,10 @@ Status HipPeerTpTransport::shutdown() {
             record(hipFree(fg_flags_[r]), "tp fg flags release");
             fg_flags_[r] = nullptr;
         }
+        if (r < 2u && fg_mcu_aux_[r]) {
+            record(hipFree(fg_mcu_aux_[r]), "tp fg mcu aux release");
+            fg_mcu_aux_[r] = nullptr;
+        }
         if (r < 4u && fg4_inbox_[r]) {
             record(hipFree(fg4_inbox_[r]), "tp fg4 inbox release");
             fg4_inbox_[r] = nullptr;
@@ -983,13 +945,6 @@ Result<std::unique_ptr<HipPeerTpTransport>> HipPeerTpTransport::create(
     }
     if (tp_debug_ring_enabled()) {
         std::size_t slots = 4096;
-        if (const char* slots_env = std::getenv("SHELF_TP_DEBUG_RING_SLOTS")) {
-            const unsigned long requested = std::strtoul(slots_env, nullptr, 10);
-            if (requested >= 2ul) {
-                slots = 1;
-                while (slots < requested) slots <<= 1u;
-            }
-        }
         transport->debug_rings_.resize(rank_count);
         for (std::size_t r = 0; r < rank_count; ++r) {
             auto ring = shelf::gpu::DebugRing::create(devices[r], slots);
@@ -1678,8 +1633,13 @@ Result<bool> HipPeerTpTransport::try_direct_sum(int rank, const TpSumTarget& tar
     const std::size_t inbox_cap = inbox_bytes_.load(std::memory_order_acquire);
     DirectPath path = DirectPath::Fallback;
     if (bytes != 0u && validate_tp_sum_target(target).ok()) {
-        if ((rank_count == 2u || rank_count == 4u) && !peer_written && fg4_oneshot_ready() &&
-            tp4_oneshot_target_eligible(target)) {
+        if (target.sp_split_row != 0u) {
+            if (rank_count == 2u && !peer_written && pair_intra_ready() &&
+                pair_intra_eligible(target, bytes)) {
+                path = DirectPath::PairIntra;
+            }
+        } else if ((rank_count == 2u || rank_count == 4u) && !peer_written && fg4_oneshot_ready() &&
+                   tp4_oneshot_target_eligible(target)) {
             path = DirectPath::OneShot;
         } else if (rank_count == 4u && !peer_written && bytes <= inbox_cap &&
                    ti8_twoshot_ready() && ti8_twoshot_eligible(target, bytes)) {
@@ -1704,7 +1664,8 @@ Result<bool> HipPeerTpTransport::try_direct_sum(int rank, const TpSumTarget& tar
     const uint64_t epoch = vote.published.load(std::memory_order_relaxed) + 1u;
     const auto slot = static_cast<std::size_t>(epoch & 1u);
     const DirectShape shape{path, target.rows, target.row_stride, target.feature_count,
-                            target.dtype, target.fusion, target.moe_combine.active};
+                            target.dtype, target.fusion, target.moe_combine.active,
+                            target.sp_split_row};
     vote.shape[slot] = shape;
     vote.published.store(epoch, std::memory_order_release);
     bool agreed = true;
@@ -1931,7 +1892,9 @@ Status HipPeerTpTransport::enqueue_sum(const TpSumInvocation& invocation) {
     }
     const std::size_t parity = static_cast<std::size_t>(barrier_seq_[0] & 1u);
     const bool need_link_staging = !link_staging_.empty();
-    const uint32_t all_peer_mask = (1u << static_cast<uint32_t>(rank_count)) - 1u;
+    const uint32_t all_peer_mask = rank_count < 32u
+        ? (1u << static_cast<uint32_t>(rank_count)) - 1u
+        : UINT32_MAX;
     for (std::size_t r = 0; r < rank_count; ++r) {
         if (r < 4u) ti8_prev_used_[r] = 0u;
         auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
@@ -2056,8 +2019,6 @@ bool HipPeerTpTransport::stream_signal_ready() const noexcept {
     if (devices_.size() != 2) return false;
     if (peer_link_.size() == 2u && (peer_link_[0][1] == 0u || peer_link_[1][0] == 0u))
         return false;
-    const char* env = std::getenv("SHELF_TP_SIGNAL_BARRIER");
-    if (env != nullptr && env[0] != '\0') return env[0] != '0';
     return backend_ == TpCombineBackend::StreamSignal;
 }
 
@@ -2321,11 +2282,13 @@ Status HipPeerTpTransport::ensure_fg_p2p_buffers() {
     if (devices_.size() != 2u || !peer_access_enabled_) return Status::make_ok();
     if (!peer_link_[0][1] || !peer_link_[1][0]) return Status::make_ok();
     if (fg_inbox_[0] != nullptr && fg_inbox_[1] != nullptr &&
-        fg_flags_[0] != nullptr && fg_flags_[1] != nullptr) {
+        fg_flags_[0] != nullptr && fg_flags_[1] != nullptr &&
+        fg_mcu_aux_[0] != nullptr && fg_mcu_aux_[1] != nullptr) {
         return Status::make_ok();
     }
-    constexpr std::size_t kFgInboxBytes = kernel::kQwen4_35bFgInboxBytes;
+    constexpr std::size_t kFgInboxBytes = kTpFgInboxBytes;
     constexpr std::size_t kFgFlagsBytes = 64ull * sizeof(std::uint32_t);
+    constexpr std::size_t kFgMcuAuxBytes = kMcuTpAuxBytes;
     for (std::size_t r = 0u; r < 2u; ++r) {
         auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
         if (!scope.ok()) return scope.status();
@@ -2354,6 +2317,18 @@ Status HipPeerTpTransport::ensure_fg_p2p_buffers() {
                 return Status::hip_error("hipMemset tp fg flags", hipGetErrorString(err), __FILE__, __LINE__);
             }
         }
+        if (fg_mcu_aux_[r] == nullptr) {
+            hipError_t err = hipExtMallocWithFlags(&fg_mcu_aux_[r], kFgMcuAuxBytes, hipDeviceMallocFinegrained);
+            if (err != hipSuccess) {
+                shelf::gpu::discard_cleanup_result(hipGetLastError());
+                return Status::make_ok();
+            }
+            err = hipMemset(fg_mcu_aux_[r], 0, kFgMcuAuxBytes);
+            if (err == hipSuccess) err = hipStreamSynchronize(nullptr);
+            if (err != hipSuccess) {
+                return Status::hip_error("hipMemset tp fg mcu aux", hipGetErrorString(err), __FILE__, __LINE__);
+            }
+        }
     }
     return Status::make_ok();
 }
@@ -2373,6 +2348,10 @@ TpFineGrainedP2PView HipPeerTpTransport::fine_grained_p2p_view(int rank) const n
             view.peer_inbox = fg_inbox_[peer];
             view.my_flags = fg_flags_[me];
             view.peer_flags = fg_flags_[peer];
+            if (fg_mcu_aux_[0] != nullptr && fg_mcu_aux_[1] != nullptr) {
+                view.mcu_my_aux = fg_mcu_aux_[me];
+                view.mcu_peer_aux = fg_mcu_aux_[peer];
+            }
             if (me < graph_sync_dev_.size() && graph_sync_dev_[me] != nullptr) {
                 view.fg4_aborted = graph_sync_dev_[me] + kGraphAbortOffset;
             }
@@ -2515,6 +2494,80 @@ bool HipPeerTpTransport::supports_fused_moe_twoshot() const noexcept {
     return ti8_twoshot_ready() || pair_intra_ready();
 }
 
+bool HipPeerTpTransport::supports_sp_prefill() const noexcept {
+    return pair_intra_ready();
+}
+
+Status HipPeerTpTransport::allgather_bf16(int rank, void* ptr, uint32_t rows, uint32_t split_row,
+                                          uint32_t features, uint32_t row_stride,
+                                          hipStream_t stream) {
+    if (rank < 0 || rank >= 2 || devices_.size() != 2u) {
+        return Status::invalid_argument("tp2 allgather rank out of range", __FILE__, __LINE__);
+    }
+    if (!pair_intra_ready()) {
+        return Status::unsupported("tp2 allgather requires intra-node pair p2p", __FILE__,
+                                   __LINE__);
+    }
+    if (graph_waits_aborted()) {
+        return Status::invalid_state("tp device barrier aborted", __FILE__, __LINE__);
+    }
+    if (ptr == nullptr || rows < 2u || split_row == 0u || split_row >= rows ||
+        features == 0u || (features & 7u) != 0u ||
+        row_stride < features || (row_stride & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(ptr) & 15u) != 0u) {
+        return Status::invalid_argument("tp2 allgather invalid arguments", __FILE__, __LINE__);
+    }
+    const std::size_t r = static_cast<std::size_t>(rank);
+    const std::size_t peer = 1u - r;
+    AllGatherVote& vote = ag_votes_[r];
+    const uint64_t epoch = vote.published.load(std::memory_order_relaxed) + 1u;
+    const auto slot = static_cast<std::size_t>(epoch & 1u);
+    vote.data[slot] = AllGatherVoteData{ptr, rows, split_row, features, row_stride};
+    vote.published.store(epoch, std::memory_order_release);
+
+    const AllGatherVote& other = ag_votes_[peer];
+    while (other.published.load(std::memory_order_acquire) - epoch > UINT64_MAX / 2u) {
+        if (std::atomic_ref<uint32_t>(graph_sync_host_[kGraphAbortOffset])
+                .load(std::memory_order_acquire)) {
+            return Status::invalid_state("tp2 allgather aborted", __FILE__, __LINE__);
+        }
+        std::this_thread::yield();
+    }
+    const AllGatherVoteData peer_data = other.data[slot];
+    if (peer_data.ptr == nullptr || peer_data.rows != rows || peer_data.split_row != split_row ||
+        peer_data.features != features || peer_data.row_stride != row_stride) {
+        return Status::invalid_state("tp2 allgather peer shape mismatch", __FILE__, __LINE__);
+    }
+
+    auto scope = shelf::gpu::ScopedDevice::create(devices_[r]);
+    if (!scope.ok()) return scope.status();
+
+    uint32_t next_seq = ag_seq_[r] + 1u;
+    if (next_seq == 0u) next_seq = 2u;
+    ag_seq_[r] = next_seq;
+
+    ::shelf::kernel::Tp2AllGatherArgs args{};
+    args.self_rank = static_cast<uint32_t>(r);
+    args.rows = rows;
+    args.split_row = split_row;
+    args.features = features;
+    args.row_stride = row_stride;
+    args.seq = next_seq;
+    args.parity = next_seq & 1u;
+    args.my_buf = ptr;
+    args.peer_buf = peer_data.ptr;
+    args.my_flags = ti8_flags_[r];
+    args.peer_flags = ti8_flags_[peer];
+    args.aborted = graph_sync_dev_[r] + kGraphAbortOffset;
+
+    const hipError_t err = ::shelf::kernel::launch_tp2_sp_allgather_bf16(args, stream);
+    if (err != hipSuccess) {
+        return Status::hip_error("tp2 sp allgather launch", hipGetErrorString(err), __FILE__,
+                                 __LINE__);
+    }
+    return Status::make_ok();
+}
+
 Status HipPeerTpTransport::ensure_ti8_p2p_buffers() {
     const std::size_t rank_count = devices_.size();
     if (!tp_prefill_ti8_enabled() || (rank_count == 4u && !hier_topo_.symmetric) ||
@@ -2646,8 +2699,7 @@ Status HipPeerTpTransport::launch_twoshot_ti8_4_rank(std::size_t r, std::size_t 
     args.cross_rank = static_cast<uint32_t>(cross);
     args.half_owner = topo.half_owner[r];
     args.is_sw0 = (topo.quarter_owner[r] & 1u) == 0u;
-    const char* mode = std::getenv("SHELF_TP_PREFILL_TI8");
-    args.fp32_exchange = mode && std::string_view(mode) == "fp32";
+    args.fp32_exchange = false;
     switch (target.fusion) {
         case TpCombineFusion::None:
             args.mode = ::shelf::kernel::Tp4OneShotMode::Plain;
@@ -2740,9 +2792,11 @@ bool HipPeerTpTransport::pair_intra_ready() const noexcept {
 bool HipPeerTpTransport::pair_intra_eligible(const TpSumTarget& target,
                                              std::size_t bytes) const noexcept {
     if (target.dtype != ValueDType::BF16) return false;
+    if (target.sp_split_row != 0u && target.sp_split_row >= target.rows) return false;
     const std::size_t inbox_cap = inbox_bytes_.load(std::memory_order_acquire);
     if (target.moe_combine.active) {
-        return bytes <= inbox_cap && tp2_pair_moe_target_eligible(target, inbox_cap);
+        return (target.sp_split_row != 0u || bytes <= inbox_cap) &&
+               tp2_pair_moe_target_eligible(target, inbox_cap);
     }
     if (target.rows <= 64u || target.rows > UINT32_MAX) return false;
     if (target.feature_count == 0u || (target.feature_count & 7u) != 0u) return false;
@@ -2782,8 +2836,11 @@ bool HipPeerTpTransport::pair_intra_eligible(const TpSumTarget& target,
             }
         }
     }
-    const uint64_t packed_bytes = target.rows * target.feature_count * sizeof(uint16_t);
-    return bytes <= inbox_cap && packed_bytes <= inbox_cap;
+    const uint64_t exchange_rows = target.sp_split_row != 0u
+        ? std::max<uint64_t>(target.sp_split_row, target.rows - target.sp_split_row)
+        : target.rows;
+    const uint64_t packed_bytes = exchange_rows * target.feature_count * sizeof(uint16_t);
+    return (target.sp_split_row != 0u || bytes <= inbox_cap) && packed_bytes <= inbox_cap;
 }
 
 Status HipPeerTpTransport::launch_pair_intra_2_rank(std::size_t r, std::size_t parity,
@@ -2828,6 +2885,7 @@ Status HipPeerTpTransport::launch_pair_intra_2_rank(std::size_t r, std::size_t p
             break;
     }
     args.rows = static_cast<uint32_t>(target.rows);
+    args.rs_split_row = target.sp_split_row;
     args.hidden = target.feature_count;
     args.hc = target.hc;
     args.own_stride = target.row_stride;
@@ -3265,8 +3323,7 @@ Status HipPeerTpTransport::verify() {
                      (tp_oneshot_enabled() || tp_hier_enabled() || tp_prefill_ti8_enabled()) &&
                      !tp_reduce_legacy();
 #ifdef SHELF_HIP_GRAPH
-    const char* continuous = std::getenv("SHELF_TP_CONTINUOUS_GRAPH");
-    need_sync = need_sync || continuous == nullptr || continuous[0] != '0';
+    need_sync = true;
 #endif
     if (need_sync || (fg_flags_[0] && fg_flags_[1])) {
         st = ensure_graph_sync_buffers();
@@ -3489,11 +3546,7 @@ Status HipPeerTpTransport::verify() {
 }
 
 bool HipPeerTpTransport::supports_combine_fusion() const noexcept {
-    static const bool enabled = [] {
-        const char* e = std::getenv("SHELF_TP_FUSE");
-        return e == nullptr || std::strtoul(e, nullptr, 10) != 0ul;
-    }();
-    return enabled;
+    return true;
 }
 
 Status HipPeerTpTransport::sum_hidden(const TpSumInvocation& invocation) {

@@ -1,6 +1,6 @@
 #pragma once
 #include <shelf/core/status.h>
-#include <shelf/runtime/program/program.h>
+#include <shelf/runtime/execution/weight_table.h>
 #include <shelf/kernels/fused/attention/rotg4.h>
 #include <shelf/kernels/optimized/attention/paged_attention.h>
 #include <shelf/kernels/kv_types.h>
@@ -43,11 +43,38 @@ struct PagedAttentionResolvedArgs {
     bool mask_covers_visible = true;
 };
 
+struct DirectPagedAttentionRequest {
+    uint32_t layer = 0u;
+    const bf16_t* q = nullptr;
+    uint32_t q_row_stride = 0u;
+    void* output = nullptr;
+    ::shelf::runtime::ValueDType output_dtype = ::shelf::runtime::ValueDType::BF16;
+    uint32_t output_row_stride = 0u;
+    uint32_t q_features = 0u;
+    uint32_t head_dim = 0u;
+    float scale = 0.0f;
+    uint32_t sliding_window = 0u;
+    const uint8_t* block_mask = nullptr;
+    uint32_t mask_row_stride = 0u;
+    uint32_t mask_feature_bytes = 0u;
+    uint32_t mask_block_size = 0u;
+    uint32_t qsa_top_k = 0u;
+};
+
 Result<PagedAttentionResolvedArgs>
-resolve_paged_attention_args(
-    const ::shelf::runtime::Program& program,
-    size_t dispatch_index,
+resolve_paged_attention_args_direct(
+    const DirectPagedAttentionRequest& req,
     const HostExecutionContext& ctx);
+
+Result<uint32_t> direct_paged_attention_plan_signature(
+    const DirectPagedAttentionRequest& req,
+    const HostExecutionContext& ctx,
+    bool use_prefill);
+
+Status direct_paged_attention(
+    const DirectPagedAttentionRequest& req,
+    HostExecutionContext& ctx,
+    hipStream_t stream);
 
 struct PagedAttentionPlan {
     bool optimized = false;
@@ -68,18 +95,5 @@ PagedAttentionPlan plan_paged_attention(
     const PagedAttentionResolvedArgs& args,
     const HostExecutionContext& ctx,
     bool use_prefill);
-
-Result<uint32_t> paged_attention_plan_signature(
-    const ::shelf::runtime::Program& program,
-    size_t dispatch_index,
-    HostExecutionContext& ctx,
-    bool use_prefill);
-
-Result<OptimizedLaunchResult>
-try_launch_paged_attention(
-    const ::shelf::runtime::Program& program,
-    size_t dispatch_index,
-    HostExecutionContext& ctx,
-    hipStream_t stream);
 
 }  // namespace shelf::execution

@@ -52,11 +52,43 @@ Skipped は開発者ローカル向けの表示にすぎず、required acceptanc
 
 ### 実行状態とワークスペースの回帰試験
 
+- Mistral 5 の `test_mistral5_gather_topp_tp2_gpu` は P2P 対応の GPU 2 台で、各ランクのストリームからランク 0 の受信領域に語彙の半分ずつを書き込む。外部モデルは不要。514 語と 262,144 語で 1・17・31・32・63・64 行を処理し、受信領域の再利用、前後の番兵、全要素のビット一致、非有限値の扱い、Top-P / Min-P の選択 ID、テストが所有する GPU 資源の解放を検査する。`test_mistral5_cpu` は同じ入力で参照値を検査する。2 GPU の割り当て後に単独で実行する場合は `ctest --test-dir build -L '^gpu2$' -R '^test_mistral5_gather_topp_tp2_gpu$' -j 1 --no-tests=error --output-on-failure` を使う。
 - `test_pillar_b_workspace_lifetime_cpu` は同じ命令で終了・開始する領域を同時に生存すると扱い、ビューの参照元、融合列、MoE の計画領域を検査する。融合候補の量子化領域は先頭の演算から線形演算まで確保する。
 - `test_pillar_b_p2p_protocol_cpu` は反転符号とゼロの位置を示すマスクの全到着順、世代番号の周回、MTP の値と ID の世代一致を検査する。
 - `test_pillar_a_state_rollback_gpu` は合成モデルの投機実行を逐次実行と照合し、QSA の状態を別途検査する。HIP Graph 有効時には複数要求の再生を確認する。L3 のヘッダーと CRC の検査は外部ストレージを必要としない。既存の保存形式とのバイト単位の互換性は `test_kv_tier_adapter` でも検査する。
 - `test_pillar_b_workspace_poison_gpu` は通常実行と、実行前にワークスペースを `0x7F` で埋めた場合の出力を比較する。調査時にはプロセス起動前に `SHELF_POISON_WORKSPACE_7F=1` を指定する。既定は無効で、最初の参照時に設定を読み込む。MoE の計画領域は書き込み後にゼロで初期化する。HIP Graph は設定ごとに区別する。テスト用の切り替えは実行の合間に行う。
 - `SHELF_BUILD_OPTIONAL_TESTS=ON` で登録する `test_pillar_b_poison_p2p_gpu` は、P2P 対応の GPU 2 台で上記の比較に加え、AllReduce、バリア、Qwen4 の送受信関数によるデータ交換、中断と再構築を検査する。
+
+### GPU-MCU の完全 CPU 事前防御ゲート
+
+GPU 実行を伴わずに GPU-MCU のハングおよびメモリ境界障害をビルド・CPU テスト段階で遮断するため、次の 3 本の `cpu;required` ゲートを常設する。
+
+1. **FSM 障害注入・ライフサイクル試験 (`test_gpu_mcu_fsm_fault_injection_cpu`)**:
+   - 模擬制御 CTA の起動と停止には `GpuMcuFsmHostOps` の既定の待機時間を使う。タイムアウトを注入する試験だけ、対象の操作の待機時間を短縮する。制御バリアの障害注入では、制御キューの排出処理に到達し、ワーカーキューの排出には進まないことを確認する。
+   - `GpuMcuFsmHostOps` seam 経由の `FakeAqlRuntime`（モック制御 CTA スレッドとメモリ生存トラッカ）で、`GpuMcuFsm` および `GpuMcuFsmResidentController` の永続再利用、制御 CTA 停止タイムアウト時の `poisoned` 遷移とリソース保持、制御／ワーカー AQL バリア未完了時およびワーカーキュー未指定 `shutdown(nullptr)` 時の早期解放検出、非ゼロ 32-bit 世代番号周回（`0xFFFFFFFE -> 0xFFFFFFFF -> 1`）と停止後リセット（`0` / `1` 巻き戻し）拒否、二重起動・二重減算・同時常駐上限超過の拒否を検証する。
+   - 常駐 FSM の停止時には、ワーカーキューが完了シグナルを確保し、GPU が最後のパケットとしてシステムスコープの `BARRIER_AND` を発行する。ホスト側停止ハンドシェイク（`stop_requested` 公開、`started == 0` 観測、停止バリア信号設定・完了確認、`fsmPhaseStep` による `stop_requested → cta_stopped → ctrl_barrier_done → worker_barrier_done → initialized_idle → destroyed` 遷移およびタイムアウト時の `poisoned` 資源保持）は Lean 生成 `verified_sync_ops.h` 経由で統一し、`test_gpu_mcu_verified_control_plane` でもホスト単体検証する。未発行の場合は制御側の停止確認後にホストがバリアを発行する。起動済みの FSM の `stop` と `shutdown` には設定済みのワーカーキューを渡す。未指定・不一致・停止や排出のタイムアウトでは資源を保持し、再起動と解放を拒否する。
+   - ホストは 250 ms 進行がなく未処理パケットがある場合だけ、書き込み位置を再確認して Doorbell を再通知する。`SHELF_MCU_DEBUG_KICKS=1` で実際のホスト再通知を記録する。GPU 内部の再通知はこの回数に含まれない。模擬キューでは、停止が続く場合の期限切れと、2 回目の通知で完了する場合の通知回数を別々に検査する。
+2. **HSACO / 協調 ELF 静的常駐・デッドロック検査 (`scripts/check_mcu_hsaco_static_safety.py`, `test_mcu_hsaco_static_safety`, `test_mcu_hsaco_static_safety_unit`)**:
+   - `--build-dir` は GPU-MCU の HSACO と、`COOP_ELF_SOURCES`・`P2P_ELF_SOURCES` に登録した協調処理、CPU 通知、Split-K、P2P 転送・バリアの各 `.hip.o` を検査する。`compile_commands.json` で同じソースから複数のオブジェクトを生成する場合はすべて調べる。登録漏れによる検査の省略を防ぐため、登録済みソースのビルド情報や `.hip_fatbin` がない場合、指定アーキテクチャとの不一致、カーネルの逆アセンブル欠落は失敗とする。`--binary` の対象は実行ファイルの `.rodata` に埋め込まれた MCU 用 HSACO に限る。
+   - メタデータと逆アセンブルから、RDNA4 の最大同時常駐 CTA 数、スピル・プライベート領域・動的スタックの不使用、EXEC 縮小区間の非一様バリア、ポーリングループの脱出経路を検査する。Qwen4 の動的グリッドでは、同じ HSACO で Shared-WGP 128+1 CTA（`VGPR <= 120`）と隔離 31 WGP の 124 CTA を検証する。`gfx1200` はそれぞれ 64+1 CTA と 60 CTA を検証する。
+   - `--build-dir` と `--check-source-only` は `src/`・`include/`・`tests/`・`tools/`・`scripts/` の C/C++・HIP・CUDA ソースとヘッダを字句解析する。`__scoped_atomic_*` には `__MEMORY_SCOPE_*`、`__hip_atomic_*` には `__HIP_MEMORY_SCOPE_*`、`__opencl_atomic_*` には `__OPENCL_MEMORY_SCOPE_*` を末尾引数に直接指定する。数値、別名、テンプレート引数による間接指定、スコープ定数の再定義は拒否する。任意のプリプロセッサ展開は行わない。
+   - ISA 検査では Lean 生成契約 `formal/gpu_mcu/generated/verified_isa_contracts.json`（スキーマ v1、規則 S1〜S4）を直接読み込み、契約 JSON と生成ヘッダに記録した全体ハッシュの一致、全 Lean ソースの一覧と `source_sha256` の鮮度（S4）、`global_*`・`flat_*`・`buffer_*` の読み書きと代表的な P2P 受信経路の `SCOPE_DEV` 降格およびフラグ公開バリア前／専用送信カーネルでの `global_wb scope:SCOPE_SYS` 欠落（S1）、`shelf_gpu_mcu_fsm_kernel` における 32-bit DW0 公開前の `global_wb scope:SCOPE_SYS`＋`s_wait_storecnt 0x0` 支配および 64-bit `SCOPE_SYS` ストア（`write_index`／Doorbell）前の `s_wait_storecnt 0x0` 支配（S2）、`s_dcache_inv` 後の後続 `s_load_*` までの `s_wait_kmcnt 0x0` 対（S3）を検証する。S2 はオフセットなしの 32 ビット global ストアから分岐を越えて次の 64 ビット公開を探し、DW0 と書き込み位置の各公開で直前のストア以降に書き戻しと待機があるかを調べる。アドレスの同一性は推定せず、スコープ付きの 64 ビットストア全体で降格と待機漏れを検査する。MCU の 128 ビット転送と同一 GPU 内の制御変数を区別する。SYS 書き戻し後のストア完了待機は同じ基本ブロック内で検査し、SYS 読み取りから SYS 無効化までのロード完了待機は分岐先も追跡する。ポーリング後の追跡は出口から深さ 8、バリア越え 1 回までで、全経路のメモリ順序を証明するものではない。
+   - Hy-MT3 の永続デコードは単独起動の協調カーネルとして、`gfx1201` で 128 CTA、`gfx1200` で 64 CTA の常駐可否を検査する。実行時には HIP の occupancy 照会結果を上限とする。
+   - 意図的な違反フィクスチャ（VGPR 超過による常駐不能、バッチ MTP 常駐超過、PR #64 型 SGPR スピル、`__noinline__` 関数内スピンループ・非一様バリア、ソース定数混用、P2P `SCOPE_DEV` 降格および `global_wb scope:SCOPE_SYS` 欠落、S2 AQL 発行順序違反、S3 `s_dcache_inv` 後の `s_wait_kmcnt 0x0` 欠落、S4 契約 JSON 改ざん・鮮度不一致）の検出能力は `tests/python/test_check_mcu_hsaco_static_safety.py` で固定する。
+3. **MCU 引数・スクラッチ境界ファジング (`test_gpu_mcu_bounds_fuzz_cpu`)**:
+   - 決定論的シードで 12,000 パターン以上（`c=1..16`, `M=1..64`, `pp=1..131072`, `K=1..3`, `BURST=1..32`, `page_tokens=16`, `mtp_window=0/4096`, 欠番スロットマスク, `max_tokens=1..3`, `splits=1/2/4`）を生成し、`Yprime`・スクラッチ・バッチ MTP `Yprime`/`emitted_cap`・In-WGP サンプリング領域と単一 WGP 計算予算・`page_table`・`gdn`/`qsa`/`ple`・`draft_kv`・出力リング・メタデータ・`DeviceBatchContext`・AQL/kernarg/`McuChainRec` のオーバーフロー不在、容量内収容、同時生存領域の 1 バイト非重複を検証する（1 バイト境界超過・重複およびサンプリング過大ループ予算の負例自己検証を含む）。
+
+実行例（GPU 不要）:
+
+```bash
+ctest --test-dir build-release -R "test_gpu_mcu_fsm_fault_injection_cpu|test_gpu_mcu_bounds_fuzz_cpu|test_gpu_mcu_policy_cpu|test_mcu_hsaco_static_safety" --output-on-failure
+pytest -v tests/python/test_check_mcu_hsaco_static_safety.py
+python3 scripts/check_mcu_hsaco_static_safety.py --check-source-only
+python3 scripts/check_mcu_hsaco_static_safety.py --build-dir build-release
+python3 scripts/check_mcu_hsaco_static_safety.py --binary build-release/shelf-bench
+```
+
+ASan + UBSan 検証（`test_gpu_mcu_fsm_fault_injection_cpu` / `test_gpu_mcu_bounds_fuzz_cpu` / `test_gpu_mcu_policy_cpu`）は、`-std=gnu++20 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all` でホスト側実装（`micro_fsm.hip`・`aql.hip` の `-Xarch_host -fsanitize=address,undefined` コンパイルを含む）と合わせて単独ビルドし、`ASAN_OPTIONS=detect_leaks=1:abort_on_error=1:halt_on_error=1`・`UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1` で実行してエラー 0 件を確認する。
 
 ## test tree の区分
 
@@ -85,7 +117,7 @@ Skipped は開発者ローカル向けの表示にすぎず、required acceptanc
 - `tests/quality` — quality regression の runner。`quality` ラベルで選択でき、
   external model を要求する。性能 test とは分離する。
 - `tests/fixtures/` — commit する合成 fixture。fixture ごとに 1 directory を作り
-  （`rope_cap` / `qwen35` / `qwen35moe`）、JSON の `file` のような directory 内相対参照は
+  （`rope_cap` / `qwen35`）、JSON の `file` のような directory 内相対参照は
   basename で解決できる同一 directory に揃える。生成器は `tools/` に置き、再生成コマンドは
   その fixture の contract doc に書く。`*.safetensors` は LFS（`.gitattributes`）。
 
@@ -139,12 +171,12 @@ greedy 生成結果と、不正な mul24 マーカーを渡したときのエラ
 ### required 外の E2E は変更内容で実走を決める
 
 external checkpoint と複数 GPU を要求する E2E（`test_qwen35_tp_e2e`、
-`test_dflash2_tp_e2e`、`test_qwen35moe_model_load_real` など）は `required` 集合に
+`test_dflash2_tp_e2e` など）は `required` 集合に
 含まれない。required acceptance が通っても、これらは自動では走らない。
 
 model invariant・共有 weight load / validation・executor 経路・apps の load 経路を変える変更は、
 統合の前に `test_qwen35_tp_e2e`（TP=1 と TP=2 の greedy 列一致）を実走させて確認する。
-dense / MoE の一方しか通していない変更で既存 family の経路を触った場合は、もう一方の
+Dense と Qwen4 の一方しか通していない変更で既存 family の経路を触った場合は、もう一方の
 実 model E2E も同じ条件で走らせる。実測が未取得なら、その旨を R&D 記録に書いて
 性能主張・正しさの主張をしない。
 
@@ -241,7 +273,7 @@ sum が 0 の partial を与え、reduce が出力を書かず非有限値も残
 
 ## CLI option 表の同期
 
-`docs/user/` の option 表は `tools/gen_cli_docs.py` が各 entrypoint の `--help` から
+`docs/user/` の option 表は `tools/gen_cli_docs.py` が各 entrypoint の `--help-all`（compute / server）または `--help`（bench サブコマンド）から
 生成する。手で表を編集しない。option を追加・変更したら次を実行する。
 
 ```bash
@@ -267,7 +299,10 @@ GPU を論理 VRAM で予約してから実行する。予約できないまま�
 
 ### Qwen4-35B のメガカーネル試験
 
-`test_qwen4_35b_megakernel` と `test_qwen4_flashnext_megakernel` は、同じ GPU でグリッド全体の同期が競合するのを避けるため、CTest の `RESOURCE_LOCK qwen4_megakernel` を共有する。並列実行時もこの 2 件は同時に起動しない。
+`test_qwen4_35b_megakernel`、`test_qwen4_flashnext_megakernel`、`test_qwen4_35b_hc_parity_gpu` は、同じ GPU でグリッド全体の同期が競合するのを避けるため、CTest の `RESOURCE_LOCK qwen4_megakernel` を共有する。
+
+`test_qwen4_35b_hc_parity_gpu` は協調カーネルの起動ごとにホスト側から同期カウンターをゼロに戻す。
+BF16 と Int8W32 の重みで 1、2、3、4、5、6、8、16 行の HC 出力を CPU 参照値と比較し、非有限値も失敗とする。
 
 `test_qwen4_35b_megakernel` は TP、単一リクエスト、複数リクエストの検証、
 バッチ処理を別プロセスで順に実行する。各プロセスの終了時に HIP の資源を解放し、
@@ -275,6 +310,15 @@ GPU を論理 VRAM で予約してから実行する。予約できないまま�
 重みと作業領域を合わせて 11 GiB を各試験群で一度だけ確保し、条件ごとに先頭まで戻す。
 同じ条件の基準実行とメガカーネルの間では重みを残し、作業領域を同期・初期化して再利用する。
 確保に失敗した場合はデバイス番号、要求バイト数、エラー、空き VRAM を標準エラーに出力する。
+
+`cvec_decode` は独立したプロセスで第 1 層と第 39 層（0 始まり）に F16 と BF16 の単位ベクトルを設定し、
+固定入力の 6 ステップで通常経路とメガカーネルの全 logits を比較する。
+BF16 KV は Top-1 の一致を必須とする。RotG4 KV は最大絶対差 0.008 以下、差の RMS 0.0015 以下、
+コサイン類似度 0.9999 以上を全ステップに求める。順位の入れ替わりは最大 1 ステップに限り、
+両経路で上位 2 語が同じで、各経路の 1 位と 2 位の差が 0.001 以下かつ差の RMS 以下、
+2 位と 3 位の差が全語の最大絶対差を超える場合にのみ許容する。
+`test_cvec` では同じ単位ベクトルを使い、通常の射影とレジスタ内射影の双方で先頭成分だけがゼロになり、
+ほかの成分はビット単位で保持されることを検査する。
 
 通常の `gpu1` では 1 枚でマスクと中断を検査する。双方向の P2P を利用できる 2 枚を
 予約して同じバイナリを実行すると、片方の不正トークンによる両ランクの中断を検査し、
@@ -403,3 +447,33 @@ server regression      model + compute E2E（tests/server/run_server_regression.
 ```
 
 `support.py` は共有 helper であり test ではない。manifest へ入れない。
+
+## 実モデル同一入力 KLD / ロジットパリティスモークゲート
+
+合成小モデル単体テストを通過する一方で、実モデル（例: `Qwen4-35B-A3B` の 256 エキスパート MoE + FWHT128 動的 INT8）で 1-ULP 誤差が増幅して `KLD` や Top-1 反転を起こす回帰を早期に検知するため、`scripts/check_real_model_kld_smoke.py` を用意している。追加の C++/HIP 変更なしで既存の `shelf-bench quality`（全語彙 FP32 `PSQUAL01` ダンプ）および `shelf-compute`（`--dump-logits` / `GENERATED_IDS` / 終了時プールリーク検査）を呼び出す。
+
+主なモードとプロファイル:
+
+- `--mode quality`（既定）: 同一プロンプトに対する教師強制デコードの全語彙 FP32 ロジットを比較し、FP64 log-softmax による `KL(ref || cand)`（`mean_kld` / `max_kld` / `p95_kld`）、`top1_match_rate`（`top1_flips`）、`max_abs_logit_diff`、`mean_rel_l2`、`token_id_match_len` を計測する。
+- `--mode compute`: `shelf-compute --dump-logits` で自己回帰ステップのロジットと `GENERATED_IDS`、および終了時プールリーク `(KV, seq, GDN) == (0, 0, 0)` を比較する。
+- `--mode quality+compute`: `shelf-bench quality` の全語彙 KLD 計測と、`shelf-compute`（`SHELF_MCU_MTP=2` 等の `--mtp` 経路を含む）による貪欲出力 ID 一致・プールリーク `(0, 0, 0)` 検査を 1 コマンドで実行する。
+- `--mode compare-files`: 保存済みの `.psqual` / 生 `.f32` / `.npy` ロジットファイルを CPU のみで比較する。
+- `--profile bit-exact`: 厳密ビット一致（`mean_kld == 0`, `max_abs == 0`, `flips == 0`, リーク 0）。
+- `--profile mcu-parity`（既定）: `mean_kld <= 0.005`, `max_kld <= 0.015`, `top1_flip_rate <= 0.02`, `max_abs_logit_diff <= 0.50`, `mean_rel_l2 <= 0.02`, リーク `(0, 0, 0)`。各しきい値は CLI オプションで上書きできる。
+
+実行例（1 GPU スモーク・`SHELF_MCU=0` vs `SHELF_MCU=auto`）:
+
+```bash
+python3 scripts/check_real_model_kld_smoke.py \
+  --mode quality+compute \
+  --profile mcu-parity \
+  --bin-dir /path/to/shelf-binaries \
+  --model-dir /path/to/Qwen4-35B-A3B-EXL3-INT8-4bpw \
+  --kv-cache-dtype rotg4:k4v4 \
+  --context 64 --positions 32 --max-new-tokens 32 \
+  --ref-env SHELF_MCU=0 \
+  --cand-env SHELF_MCU=auto \
+  --out /tmp/kld_smoke_report.json
+```
+
+CPU 単体テストは `tests/python/test_real_model_kld_smoke.py` にあり、`pytest tests/python` で自動実行される。

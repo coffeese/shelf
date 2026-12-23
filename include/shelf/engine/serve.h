@@ -3,9 +3,13 @@
 #include <shelf/core/status.h>
 #include <shelf/engine/compute_session.h>
 #include <shelf/engine/speculation.h>
-#include <shelf/runtime/dflash2_config.h>
-#include <shelf/runtime/scheduling_types.h>
-#include <shelf/runtime/speculative_budget.h>
+#include <shelf/runtime/dflash2/dflash2_config.h>
+#include <shelf/inference/scheduling/sampling_params.h>
+#include <shelf/inference/scheduling/scheduled_batch.h>
+#include <shelf/inference/scheduling/schedule_plan.h>
+#include <shelf/inference/scheduling/kv_capacity_manager.h>
+#include <shelf/inference/scheduling/kv_banker.h>
+#include <shelf/components/spec/speculative_budget.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -18,7 +22,7 @@ namespace shelf::engine {
 
 struct ServeConfig {
     bool dflash_enabled = false;
-    bool dflash_adaptive = false;
+    bool dflash_adaptive = true;
     runtime::DFlash2Config dflash_config{};
     std::string dflash_model_dir;
     uint32_t dflash_drafts = 7u;
@@ -38,6 +42,9 @@ struct ServeSpecStats {
     uint64_t serve_mcu_mtp_rounds = 0;
     uint64_t serve_mcu_mtp_tokens = 0;
     uint64_t serve_mcu_mtp_verify_rounds = 0;
+    uint64_t serve_mcu_ngram_replace_hits = 0;
+    uint64_t serve_mcu_ngram_extend_hits = 0;
+    uint64_t serve_mcu_ngram_full_skip_hits = 0;
 };
 
 constexpr std::size_t token_mask_words(std::uint32_t vocab_size) noexcept {
@@ -52,7 +59,7 @@ struct ServeRequestSpec {
     int64_t request_id = 0;
     std::vector<int32_t> input_ids;
     uint32_t max_new_tokens = 0;
-    runtime::SamplingConfig sampling{};
+    scheduling::SamplingConfig sampling{};
     runtime::ThinkingBudget thinking{};
     bool grammar = false;
     bool grammar_delayed = false;
@@ -60,13 +67,15 @@ struct ServeRequestSpec {
     bool has_token_bitmask = false;
     bool ignore_eos = false;
     uint32_t prefix_cache_save_hint = 0;
+    std::string mm_payload_path;
+    int32_t mrope_delta = 0;
     std::vector<uint32_t> token_bitmask;
 
     bool valid_initial_mask(std::uint32_t vocab_size) const noexcept {
         if (!grammar) return !has_token_bitmask && token_bitmask.empty();
         return has_token_bitmask && valid_token_mask_size(vocab_size, token_bitmask.size());
     }
-    runtime::PostThinkingSampling post_thinking{};
+    scheduling::PostThinkingSampling post_thinking{};
 };
 
 struct ServePrefillHooks {
@@ -132,7 +141,13 @@ class ServeController {
     ~ServeController();
 
     bool mtp_enabled() const noexcept;
+    uint32_t mtp_drafts() const noexcept;
+    uint32_t mtp_c1_auto_drafts() const noexcept;
+    bool mtp_c1_dyn_k_active() const noexcept;
     bool dflash_enabled() const noexcept;
+    uint32_t dflash_drafts() const noexcept;
+    bool vision_supported() const noexcept;
+    bool vision_gpu_active() const noexcept;
     bool has_inflight() const noexcept;
     bool has_mtp_active() const noexcept;
     bool has_request(int64_t request_id) const noexcept;

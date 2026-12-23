@@ -21,6 +21,7 @@ import json
 from typing import Any, Iterable, Optional
 
 from . import reasoning
+from . import tekken
 
 __all__ = [
     "ANSWER",
@@ -129,6 +130,9 @@ def load_processor(model_dir: str, trust_remote_code: bool = True,
     ``model_max_length`` は checkpoint の 262144 のままだと、rope scale で
     524288 まで使う構成でも長い prompt ごとに警告を出すため、実効値へ合わせる。
     """
+    if tekken.has_tekken_tokenizer(model_dir) and tekken.is_mistral5_model_dir(model_dir):
+        return tekken.TekkenV15Tokenizer.from_dir(model_dir, max_seq_len=max_seq_len)
+
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(
@@ -241,6 +245,8 @@ def _tokenizer_family(tok):
 
 
 def supports_parallel_prepare(tok):
+    if getattr(tok, "_shelf_mistral5", False):
+        return True
     family = _tokenizer_family(tok)
     if family == "qwen4":
         module = type(tok).__module__
@@ -302,6 +308,8 @@ def _stripped_tool_tag_ids(processor) -> dict[int, str]:
 
 
 def _stream_token_bytes(tok):
+    if getattr(tok, "_shelf_mistral5", False):
+        return tok.token_bytes
     family = _tokenizer_family(tok)
     if family is None or tok.clean_up_tokenization_spaces:
         return None
@@ -439,7 +447,16 @@ def reasoning_close_ids(processor) -> tuple[int, ...]:
     if cached is not None:
         return cached
 
-    ids = _tokenizer(processor).encode(_THINK_CLOSE, add_special_tokens=False)
+    tok = _tokenizer(processor)
+    if getattr(tok, "_shelf_mistral5", False):
+        close = (int(tok.think_close_id),)
+        try:
+            processor._shelf_reasoning_close_ids = close
+        except Exception:
+            pass
+        return close
+
+    ids = tok.encode(_THINK_CLOSE, add_special_tokens=False)
     if isinstance(ids, list) and ids and isinstance(ids[0], list):
         ids = ids[0]
     close = tuple(int(token) for token in ids) if ids else ()
@@ -560,7 +577,7 @@ def strip_tool_markup(text: str) -> str:
     return "".join(out).strip()
 
 
-def _parse_response(processor, text: str) -> dict[str, Any]:
+def _parse_response(processor, text: str | list[int]) -> dict[str, Any]:
     return processor.parse_response(text, TOOL_RESPONSE_TEMPLATE, prefix="")
 
 
@@ -590,10 +607,9 @@ def new_response_parser(processor):
 
 
 def probe_tool_calling(processor) -> dict[str, Any]:
-    """Probe the installed Transformers for Qwen3.5 tool support.
+    """使用するモデルのツール呼び出しとストリーミング対応を調べる。
 
-    Returns a capability dict. Never raises; callers decide how to report a
-    missing capability.
+    非対応の機能と理由は戻り値で通知する。
     """
     capability = {
         "chat_template_tools": False,
@@ -630,6 +646,11 @@ def probe_tool_calling(processor) -> dict[str, Any]:
         "<tool_call>\n<function=probe>\n<parameter=x>\n1\n</parameter>\n"
         "</function>\n</tool_call>")
 
+    tokenizer = _tokenizer(processor)
+    if getattr(tokenizer, "_shelf_mistral5", False):
+        probe_text = tokenizer.encode('[TOOL_CALLS]probe[ARGS]{"x":"1"}')
+        processor = tokenizer
+
     try:
         parsed = _parse_response(processor, probe_text)
         capability["response_parser"] = bool(parsed.get("tool_calls"))
@@ -638,7 +659,8 @@ def probe_tool_calling(processor) -> dict[str, Any]:
 
     try:
         parser = new_response_parser(processor)
-        events = parser.feed(probe_text)
+        events = (parser.feed(probe_text) if isinstance(probe_text, str)
+                  else parser.feed_ids(probe_text))
         message, final_events = parser.finalize()
         events = list(events) + list(final_events)
         names = []
@@ -739,6 +761,9 @@ def parse_answer(
     """
     if not tools:
         return {"content": strip_tool_markup(answer_text), "tool_calls": []}
+    if getattr(_tokenizer(processor), "_shelf_mistral5", False):
+        tool_calls, content = tekken.parse_mistral5_tool_calls(answer_text)
+        return {"content": content, "tool_calls": tool_calls}
     tool_calls, content = _parse_tool_calls(processor, answer_text)
     return {"content": content, "tool_calls": tool_calls}
 
@@ -766,6 +791,17 @@ def probe_reasoning(processor) -> dict[str, Any]:
         capability["detail"] = (detail + "; " if detail else "") + message
 
     messages = [{"role": "user", "content": "ping"}]
+    tok = _tokenizer(processor)
+    if getattr(tok, "_shelf_mistral5", False):
+        return {
+            "thinking": True,
+            "effort": True,
+            "open_token": int(tok.think_open_id),
+            "close_token": int(tok.think_close_id),
+            "efforts": tuple(tok.reasoning_efforts),
+            "default_effort": str(tok.default_reasoning_effort),
+            "detail": "",
+        }
     try:
         close_ids = reasoning_close_ids(processor)
         open_ids = _tag_ids_from_prompt(processor, _THINK_OPEN, thinking=True)
@@ -862,6 +898,8 @@ def accepted_reasoning_efforts(processor) -> tuple[str, ...]:
     efforts = supported_reasoning_efforts(processor)
     if not efforts:
         return REASONING_EFFORTS
+    if getattr(_tokenizer(processor), "_shelf_mistral5", False):
+        return efforts
     if "high" in efforts and "medium" not in efforts:
         return tuple(
             effort for effort in _CANDIDATE_REASONING_EFFORTS
