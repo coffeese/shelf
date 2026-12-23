@@ -153,13 +153,13 @@ class DeepSeek41ServerTest(unittest.TestCase):
             "--model-dir", str(self.model_dir),
             "--gpu-moe-small-mode", "2",
             "--verify-async-d2h", "1",
-            "--peer-sync-mode", "2",
+            "--peer-sync-mode", "3",
         ])
         opts.compute = "/bin/shelf-compute"
         argv = server.build_compute_argv(opts)
         self.assertEqual(argv[argv.index("--gpu-moe-small-mode") + 1], "2")
         self.assertEqual(argv[argv.index("--verify-async-d2h") + 1], "1")
-        self.assertEqual(argv[argv.index("--peer-sync-mode") + 1], "2")
+        self.assertEqual(argv[argv.index("--peer-sync-mode") + 1], "3")
 
     def test_priority11_12_flags_rejected_for_other_models(self):
         import asyncio

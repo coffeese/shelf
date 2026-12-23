@@ -1467,7 +1467,7 @@ def build_server_parser(basic_only: bool = False):
                         help="DeepSeek-V4.1 小バッチ GPU MoE grouped 特殊化モード（既定 0）")
     parser.add_argument("--verify-async-d2h", type=int, choices=(0, 1), default=None,
                         help="DeepSeek-V4.1 Verify 入力の非同期 D2H（既定 0）")
-    parser.add_argument("--peer-sync-mode", type=int, choices=(0, 1, 2), default=None,
+    parser.add_argument("--peer-sync-mode", type=int, choices=(0, 1, 2, 3), default=None,
                         help="DeepSeek-V4.1 Decode/Verify ピア同期モード（既定 0）")
     parser.add_argument("--engram-scale-cache", choices=("off", "ram"), default=None,
                         help="DeepSeek-V4.1 Engram Scale RAM 先読みモード（既定 off）")

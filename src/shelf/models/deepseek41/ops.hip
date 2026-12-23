@@ -6258,6 +6258,560 @@ Status launch_mxfp4_expert_highprec_route(const DevMxfp4Matrix& w1, const DevMxf
                      __FILE__, __LINE__);
 }
 
+template <std::uint32_t MaxT>
+__global__ void __launch_bounds__(256)
+mxfp4_gate_up_swiglu_highprec_grouped_t_kernel(const std::uint16_t* __restrict__ a_bf16,
+                                               GpuExpertGroupBatch batch,
+                                               float* __restrict__ mid_f32,
+                                               std::uint32_t inter_size, std::uint32_t hidden_size,
+                                               float limit) {
+    const std::uint32_t blk = blockIdx.x;
+    const std::uint32_t gi = blockIdx.y;
+    const std::uint32_t base_n = blk << 5;
+    if (base_n >= inter_size || gi >= batch.group_count) return;
+
+    const auto& grp = batch.groups[gi];
+    const std::uint32_t tcnt = grp.tok_cnt;
+    const std::uint32_t wid = threadIdx.x >> 5;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t k_blocks = hidden_size >> 5;
+    const std::size_t h_half = static_cast<std::size_t>(hidden_size >> 1);
+    const std::uint32_t n0 = base_n + wid * 4u;
+
+    float g[MaxT][4];
+    float u[MaxT][4];
+    #pragma unroll
+    for (std::uint32_t m = 0u; m < MaxT; ++m) {
+        g[m][0] = g[m][1] = g[m][2] = g[m][3] = 0.0f;
+        u[m][0] = u[m][1] = u[m][2] = u[m][3] = 0.0f;
+    }
+
+    for (std::uint32_t kb = lane; kb < k_blocks; kb += 32u) {
+        const std::size_t a_off = static_cast<std::size_t>(kb) << 5;
+        const std::size_t w_off = static_cast<std::size_t>(kb) << 4;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const std::uint32_t n = n0 + static_cast<std::uint32_t>(k);
+            const std::size_t row_c = static_cast<std::size_t>(n) * h_half + w_off;
+            const std::size_t row_s = static_cast<std::size_t>(n) * k_blocks + kb;
+            const std::uint8_t* w1_p = grp.w1_codes + row_c;
+            const float sw1 = decode_e8m0(grp.w1_scales[row_s]);
+            const std::uint8_t* w3_p = grp.w3_codes + row_c;
+            const float sw3 = decode_e8m0(grp.w3_scales[row_s]);
+            #pragma unroll
+            for (std::uint32_t m = 0u; m < MaxT; ++m) {
+                if (m < tcnt) {
+                    const std::uint16_t* ap =
+                        a_bf16 + static_cast<std::size_t>(grp.tok_idx[m]) * hidden_size + a_off;
+                    g[m][k] = __builtin_fmaf(dot32_mxfp4_bf16(ap, w1_p), sw1, g[m][k]);
+                    u[m][k] = __builtin_fmaf(dot32_mxfp4_bf16(ap, w3_p), sw3, u[m][k]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (std::uint32_t m = 0u; m < MaxT; ++m) {
+        if (m < tcnt) {
+            const float rw = grp.weights[m];
+            const std::uint32_t slot = static_cast<std::uint32_t>(grp.mid_base) + m;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                g[m][k] = wave_sum(g[m][k]);
+                u[m][k] = wave_sum(u[m][k]);
+            }
+            if (lane == 0u) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float gv = bf16_to_f32(f32_to_bf16_rne(g[m][k]));
+                    float uv = bf16_to_f32(f32_to_bf16_rne(u[m][k]));
+                    if (limit > 0.0f) {
+                        if (uv > limit) uv = limit;
+                        if (uv < -limit) uv = -limit;
+                        if (gv > limit) gv = limit;
+                    }
+                    const float sg = gv / (1.0f + expf(-gv));
+                    const float mv = bf16_to_f32(f32_to_bf16_rne((sg * uv) * rw));
+                    mid_f32[static_cast<std::size_t>(slot) * inter_size + n0 + static_cast<std::uint32_t>(k)] = mv;
+                }
+            }
+        }
+    }
+}
+
+template <std::uint32_t MaxT>
+__global__ void __launch_bounds__(256)
+mxfp4_w2_highprec_grouped_t_kernel(const float* __restrict__ mid_f32,
+                                   GpuExpertGroupBatch batch,
+                                   float* __restrict__ tmp_route_out,
+                                   std::uint32_t out_dim, std::uint32_t in_dim) {
+    const std::uint32_t n0 = (blockIdx.x * (blockDim.x >> 4) + (threadIdx.x >> 4)) * 2u;
+    const std::uint32_t gi = blockIdx.y;
+    if (n0 >= out_dim || gi >= batch.group_count) return;
+    const std::uint32_t n1 = n0 + 1u;
+    const bool has1 = (n1 < out_dim);
+
+    const auto& grp = batch.groups[gi];
+    const std::uint32_t tcnt = grp.tok_cnt;
+    const std::uint32_t sub = threadIdx.x & 15u;
+    const std::uint32_t k_blocks = in_dim >> 5;
+    const std::size_t in_half = static_cast<std::size_t>(in_dim >> 1);
+    const std::uint8_t* bc0 = grp.w2_codes + static_cast<std::size_t>(n0) * in_half;
+    const std::uint8_t* bs0 = grp.w2_scales + static_cast<std::size_t>(n0) * k_blocks;
+    const std::uint8_t* bc1 = has1 ? (grp.w2_codes + static_cast<std::size_t>(n1) * in_half) : bc0;
+    const std::uint8_t* bs1 = has1 ? (grp.w2_scales + static_cast<std::size_t>(n1) * k_blocks) : bs0;
+
+    float t0[MaxT];
+    float t1[MaxT];
+    #pragma unroll
+    for (std::uint32_t m = 0u; m < MaxT; ++m) {
+        t0[m] = 0.0f;
+        t1[m] = 0.0f;
+    }
+
+    for (std::uint32_t kb = sub; kb < k_blocks; kb += 16u) {
+        const std::size_t a_off = static_cast<std::size_t>(kb) << 5;
+        const std::size_t w_off = static_cast<std::size_t>(kb) << 4;
+        const float sw0 = decode_e8m0(bs0[kb]);
+        const float sw1 = has1 ? decode_e8m0(bs1[kb]) : 0.0f;
+        #pragma unroll
+        for (std::uint32_t m = 0u; m < MaxT; ++m) {
+            if (m < tcnt) {
+                const std::uint32_t slot = static_cast<std::uint32_t>(grp.mid_base) + m;
+                const float* ap = mid_f32 + static_cast<std::size_t>(slot) * in_dim + a_off;
+                t0[m] = __builtin_fmaf(dot32_mxfp4_f32(ap, bc0 + w_off), sw0, t0[m]);
+                if (has1) {
+                    t1[m] = __builtin_fmaf(dot32_mxfp4_f32(ap, bc1 + w_off), sw1, t1[m]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (std::uint32_t m = 0u; m < MaxT; ++m) {
+        if (m < tcnt) {
+            t0[m] = half_wave_sum(t0[m]);
+            if (has1) t1[m] = half_wave_sum(t1[m]);
+        }
+    }
+    if (sub == 0u) {
+        #pragma unroll
+        for (std::uint32_t m = 0u; m < MaxT; ++m) {
+            if (m < tcnt) {
+                const std::uint32_t slot = static_cast<std::uint32_t>(grp.mid_base) + m;
+                float* outp = tmp_route_out + static_cast<std::size_t>(slot) * out_dim;
+                outp[n0] = t0[m];
+                if (has1) outp[n1] = t1[m];
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ std::uint32_t unpack_e2m1_u24_4(std::uint32_t q4) {
+    constexpr std::uint32_t kU24PosLo = 0x0F0E0D0Cu;
+    constexpr std::uint32_t kU24PosHi = 0x18141210u;
+    constexpr std::uint32_t kU24NegLo = 0x090A0B0Cu;
+    constexpr std::uint32_t kU24NegHi = 0x00040608u;
+    const std::uint32_t mag = q4 & 0x07070707u;
+    const std::uint32_t pos = __builtin_amdgcn_perm(kU24PosHi, kU24PosLo, mag);
+    const std::uint32_t neg = __builtin_amdgcn_perm(kU24NegHi, kU24NegLo, mag);
+    const std::uint32_t mask = ((q4 & 0x08080808u) >> 3u) * 0xFFu;
+    return pos ^ ((pos ^ neg) & mask);
+}
+
+__device__ __forceinline__ void decode_mxfp4_32_u24(const std::uint8_t* w_ptr,
+                                                    std::uint32_t (&ev)[4],
+                                                    std::uint32_t (&od)[4]) {
+    const uint4 w = *reinterpret_cast<const uint4*>(w_ptr);
+    ev[0] = unpack_e2m1_u24_4(w.x & 0x0F0F0F0Fu);
+    od[0] = unpack_e2m1_u24_4((w.x >> 4u) & 0x0F0F0F0Fu);
+    ev[1] = unpack_e2m1_u24_4(w.y & 0x0F0F0F0Fu);
+    od[1] = unpack_e2m1_u24_4((w.y >> 4u) & 0x0F0F0F0Fu);
+    ev[2] = unpack_e2m1_u24_4(w.z & 0x0F0F0F0Fu);
+    od[2] = unpack_e2m1_u24_4((w.z >> 4u) & 0x0F0F0F0Fu);
+    ev[3] = unpack_e2m1_u24_4(w.w & 0x0F0F0F0Fu);
+    od[3] = unpack_e2m1_u24_4((w.w >> 4u) & 0x0F0F0F0Fu);
+}
+
+__device__ __forceinline__ std::int32_t dot32_u24_i8_decoded(const std::uint32_t (&ev)[4],
+                                                             const std::uint32_t (&od)[4],
+                                                             uint4 a0, uint4 a1) {
+    auto step8 = [](std::uint32_t ew, std::uint32_t ow, std::uint32_t alo, std::uint32_t ahi,
+                    std::int32_t acc) -> std::int32_t {
+        const std::uint32_t ea = __builtin_amdgcn_perm(ahi, alo, 0x06040200u);
+        const std::uint32_t oa = __builtin_amdgcn_perm(ahi, alo, 0x07050301u);
+        acc = __builtin_amdgcn_sudot4(false, ew, true, static_cast<std::int32_t>(ea), acc, false);
+        acc = __builtin_amdgcn_sudot4(false, ow, true, static_cast<std::int32_t>(oa), acc, false);
+        return acc;
+    };
+    std::int32_t acc = 0;
+    acc = step8(ev[0], od[0], a0.x, a0.y, acc);
+    acc = step8(ev[1], od[1], a0.z, a0.w, acc);
+    acc = step8(ev[2], od[2], a1.x, a1.y, acc);
+    acc = step8(ev[3], od[3], a1.z, a1.w, acc);
+    return acc;
+}
+
+__global__ void act_quant_q85_32_kernel(const std::uint16_t* __restrict__ x_bf16,
+                                        std::int8_t* __restrict__ q_out,
+                                        float* __restrict__ scale_out,
+                                        std::int32_t* __restrict__ neg_ma12_out,
+                                        std::uint32_t rows, std::uint32_t dim) {
+    const std::uint32_t n_blocks = dim >> 5;
+    const std::uint32_t global_wave = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    if (global_wave >= rows * n_blocks) return;
+
+    const std::uint32_t r = global_wave / n_blocks;
+    const std::uint32_t b = global_wave % n_blocks;
+    const std::size_t idx = static_cast<std::size_t>(r) * dim + (static_cast<std::size_t>(b) << 5) + lane;
+    const float v = bf16_to_f32(x_bf16[idx]);
+    float amax = wave_max(fabsf(v));
+    amax = __shfl(amax, 0, 32);
+    const std::size_t m_idx = static_cast<std::size_t>(r) * n_blocks + b;
+    if (!(amax > 0.0f)) {
+        q_out[idx] = 0;
+        if (lane == 0u) {
+            scale_out[m_idx] = 0.0f;
+            neg_ma12_out[m_idx] = 0;
+        }
+        return;
+    }
+    const float inv = 85.0f / amax;
+    int q = __float2int_rn(v * inv);
+    if (q > 85) q = 85;
+    if (q < -85) q = -85;
+    q_out[idx] = static_cast<std::int8_t>(q);
+    const float s_q = wave_sum(static_cast<float>(q));
+    if (lane == 0u) {
+        scale_out[m_idx] = amax * (1.0f / 85.0f);
+        neg_ma12_out[m_idx] = -12 * static_cast<std::int32_t>(s_q);
+    }
+}
+
+template <std::uint32_t MaxT>
+__global__ void __launch_bounds__(256)
+mxfp4_gate_up_swiglu_q85_grouped_t_kernel(const std::int8_t* __restrict__ a_q85,
+                                          const float* __restrict__ a_scale,
+                                          const std::int32_t* __restrict__ a_neg_ma12,
+                                          GpuExpertGroupBatch batch,
+                                          std::int8_t* __restrict__ mid_q85,
+                                          float* __restrict__ mid_scale,
+                                          std::int32_t* __restrict__ mid_neg_ma12,
+                                          std::uint32_t inter_size, std::uint32_t hidden_size,
+                                          float limit) {
+    __shared__ float mid_sh[MaxT][32];
+    const std::uint32_t blk = blockIdx.x;
+    const std::uint32_t gi = blockIdx.y;
+    const std::uint32_t base_n = blk << 5;
+    if (base_n >= inter_size || gi >= batch.group_count) return;
+
+    const auto& grp = batch.groups[gi];
+    const std::uint32_t tcnt = grp.tok_cnt;
+    const std::uint32_t wid = threadIdx.x >> 5;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t k_blocks = hidden_size >> 5;
+    const std::size_t h_half = static_cast<std::size_t>(hidden_size >> 1);
+    const std::uint32_t n0 = base_n + wid * 4u;
+
+    float g[MaxT][4];
+    float u[MaxT][4];
+    #pragma unroll
+    for (std::uint32_t m = 0u; m < MaxT; ++m) {
+        g[m][0] = g[m][1] = g[m][2] = g[m][3] = 0.0f;
+        u[m][0] = u[m][1] = u[m][2] = u[m][3] = 0.0f;
+    }
+
+    for (std::uint32_t kb = lane; kb < k_blocks; kb += 32u) {
+        const std::size_t a_off = static_cast<std::size_t>(kb) << 5;
+        const std::size_t w_off = static_cast<std::size_t>(kb) << 4;
+        uint4 a0_m[MaxT];
+        uint4 a1_m[MaxT];
+        float sa_m[MaxT];
+        std::int32_t neg_m[MaxT];
+        #pragma unroll
+        for (std::uint32_t m = 0u; m < MaxT; ++m) {
+            if (m < tcnt) {
+                const std::uint32_t tok = grp.tok_idx[m];
+                const std::int8_t* ap = a_q85 + static_cast<std::size_t>(tok) * hidden_size + a_off;
+                a0_m[m] = *reinterpret_cast<const uint4*>(ap);
+                a1_m[m] = *reinterpret_cast<const uint4*>(ap + 16);
+                const std::size_t mi = static_cast<std::size_t>(tok) * k_blocks + kb;
+                sa_m[m] = a_scale[mi];
+                neg_m[m] = a_neg_ma12[mi];
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const std::uint32_t n = n0 + static_cast<std::uint32_t>(k);
+            const std::size_t row_c = static_cast<std::size_t>(n) * h_half + w_off;
+            const std::size_t row_s = static_cast<std::size_t>(n) * k_blocks + kb;
+            std::uint32_t ev[4], od[4];
+            decode_mxfp4_32_u24(grp.w1_codes + row_c, ev, od);
+            const float sw1 = 0.5f * decode_e8m0(grp.w1_scales[row_s]);
+            #pragma unroll
+            for (std::uint32_t m = 0u; m < MaxT; ++m) {
+                if (m < tcnt) {
+                    const std::int32_t p32 = dot32_u24_i8_decoded(ev, od, a0_m[m], a1_m[m]) + neg_m[m];
+                    g[m][k] = __builtin_fmaf(static_cast<float>(p32), sa_m[m] * sw1, g[m][k]);
+                }
+            }
+            decode_mxfp4_32_u24(grp.w3_codes + row_c, ev, od);
+            const float sw3 = 0.5f * decode_e8m0(grp.w3_scales[row_s]);
+            #pragma unroll
+            for (std::uint32_t m = 0u; m < MaxT; ++m) {
+                if (m < tcnt) {
+                    const std::int32_t p32 = dot32_u24_i8_decoded(ev, od, a0_m[m], a1_m[m]) + neg_m[m];
+                    u[m][k] = __builtin_fmaf(static_cast<float>(p32), sa_m[m] * sw3, u[m][k]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (std::uint32_t m = 0u; m < MaxT; ++m) {
+        if (m < tcnt) {
+            const float rw = grp.weights[m];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                g[m][k] = wave_sum(g[m][k]);
+                u[m][k] = wave_sum(u[m][k]);
+            }
+            if (lane == 0u) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float gv = bf16_to_f32(f32_to_bf16_rne(g[m][k]));
+                    float uv = bf16_to_f32(f32_to_bf16_rne(u[m][k]));
+                    if (limit > 0.0f) {
+                        if (uv > limit) uv = limit;
+                        if (uv < -limit) uv = -limit;
+                        if (gv > limit) gv = limit;
+                    }
+                    const float sg = gv / (1.0f + expf(-gv));
+                    mid_sh[m][wid * 4u + static_cast<std::uint32_t>(k)] =
+                        bf16_to_f32(f32_to_bf16_rne((sg * uv) * rw));
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (wid < tcnt && wid < MaxT) {
+        const std::uint32_t m = wid;
+        const std::uint32_t slot = static_cast<std::uint32_t>(grp.mid_base) + m;
+        const float v = mid_sh[m][lane];
+        float amax = wave_max(fabsf(v));
+        amax = __shfl(amax, 0, 32);
+        const std::size_t q_idx = static_cast<std::size_t>(slot) * inter_size + base_n + lane;
+        const std::size_t m_idx = static_cast<std::size_t>(slot) * (inter_size >> 5) + blk;
+        if (!(amax > 0.0f)) {
+            mid_q85[q_idx] = 0;
+            if (lane == 0u) {
+                mid_scale[m_idx] = 0.0f;
+                mid_neg_ma12[m_idx] = 0;
+            }
+        } else {
+            int q = __float2int_rn(v * (85.0f / amax));
+            if (q > 85) q = 85;
+            if (q < -85) q = -85;
+            mid_q85[q_idx] = static_cast<std::int8_t>(q);
+            const float s_q = wave_sum(static_cast<float>(q));
+            if (lane == 0u) {
+                mid_scale[m_idx] = amax * (1.0f / 85.0f);
+                mid_neg_ma12[m_idx] = -12 * static_cast<std::int32_t>(s_q);
+            }
+        }
+    }
+}
+
+template <std::uint32_t MaxT>
+__global__ void __launch_bounds__(256)
+mxfp4_w2_q85_grouped_t_kernel(const std::int8_t* __restrict__ mid_q85,
+                              const float* __restrict__ mid_scale,
+                              const std::int32_t* __restrict__ mid_neg_ma12,
+                              GpuExpertGroupBatch batch,
+                              float* __restrict__ tmp_route_out,
+                              std::uint32_t out_dim, std::uint32_t in_dim) {
+    const std::uint32_t n0 = (blockIdx.x * (blockDim.x >> 4) + (threadIdx.x >> 4)) * 2u;
+    const std::uint32_t gi = blockIdx.y;
+    if (n0 >= out_dim || gi >= batch.group_count) return;
+    const std::uint32_t n1 = n0 + 1u;
+    const bool has1 = (n1 < out_dim);
+
+    const auto& grp = batch.groups[gi];
+    const std::uint32_t tcnt = grp.tok_cnt;
+    const std::uint32_t sub = threadIdx.x & 15u;
+    const std::uint32_t k_blocks = in_dim >> 5;
+    const std::size_t in_half = static_cast<std::size_t>(in_dim >> 1);
+    const std::uint8_t* bc0 = grp.w2_codes + static_cast<std::size_t>(n0) * in_half;
+    const std::uint8_t* bs0 = grp.w2_scales + static_cast<std::size_t>(n0) * k_blocks;
+    const std::uint8_t* bc1 = has1 ? (grp.w2_codes + static_cast<std::size_t>(n1) * in_half) : bc0;
+    const std::uint8_t* bs1 = has1 ? (grp.w2_scales + static_cast<std::size_t>(n1) * k_blocks) : bs0;
+
+    float t0[MaxT];
+    float t1[MaxT];
+    #pragma unroll
+    for (std::uint32_t m = 0u; m < MaxT; ++m) {
+        t0[m] = 0.0f;
+        t1[m] = 0.0f;
+    }
+
+    for (std::uint32_t kb = sub; kb < k_blocks; kb += 16u) {
+        const std::size_t a_off = static_cast<std::size_t>(kb) << 5;
+        const std::size_t w_off = static_cast<std::size_t>(kb) << 4;
+        std::uint32_t ev0[4], od0[4], ev1[4], od1[4];
+        decode_mxfp4_32_u24(bc0 + w_off, ev0, od0);
+        const float sw0 = 0.5f * decode_e8m0(bs0[kb]);
+        float sw1 = 0.0f;
+        if (has1) {
+            decode_mxfp4_32_u24(bc1 + w_off, ev1, od1);
+            sw1 = 0.5f * decode_e8m0(bs1[kb]);
+        }
+        #pragma unroll
+        for (std::uint32_t m = 0u; m < MaxT; ++m) {
+            if (m < tcnt) {
+                const std::uint32_t slot = static_cast<std::uint32_t>(grp.mid_base) + m;
+                const std::int8_t* ap = mid_q85 + static_cast<std::size_t>(slot) * in_dim + a_off;
+                const uint4 a0 = *reinterpret_cast<const uint4*>(ap);
+                const uint4 a1 = *reinterpret_cast<const uint4*>(ap + 16);
+                const std::size_t mi = static_cast<std::size_t>(slot) * k_blocks + kb;
+                const float sa = mid_scale[mi];
+                const std::int32_t neg = mid_neg_ma12[mi];
+                const std::int32_t p0 = dot32_u24_i8_decoded(ev0, od0, a0, a1) + neg;
+                t0[m] = __builtin_fmaf(static_cast<float>(p0), sa * sw0, t0[m]);
+                if (has1) {
+                    const std::int32_t p1 = dot32_u24_i8_decoded(ev1, od1, a0, a1) + neg;
+                    t1[m] = __builtin_fmaf(static_cast<float>(p1), sa * sw1, t1[m]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (std::uint32_t m = 0u; m < MaxT; ++m) {
+        if (m < tcnt) {
+            t0[m] = half_wave_sum(t0[m]);
+            if (has1) t1[m] = half_wave_sum(t1[m]);
+        }
+    }
+    if (sub == 0u) {
+        #pragma unroll
+        for (std::uint32_t m = 0u; m < MaxT; ++m) {
+            if (m < tcnt) {
+                const std::uint32_t slot = static_cast<std::uint32_t>(grp.mid_base) + m;
+                float* outp = tmp_route_out + static_cast<std::size_t>(slot) * out_dim;
+                outp[n0] = t0[m];
+                if (has1) outp[n1] = t1[m];
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+reduce_route_outs_ordered_kernel(GpuRouteReduceOrder order,
+                                 const float* __restrict__ tmp_route_out,
+                                 float* __restrict__ out_f32_accum,
+                                 std::uint32_t hidden_size) {
+    const std::uint32_t n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= hidden_size) return;
+    for (std::uint32_t i = 0u; i < order.count; ++i) {
+        const std::size_t dst = static_cast<std::size_t>(order.tok[i]) * hidden_size + n;
+        const std::size_t src = static_cast<std::size_t>(order.slot[i]) * hidden_size + n;
+        out_f32_accum[dst] += tmp_route_out[src];
+    }
+}
+
+Status launch_mxfp4_experts_highprec_grouped(const GpuExpertGroupBatch& batch,
+                                             const std::uint16_t* x_bf16,
+                                             float* mid_f32, float* tmp_route_out,
+                                             std::uint32_t hidden_size, std::uint32_t inter_size,
+                                             float limit, hipStream_t stream) {
+    if (batch.group_count == 0u) return Status::make_ok();
+    std::uint32_t max_t = 0u;
+    for (std::uint32_t i = 0u; i < batch.group_count; ++i) {
+        if (batch.groups[i].tok_cnt > max_t) max_t = batch.groups[i].tok_cnt;
+    }
+    if (max_t == 0u) return Status::make_ok();
+    const dim3 grid_gu((inter_size + 31u) / 32u, batch.group_count);
+    const dim3 grid_w2((hidden_size + 31u) / 32u, batch.group_count);
+    auto run_t = [&](auto tag) -> Status {
+        constexpr std::uint32_t MaxT = decltype(tag)::value;
+        mxfp4_gate_up_swiglu_highprec_grouped_t_kernel<MaxT><<<grid_gu, 256u, 0, stream>>>(
+            x_bf16, batch, mid_f32, inter_size, hidden_size, limit);
+        Status st = hip_check(hipGetLastError(), "mxfp4_gate_up_swiglu_highprec_grouped_t_kernel",
+                              __FILE__, __LINE__);
+        if (!st.ok()) return st;
+        mxfp4_w2_highprec_grouped_t_kernel<MaxT><<<grid_w2, 256u, 0, stream>>>(
+            mid_f32, batch, tmp_route_out, hidden_size, inter_size);
+        return hip_check(hipGetLastError(), "mxfp4_w2_highprec_grouped_t_kernel",
+                         __FILE__, __LINE__);
+    };
+    if (max_t == 1u) return run_t(std::integral_constant<std::uint32_t, 1u>{});
+    if (max_t == 2u) return run_t(std::integral_constant<std::uint32_t, 2u>{});
+    if (max_t <= 4u) return run_t(std::integral_constant<std::uint32_t, 4u>{});
+    return run_t(std::integral_constant<std::uint32_t, 8u>{});
+}
+
+Status launch_act_quant_q85_32(const std::uint16_t* x_bf16, std::int8_t* q_out,
+                               float* scale_out, std::int32_t* neg_ma12_out,
+                               std::uint32_t rows, std::uint32_t dim, hipStream_t stream) {
+    if (rows == 0u || dim == 0u) return Status::make_ok();
+    const std::uint32_t waves = rows * (dim >> 5);
+    const std::uint32_t blocks = (waves + 7u) / 8u;
+    act_quant_q85_32_kernel<<<blocks, 256u, 0, stream>>>(
+        x_bf16, q_out, scale_out, neg_ma12_out, rows, dim);
+    return hip_check(hipGetLastError(), "act_quant_q85_32_kernel", __FILE__, __LINE__);
+}
+
+Status launch_mxfp4_experts_q85_grouped(const GpuExpertGroupBatch& batch,
+                                        const std::int8_t* x_q85,
+                                        const float* x_scale,
+                                        const std::int32_t* x_neg_ma12,
+                                        std::int8_t* mid_q85,
+                                        float* mid_scale,
+                                        std::int32_t* mid_neg_ma12,
+                                        float* tmp_route_out,
+                                        std::uint32_t hidden_size, std::uint32_t inter_size,
+                                        float limit, hipStream_t stream) {
+    if (batch.group_count == 0u) return Status::make_ok();
+    std::uint32_t max_t = 0u;
+    for (std::uint32_t i = 0u; i < batch.group_count; ++i) {
+        if (batch.groups[i].tok_cnt > max_t) max_t = batch.groups[i].tok_cnt;
+    }
+    if (max_t == 0u) return Status::make_ok();
+    const dim3 grid_gu((inter_size + 31u) / 32u, batch.group_count);
+    const dim3 grid_w2((hidden_size + 31u) / 32u, batch.group_count);
+    auto run_t = [&](auto tag) -> Status {
+        constexpr std::uint32_t MaxT = decltype(tag)::value;
+        mxfp4_gate_up_swiglu_q85_grouped_t_kernel<MaxT><<<grid_gu, 256u, 0, stream>>>(
+            x_q85, x_scale, x_neg_ma12, batch, mid_q85, mid_scale, mid_neg_ma12,
+            inter_size, hidden_size, limit);
+        Status st = hip_check(hipGetLastError(), "mxfp4_gate_up_swiglu_q85_grouped_t_kernel",
+                              __FILE__, __LINE__);
+        if (!st.ok()) return st;
+        mxfp4_w2_q85_grouped_t_kernel<MaxT><<<grid_w2, 256u, 0, stream>>>(
+            mid_q85, mid_scale, mid_neg_ma12, batch, tmp_route_out,
+            hidden_size, inter_size);
+        return hip_check(hipGetLastError(), "mxfp4_w2_q85_grouped_t_kernel",
+                         __FILE__, __LINE__);
+    };
+    if (max_t == 1u) return run_t(std::integral_constant<std::uint32_t, 1u>{});
+    if (max_t == 2u) return run_t(std::integral_constant<std::uint32_t, 2u>{});
+    if (max_t <= 4u) return run_t(std::integral_constant<std::uint32_t, 4u>{});
+    return run_t(std::integral_constant<std::uint32_t, 8u>{});
+}
+
+Status launch_reduce_route_outs_ordered(const GpuRouteReduceOrder& order,
+                                        const float* tmp_route_out,
+                                        float* out_f32_accum,
+                                        std::uint32_t hidden_size, hipStream_t stream) {
+    if (order.count == 0u || hidden_size == 0u) return Status::make_ok();
+    const std::uint32_t blocks = (hidden_size + 255u) / 256u;
+    reduce_route_outs_ordered_kernel<<<blocks, 256u, 0, stream>>>(
+        order, tmp_route_out, out_f32_accum, hidden_size);
+    return hip_check(hipGetLastError(), "reduce_route_outs_ordered_kernel", __FILE__, __LINE__);
+}
+
 Status launch_mxfp4_single_expert_wmma(
     const DevMxfp4Matrix& w1, const DevMxfp4Matrix& w2, const DevMxfp4Matrix& w3,
     const std::uint8_t* x_fp8, const std::uint8_t* x_scale,

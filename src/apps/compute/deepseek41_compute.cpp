@@ -93,9 +93,9 @@ void print_usage(FILE* fp) {
         "  --dspark-adaptive 0|1 (default 0)\n"
         "  --gpu-argmax 0|1|2 (default 0)\n"
         "  --gpu-moe-small-mode 0|1|2 (default 0)\n"
-        "  --gpu-moe-highprec 0|1|2|3 (default 0)\n"
+        "  --gpu-moe-highprec 0|1|2|3|4|5 (default 0)\n"
         "  --verify-async-d2h 0|1 (default 0)\n"
-        "  --peer-sync-mode 0|1|2 (default 0)\n"
+        "  --peer-sync-mode 0|1|2|3 (default 0)\n"
         "  --lm-head-int8 0|1 (default 1)\n"
         "  --embed-on-host 0|1 (default 1)\n"
         "  --stream-prefill 0|1 (default 1)\n"
@@ -768,7 +768,7 @@ int run_compute(int argc, char** argv) {
         } else if (arg == "--gpu-moe-highprec") {
             std::string_view v;
             if (!need_val(v) || !parse_u32(v, exec_opt.gpu_moe_highprec) ||
-                exec_opt.gpu_moe_highprec > 3u) {
+                exec_opt.gpu_moe_highprec > 5u) {
                 return 2;
             }
         } else if (arg == "--verify-async-d2h") {
@@ -779,7 +779,7 @@ int run_compute(int argc, char** argv) {
         } else if (arg == "--peer-sync-mode") {
             std::string_view v;
             if (!need_val(v) || !parse_u32(v, exec_opt.peer_sync_mode) ||
-                exec_opt.peer_sync_mode > 2u) {
+                exec_opt.peer_sync_mode > 3u) {
                 return 2;
             }
         } else if (arg == "--lm-head-int8") {
@@ -1241,7 +1241,8 @@ int run_compute(int argc, char** argv) {
                 std::fprintf(stderr,
                              "deepseek41 sync_diag: router=%.1f(busy=%llu) xd2h=%.1f(busy=%llu) "
                              "peer=%.1f(busy=%llu) host_merge=%.1f h2d_merge=%.1f "
-                             "verify_id=%.1f(busy=%llu)\n",
+                             "verify_id=%.1f(busy=%llu) peer_pre=%llu peer_ev=%llu peer_pipe=%llu "
+                             "hp_calls=seq:%llu,grp:%llu,q85:%llu\n",
                              stats.wait_router_ms,
                              static_cast<unsigned long long>(stats.wait_router_busy),
                              stats.wait_xd2h_ms,
@@ -1250,7 +1251,13 @@ int run_compute(int argc, char** argv) {
                              static_cast<unsigned long long>(stats.wait_peer_busy),
                              stats.host_merge_ms, stats.h2d_merge_ms,
                              stats.wait_verify_id_ms,
-                             static_cast<unsigned long long>(stats.wait_verify_id_busy));
+                             static_cast<unsigned long long>(stats.wait_verify_id_busy),
+                             static_cast<unsigned long long>(stats.peer_prelaunch_calls),
+                             static_cast<unsigned long long>(stats.peer_done_ev_records),
+                             static_cast<unsigned long long>(stats.peer_pipeline_merges),
+                             static_cast<unsigned long long>(stats.hp_seq_calls),
+                             static_cast<unsigned long long>(stats.hp_grp_calls),
+                             static_cast<unsigned long long>(stats.hp_q85_calls));
                 std::fprintf(stderr, "deepseek41 verify_widths:");
                 for (std::uint32_t w = 1u; w <= 8u; ++w) {
                     if (stats.verify_w_rounds[w] > 0u) {

@@ -291,6 +291,13 @@ Status launch_mxfp4_experts_grouped_small(const GpuExpertGroupBatch& batch,
                                           std::uint32_t hidden_size, std::uint32_t inter_size,
                                           float limit, hipStream_t stream);
 
+struct GpuRouteReduceOrder {
+    static constexpr std::uint32_t kMaxRoutes = 64u;
+    std::uint32_t count = 0;
+    std::uint16_t tok[kMaxRoutes]{};
+    std::uint16_t slot[kMaxRoutes]{};
+};
+
 Status launch_mxfp4_expert_highprec_route(const DevMxfp4Matrix& w1, const DevMxfp4Matrix& w2,
                                           const DevMxfp4Matrix& w3,
                                           const std::uint16_t* x_bf16_row,
@@ -301,6 +308,32 @@ Status launch_mxfp4_expert_highprec_route(const DevMxfp4Matrix& w1, const DevMxf
                                           std::uint32_t hidden_size, std::uint32_t inter_size,
                                           float limit, float route_weight,
                                           std::uint32_t mode, hipStream_t stream);
+
+Status launch_mxfp4_experts_highprec_grouped(const GpuExpertGroupBatch& batch,
+                                             const std::uint16_t* x_bf16,
+                                             float* mid_f32, float* tmp_route_out,
+                                             std::uint32_t hidden_size, std::uint32_t inter_size,
+                                             float limit, hipStream_t stream);
+
+Status launch_act_quant_q85_32(const std::uint16_t* x_bf16, std::int8_t* q_out,
+                               float* scale_out, std::int32_t* neg_ma12_out,
+                               std::uint32_t rows, std::uint32_t dim, hipStream_t stream);
+
+Status launch_mxfp4_experts_q85_grouped(const GpuExpertGroupBatch& batch,
+                                        const std::int8_t* x_q85,
+                                        const float* x_scale,
+                                        const std::int32_t* x_neg_ma12,
+                                        std::int8_t* mid_q85,
+                                        float* mid_scale,
+                                        std::int32_t* mid_neg_ma12,
+                                        float* tmp_route_out,
+                                        std::uint32_t hidden_size, std::uint32_t inter_size,
+                                        float limit, hipStream_t stream);
+
+Status launch_reduce_route_outs_ordered(const GpuRouteReduceOrder& order,
+                                        const float* tmp_route_out,
+                                        float* out_f32_accum,
+                                        std::uint32_t hidden_size, hipStream_t stream);
 
 Status launch_mxfp4_single_expert_wmma(
     const DevMxfp4Matrix& w1, const DevMxfp4Matrix& w2, const DevMxfp4Matrix& w3,

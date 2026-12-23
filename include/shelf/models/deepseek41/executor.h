@@ -132,6 +132,12 @@ struct GenerationStats {
     double h2d_merge_ms = 0.0;
     double wait_verify_id_ms = 0.0;
     std::uint64_t wait_verify_id_busy = 0;
+    std::uint64_t peer_prelaunch_calls = 0;
+    std::uint64_t peer_done_ev_records = 0;
+    std::uint64_t peer_pipeline_merges = 0;
+    std::uint64_t hp_seq_calls = 0;
+    std::uint64_t hp_grp_calls = 0;
+    std::uint64_t hp_q85_calls = 0;
     double prof_verify_mhc_ms = 0.0;
     double prof_verify_attn_ms = 0.0;
     double prof_verify_router_ms = 0.0;
@@ -474,6 +480,12 @@ class Executor {
     double stat_h2d_merge_ms_ = 0.0;
     double stat_wait_verify_id_ms_ = 0.0;
     std::uint64_t stat_wait_verify_id_busy_ = 0;
+    std::uint64_t stat_peer_prelaunch_calls_ = 0;
+    std::uint64_t stat_peer_done_ev_records_ = 0;
+    std::uint64_t stat_peer_pipeline_merges_ = 0;
+    std::uint64_t stat_hp_seq_calls_ = 0;
+    std::uint64_t stat_hp_grp_calls_ = 0;
+    std::uint64_t stat_hp_q85_calls_ = 0;
     double prof_verify_mhc_ms_ = 0.0;
     double prof_verify_attn_ms_ = 0.0;
     double prof_verify_router_ms_ = 0.0;
