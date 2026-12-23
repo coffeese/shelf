@@ -148,6 +148,36 @@ class DeepSeek41ServerTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--dspark-expert-profile") + 1], "/tmp/ds_prof.json")
         self.assertEqual(argv[argv.index("--engram-scale-cache") + 1], "ram")
 
+    def test_priority11_12_flags_forwarded(self):
+        opts = server.parse_args([
+            "--model-dir", str(self.model_dir),
+            "--gpu-moe-small-mode", "2",
+            "--verify-async-d2h", "1",
+            "--peer-sync-mode", "2",
+        ])
+        opts.compute = "/bin/shelf-compute"
+        argv = server.build_compute_argv(opts)
+        self.assertEqual(argv[argv.index("--gpu-moe-small-mode") + 1], "2")
+        self.assertEqual(argv[argv.index("--verify-async-d2h") + 1], "1")
+        self.assertEqual(argv[argv.index("--peer-sync-mode") + 1], "2")
+
+    def test_priority11_12_flags_rejected_for_other_models(self):
+        import asyncio
+        with tempfile.TemporaryDirectory() as other_dir:
+            (Path(other_dir) / "config.json").write_text(
+                json.dumps({"model_type": "qwen3"}),
+                encoding="utf-8",
+            )
+            for args in (
+                ["--gpu-moe-small-mode", "1"],
+                ["--verify-async-d2h", "1"],
+                ["--peer-sync-mode", "1"],
+            ):
+                with self.subTest(args=args), self.assertRaises(SystemExit) as ctx:
+                    opts = server.parse_args(["--model-dir", other_dir] + args)
+                    asyncio.run(server._serve(opts))
+                self.assertIn("DeepSeek-V4.1", str(ctx.exception))
+
     def test_priority8_10_flags_rejected_for_other_models(self):
         import asyncio
         with tempfile.TemporaryDirectory() as other_dir:

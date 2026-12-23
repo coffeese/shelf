@@ -92,6 +92,10 @@ void print_usage(FILE* fp) {
         "  --dspark-head-trim 0|1 (default 0)\n"
         "  --dspark-adaptive 0|1 (default 0)\n"
         "  --gpu-argmax 0|1|2 (default 0)\n"
+        "  --gpu-moe-small-mode 0|1|2 (default 0)\n"
+        "  --gpu-moe-highprec 0|1|2|3 (default 0)\n"
+        "  --verify-async-d2h 0|1 (default 0)\n"
+        "  --peer-sync-mode 0|1|2 (default 0)\n"
         "  --lm-head-int8 0|1 (default 1)\n"
         "  --embed-on-host 0|1 (default 1)\n"
         "  --stream-prefill 0|1 (default 1)\n"
@@ -755,6 +759,29 @@ int run_compute(int argc, char** argv) {
             if (!need_val(v) || !parse_u32(v, exec_opt.gpu_argmax_mode) || exec_opt.gpu_argmax_mode > 2u) {
                 return 2;
             }
+        } else if (arg == "--gpu-moe-small-mode") {
+            std::string_view v;
+            if (!need_val(v) || !parse_u32(v, exec_opt.gpu_moe_small_mode) ||
+                exec_opt.gpu_moe_small_mode > 2u) {
+                return 2;
+            }
+        } else if (arg == "--gpu-moe-highprec") {
+            std::string_view v;
+            if (!need_val(v) || !parse_u32(v, exec_opt.gpu_moe_highprec) ||
+                exec_opt.gpu_moe_highprec > 3u) {
+                return 2;
+            }
+        } else if (arg == "--verify-async-d2h") {
+            std::string_view v;
+            std::uint32_t flag = 0u;
+            if (!need_val(v) || !parse_u32(v, flag) || flag > 1u) return 2;
+            exec_opt.verify_async_d2h = (flag != 0u);
+        } else if (arg == "--peer-sync-mode") {
+            std::string_view v;
+            if (!need_val(v) || !parse_u32(v, exec_opt.peer_sync_mode) ||
+                exec_opt.peer_sync_mode > 2u) {
+                return 2;
+            }
         } else if (arg == "--lm-head-int8") {
             std::string_view v;
             std::uint32_t flag = 0u;
@@ -1189,6 +1216,52 @@ int run_compute(int argc, char** argv) {
                                  static_cast<double>(es.rss_bytes) / (1024.0 * 1024.0),
                                  static_cast<double>(es.hwm_bytes) / (1024.0 * 1024.0));
                 }
+                std::fprintf(stderr,
+                             "deepseek41 verify_diag: mhc=%.1f attn=%.1f router=%.1f moe_cpu=%.1f "
+                             "moe_gpu_wait=%.1f head=%.1f | moe_calls=bat:%llu,grp:%llu,wmma:%llu "
+                             "uniq_avg=%.2f tok_hist=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+                             stats.prof_verify_mhc_ms, stats.prof_verify_attn_ms,
+                             stats.prof_verify_router_ms, stats.prof_verify_moe_cpu_ms,
+                             stats.prof_verify_moe_gpu_ms, stats.prof_verify_head_ms,
+                             static_cast<unsigned long long>(stats.moe_calls_batched),
+                             static_cast<unsigned long long>(stats.moe_calls_grouped),
+                             static_cast<unsigned long long>(stats.moe_calls_wmma),
+                             stats.moe_gpu_calls > 0u
+                                 ? (static_cast<double>(stats.moe_unique_experts_sum) /
+                                    static_cast<double>(stats.moe_gpu_calls))
+                                 : 0.0,
+                             static_cast<unsigned long long>(stats.moe_group_tok_hist[1]),
+                             static_cast<unsigned long long>(stats.moe_group_tok_hist[2]),
+                             static_cast<unsigned long long>(stats.moe_group_tok_hist[3]),
+                             static_cast<unsigned long long>(stats.moe_group_tok_hist[4]),
+                             static_cast<unsigned long long>(stats.moe_group_tok_hist[5]),
+                             static_cast<unsigned long long>(stats.moe_group_tok_hist[6]),
+                             static_cast<unsigned long long>(stats.moe_group_tok_hist[7]),
+                             static_cast<unsigned long long>(stats.moe_group_tok_hist[8]));
+                std::fprintf(stderr,
+                             "deepseek41 sync_diag: router=%.1f(busy=%llu) xd2h=%.1f(busy=%llu) "
+                             "peer=%.1f(busy=%llu) host_merge=%.1f h2d_merge=%.1f "
+                             "verify_id=%.1f(busy=%llu)\n",
+                             stats.wait_router_ms,
+                             static_cast<unsigned long long>(stats.wait_router_busy),
+                             stats.wait_xd2h_ms,
+                             static_cast<unsigned long long>(stats.wait_xd2h_busy),
+                             stats.wait_peer_ms,
+                             static_cast<unsigned long long>(stats.wait_peer_busy),
+                             stats.host_merge_ms, stats.h2d_merge_ms,
+                             stats.wait_verify_id_ms,
+                             static_cast<unsigned long long>(stats.wait_verify_id_busy));
+                std::fprintf(stderr, "deepseek41 verify_widths:");
+                for (std::uint32_t w = 1u; w <= 8u; ++w) {
+                    if (stats.verify_w_rounds[w] > 0u) {
+                        std::fprintf(stderr, " w%u(r=%llu,acc=%llu,com=%llu,ms=%.1f)", w,
+                                     static_cast<unsigned long long>(stats.verify_w_rounds[w]),
+                                     static_cast<unsigned long long>(stats.verify_w_accepted[w]),
+                                     static_cast<unsigned long long>(stats.verify_w_committed[w]),
+                                     stats.verify_w_ms[w]);
+                    }
+                }
+                std::fprintf(stderr, "\n");
             }
         }
     }

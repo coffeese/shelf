@@ -284,6 +284,24 @@ Status launch_mxfp4_experts_grouped(const GpuExpertGroupBatch& batch, const std:
                                     std::uint32_t hidden_size, std::uint32_t inter_size,
                                     float limit, hipStream_t stream);
 
+Status launch_mxfp4_experts_grouped_small(const GpuExpertGroupBatch& batch,
+                                          const std::uint8_t* x_fp8,
+                                          const std::uint8_t* x_scale, std::uint8_t* mid_fp8,
+                                          std::uint8_t* mid_scale, float* y_f32_accum,
+                                          std::uint32_t hidden_size, std::uint32_t inter_size,
+                                          float limit, hipStream_t stream);
+
+Status launch_mxfp4_expert_highprec_route(const DevMxfp4Matrix& w1, const DevMxfp4Matrix& w2,
+                                          const DevMxfp4Matrix& w3,
+                                          const std::uint16_t* x_bf16_row,
+                                          const std::uint8_t* x_fp8_row,
+                                          const std::uint8_t* x_scale_row,
+                                          float* mid_f32, std::uint8_t* mid_fp8,
+                                          std::uint8_t* mid_scale, float* y_f32_accum_row,
+                                          std::uint32_t hidden_size, std::uint32_t inter_size,
+                                          float limit, float route_weight,
+                                          std::uint32_t mode, hipStream_t stream);
+
 Status launch_mxfp4_single_expert_wmma(
     const DevMxfp4Matrix& w1, const DevMxfp4Matrix& w2, const DevMxfp4Matrix& w3,
     const std::uint8_t* x_fp8, const std::uint8_t* x_scale,

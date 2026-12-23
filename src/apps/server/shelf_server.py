@@ -364,6 +364,12 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--dspark-adaptive", str(opts.dspark_adaptive)]
         if getattr(opts, "gpu_argmax", None) is not None:
             argv += ["--gpu-argmax", str(opts.gpu_argmax)]
+        if getattr(opts, "gpu_moe_small_mode", None) is not None:
+            argv += ["--gpu-moe-small-mode", str(opts.gpu_moe_small_mode)]
+        if getattr(opts, "verify_async_d2h", None) is not None:
+            argv += ["--verify-async-d2h", str(opts.verify_async_d2h)]
+        if getattr(opts, "peer_sync_mode", None) is not None:
+            argv += ["--peer-sync-mode", str(opts.peer_sync_mode)]
         if getattr(opts, "engram_scale_cache", None) is not None:
             argv += ["--engram-scale-cache", opts.engram_scale_cache]
         if getattr(opts, "embed_on_host", None) is not None:
@@ -1457,6 +1463,12 @@ def build_server_parser(basic_only: bool = False):
                         help="DeepSeek-V4.1 DSpark Greedy 適応提案長制御（既定 0）")
     parser.add_argument("--gpu-argmax", type=int, choices=(0, 1, 2), default=None,
                         help="DeepSeek-V4.1 Greedy GPU Argmax モード（既定 0）")
+    parser.add_argument("--gpu-moe-small-mode", type=int, choices=(0, 1, 2), default=None,
+                        help="DeepSeek-V4.1 小バッチ GPU MoE grouped 特殊化モード（既定 0）")
+    parser.add_argument("--verify-async-d2h", type=int, choices=(0, 1), default=None,
+                        help="DeepSeek-V4.1 Verify 入力の非同期 D2H（既定 0）")
+    parser.add_argument("--peer-sync-mode", type=int, choices=(0, 1, 2), default=None,
+                        help="DeepSeek-V4.1 Decode/Verify ピア同期モード（既定 0）")
     parser.add_argument("--engram-scale-cache", choices=("off", "ram"), default=None,
                         help="DeepSeek-V4.1 Engram Scale RAM 先読みモード（既定 off）")
     return parser
@@ -1493,6 +1505,9 @@ def parse_args(argv=None):
                 or opts.dspark_gpu_experts is not None or opts.cpu_threads is not None
                 or opts.dspark_expert_profile or opts.dspark_head_trim is not None
                 or opts.dspark_adaptive is not None or opts.gpu_argmax is not None
+                or opts.gpu_moe_small_mode is not None
+                or opts.verify_async_d2h is not None
+                or opts.peer_sync_mode is not None
                 or opts.engram_scale_cache is not None
                 or opts.embed_on_host is not None or opts.stream_prefill is not None)
     )
@@ -1813,6 +1828,9 @@ async def _serve(opts) -> int:
             opts.dspark_gpu_experts is not None or opts.cpu_threads is not None or
             opts.dspark_expert_profile or opts.dspark_head_trim is not None or
             opts.dspark_adaptive is not None or opts.gpu_argmax is not None or
+            opts.gpu_moe_small_mode is not None or
+            opts.verify_async_d2h is not None or
+            opts.peer_sync_mode is not None or
             opts.engram_scale_cache is not None or
             opts.embed_on_host is not None or opts.stream_prefill is not None):
         raise SystemExit("DeepSeek-V4.1 以外では DeepSeek-V4.1 専用オプションを指定できません")
