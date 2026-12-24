@@ -106,6 +106,9 @@ void print_usage(FILE* fp) {
         "  --prefix-cache-mode 0|1 (default 0)\n"
         "  --sparse-opt 0|1 (default 0)\n"
         "  --sampling-opt 0|1 (default 0)\n"
+        "  --index-small-opt 0|1 (default 0)\n"
+        "  --attn-kv-share 0|1 (default 0)\n"
+        "  --expert-cache-policy legacy|phase|cost (default legacy)\n"
         "  --prefix-cache-checkpoints N|auto (default auto)\n"
         "  --ngram / --no-ngram (default on)\n"
         "  --ngram-drafts N (default 7)\n"
@@ -609,6 +612,26 @@ int run_serve_stdio(Executor& exec, const Checkpoint& ckpt, bool prefix_cache_au
                     {"rejects", out.stats.sampling_rejects},
                 };
             }
+            if (out.stats.cache_stats.promotes_req > 0u || out.stats.cache_stats.promotes_done > 0u ||
+                out.stats.cache_stats.promotes_fail > 0u) {
+                const auto& cs = out.stats.cache_stats;
+                done_ev["cache_stats"] = {
+                    {"policy", exec.expert_cache_policy() == ExpertCachePolicy::Cost ? "cost"
+                               : exec.expert_cache_policy() == ExpertCachePolicy::Phase ? "phase"
+                                                                                        : "legacy"},
+                    {"promotes_req", cs.promotes_req},
+                    {"promotes_done", cs.promotes_done},
+                    {"promotes_fail", cs.promotes_fail},
+                    {"promotes_used", cs.promotes_used},
+                    {"unused_evictions", cs.unused_evictions},
+                    {"re_promotions", cs.re_promotions},
+                    {"xfer_bytes", cs.xfer_bytes},
+                    {"xfer_ms", cs.xfer_ms},
+                    {"dist_to_use_sum", cs.dist_to_use_sum},
+                    {"dist_to_use_cnt", cs.dist_to_use_cnt},
+                    {"dev_routes", out.stats.gpu_dev_routes},
+                };
+            }
             emit_json(done_ev);
         } catch (const Json::exception& e) {
             emit_error(req_id, "invalid_argument", e.what());
@@ -892,6 +915,30 @@ int run_compute(int argc, char** argv) {
             std::string_view v;
             if (!need_val(v) || !parse_u32(v, exec_opt.sampling_opt) ||
                 exec_opt.sampling_opt > 1u) {
+                return 2;
+            }
+        } else if (arg == "--index-small-opt") {
+            std::string_view v;
+            if (!need_val(v) || !parse_u32(v, exec_opt.index_small_opt) ||
+                exec_opt.index_small_opt > 1u) {
+                return 2;
+            }
+        } else if (arg == "--attn-kv-share") {
+            std::string_view v;
+            if (!need_val(v) || !parse_u32(v, exec_opt.attn_kv_share) ||
+                exec_opt.attn_kv_share > 1u) {
+                return 2;
+            }
+        } else if (arg == "--expert-cache-policy") {
+            std::string_view v;
+            if (!need_val(v)) return 2;
+            if (v == "legacy") {
+                exec_opt.expert_cache_policy = ExpertCachePolicy::Legacy;
+            } else if (v == "phase") {
+                exec_opt.expert_cache_policy = ExpertCachePolicy::Phase;
+            } else if (v == "cost") {
+                exec_opt.expert_cache_policy = ExpertCachePolicy::Cost;
+            } else {
                 return 2;
             }
         } else if (arg == "--prefix-cache-checkpoints") {

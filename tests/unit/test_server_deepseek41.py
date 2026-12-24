@@ -157,6 +157,9 @@ class DeepSeek41ServerTest(unittest.TestCase):
             "--prefix-cache-mode", "1",
             "--sparse-opt", "1",
             "--sampling-opt", "1",
+            "--index-small-opt", "1",
+            "--attn-kv-share", "1",
+            "--expert-cache-policy", "cost",
             "--verify-async-d2h", "1",
             "--peer-sync-mode", "3",
         ])
@@ -168,6 +171,9 @@ class DeepSeek41ServerTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--prefix-cache-mode") + 1], "1")
         self.assertEqual(argv[argv.index("--sparse-opt") + 1], "1")
         self.assertEqual(argv[argv.index("--sampling-opt") + 1], "1")
+        self.assertEqual(argv[argv.index("--index-small-opt") + 1], "1")
+        self.assertEqual(argv[argv.index("--attn-kv-share") + 1], "1")
+        self.assertEqual(argv[argv.index("--expert-cache-policy") + 1], "cost")
         self.assertEqual(argv[argv.index("--verify-async-d2h") + 1], "1")
         self.assertEqual(argv[argv.index("--peer-sync-mode") + 1], "3")
 
@@ -185,6 +191,9 @@ class DeepSeek41ServerTest(unittest.TestCase):
                 ["--prefix-cache-mode", "1"],
                 ["--sparse-opt", "1"],
                 ["--sampling-opt", "1"],
+                ["--index-small-opt", "1"],
+                ["--attn-kv-share", "1"],
+                ["--expert-cache-policy", "phase"],
                 ["--verify-async-d2h", "1"],
                 ["--peer-sync-mode", "1"],
             ):

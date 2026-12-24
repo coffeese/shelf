@@ -2972,6 +2972,115 @@ __global__ __launch_bounds__(256) void index_score_wmma_shared_k_kernel(
     }
 }
 
+template <bool KIsFp4>
+__global__ __launch_bounds__(256) void index_score_small_wmma_1t_kernel(
+    const std::uint16_t* __restrict__ q,
+    const void* __restrict__ k_cache,
+    std::uint32_t k_row_bytes,
+    const std::uint16_t* __restrict__ weights,
+    const std::uint32_t* __restrict__ cand_bits,
+    std::uint32_t cand_block_size,
+    float* __restrict__ scores_out,
+    std::uint32_t start_pos,
+    std::uint32_t ratio,
+    std::uint32_t comp_len,
+    std::uint32_t index_heads,
+    std::uint32_t index_head_dim,
+    const std::uint32_t* __restrict__ d_pos) {
+    if (d_pos != nullptr) {
+        start_pos = *d_pos;
+        comp_len = (start_pos + 1u) / ratio;
+    }
+    if (comp_len == 0u) return;
+
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t hf = lane >> 4;
+    const std::uint32_t k_lane = lane & 15u;
+    const std::uint32_t wave_in_blk =
+        static_cast<std::uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x >> 5)));
+    const std::uint32_t wave_id = blockIdx.x * (blockDim.x >> 5) + wave_in_blk;
+    const std::uint32_t wave_stride = gridDim.x * (blockDim.x >> 5);
+    const std::uint32_t visible = (start_pos + 1u) / ratio;
+    const std::uint32_t n_tiles = (comp_len + 15u) >> 4;
+    if (wave_id >= n_tiles) return;
+
+    const float w_scale = rsqrtf(static_cast<float>(index_head_dim)) *
+                          rsqrtf(static_cast<float>(index_heads));
+    uint4 qf[2][8];
+    float wh[2][8];
+    #pragma unroll
+    for (std::uint32_t t = 0u; t < 2u; ++t) {
+        const std::uint32_t h = t * 16u + k_lane;
+        const std::uint16_t* const qp = q + static_cast<std::size_t>(h) * 128u + hf * 64u;
+        #pragma unroll
+        for (std::uint32_t i = 0u; i < 8u; ++i) {
+            qf[t][i] = *reinterpret_cast<const uint4*>(qp + i * 8u);
+        }
+        #pragma unroll
+        for (std::uint32_t e = 0u; e < 8u; ++e) {
+            wh[t][e] = bf16_to_f32(weights[t * 16u + hf * 8u + e]) * w_scale;
+        }
+    }
+
+    for (std::uint32_t ti = wave_id; ti < n_tiles; ti += wave_stride) {
+        const std::uint32_t j0 = ti << 4;
+        const std::uint32_t jend = (j0 + 16u < comp_len) ? (j0 + 16u) : comp_len;
+        if (j0 >= visible) {
+            if (lane < (jend - j0)) scores_out[j0 + lane] = -INFINITY;
+            continue;
+        }
+        const std::uint32_t j = j0 + k_lane;
+        bool valid = (j < jend) && (j < visible);
+        if (valid && cand_bits != nullptr) {
+            const std::uint32_t blk = j / cand_block_size;
+            if (((cand_bits[blk >> 5] >> (blk & 31u)) & 1u) == 0u) valid = false;
+        }
+        if (__builtin_amdgcn_ballot_w32(valid) == 0u) {
+            if (hf == 0u && j < jend) scores_out[j] = -INFINITY;
+            continue;
+        }
+        uint4 kb[8];
+        if (!valid) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) kb[i] = make_uint4(0u, 0u, 0u, 0u);
+        } else if constexpr (KIsFp4) {
+            const std::uint8_t* const k_row =
+                static_cast<const std::uint8_t*>(k_cache) + static_cast<std::size_t>(j) * k_row_bytes;
+            const std::uint32_t* const kp32 = reinterpret_cast<const std::uint32_t*>(k_row + hf * 32u);
+            const float sc0 = decode_e8m0(k_row[64u + hf * 2u]);
+            const float sc1 = decode_e8m0(k_row[64u + hf * 2u + 1u]);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                kb[i] = fp4x8_to_bf16_u4(kp32[i], (i < 4) ? sc0 : sc1);
+            }
+        } else {
+            const std::uint16_t* const k_row =
+                static_cast<const std::uint16_t*>(k_cache) + static_cast<std::size_t>(j) * 128u + hf * 64u;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                kb[i] = *reinterpret_cast<const uint4*>(k_row + i * 8u);
+            }
+        }
+        float8_t d0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float8_t d1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            d0 = wmma_bf16(qf[0][i], kb[i], d0);
+            d1 = wmma_bf16(qf[1][i], kb[i], d1);
+        }
+        float acc = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            if (d0[e] > 0.0f) acc = __builtin_fmaf(d0[e], wh[0][e], acc);
+            if (d1[e] > 0.0f) acc = __builtin_fmaf(d1[e], wh[1][e], acc);
+        }
+        acc += __shfl_xor(acc, 16, 32);
+        if (hf == 0u && j < jend) {
+            scores_out[j] = valid ? acc : -INFINITY;
+        }
+    }
+}
+
 constexpr std::uint32_t kSelThreads = 1024u;
 constexpr std::uint32_t kSelCache = 8192u;
 
@@ -4100,6 +4209,599 @@ __global__ void sparse_attn_v41_kernel(const std::uint16_t* q, const std::uint8_
     std::uint16_t* o_row = o_out + (static_cast<std::size_t>(t) * n_heads + h) * head_dim;
     if (d0 < head_dim) o_row[d0] = f32_to_bf16_rne(acc0 * inv_l);
     if (d1 < head_dim) o_row[d1] = f32_to_bf16_rne(acc1 * inv_l);
+}
+
+__device__ __forceinline__ void sa_kvshare_decode_win_fp8(const std::uint8_t* row,
+                                                          std::uint32_t lane,
+                                                          float (&u)[16], float& sc0,
+                                                          float& sc1) {
+    const auto* c_u2 = reinterpret_cast<const uint2*>(row);
+    const uint2 c0 = c_u2[lane];
+    const uint2 c1 = c_u2[32u + lane];
+    sc0 = decode_e8m0(row[512u + (lane >> 2)]);
+    sc1 = decode_e8m0(row[520u + (lane >> 2)]);
+    const float2_t a0 = __builtin_amdgcn_cvt_pk_f32_fp8(c0.x, 0);
+    const float2_t a1 = __builtin_amdgcn_cvt_pk_f32_fp8(c0.x, 1);
+    const float2_t a2 = __builtin_amdgcn_cvt_pk_f32_fp8(c0.y, 0);
+    const float2_t a3 = __builtin_amdgcn_cvt_pk_f32_fp8(c0.y, 1);
+    const float2_t b0 = __builtin_amdgcn_cvt_pk_f32_fp8(c1.x, 0);
+    const float2_t b1 = __builtin_amdgcn_cvt_pk_f32_fp8(c1.x, 1);
+    const float2_t b2 = __builtin_amdgcn_cvt_pk_f32_fp8(c1.y, 0);
+    const float2_t b3 = __builtin_amdgcn_cvt_pk_f32_fp8(c1.y, 1);
+    u[0] = a0[0]; u[1] = a0[1]; u[2] = a1[0]; u[3] = a1[1];
+    u[4] = a2[0]; u[5] = a2[1]; u[6] = a3[0]; u[7] = a3[1];
+    u[8] = b0[0]; u[9] = b0[1]; u[10] = b1[0]; u[11] = b1[1];
+    u[12] = b2[0]; u[13] = b2[1]; u[14] = b3[0]; u[15] = b3[1];
+}
+
+__device__ __forceinline__ void sa_kvshare_decode_comp_fp4(const std::uint8_t* row,
+                                                           std::uint32_t lane,
+                                                           float (&u)[16], float& sc0,
+                                                           float& sc1) {
+    const auto* c_u32 = reinterpret_cast<const std::uint32_t*>(row);
+    const std::uint32_t p0 = c_u32[lane];
+    const std::uint32_t p1 = c_u32[32u + lane];
+    sc0 = decode_e4m3(row[256u + (lane >> 1)]);
+    sc1 = decode_e4m3(row[272u + (lane >> 1)]);
+    const std::uint32_t e0 =
+        __builtin_amdgcn_perm(kE2m1MagT1, kE2m1MagT0, p0 & 0x07070707u) | ((p0 & 0x08080808u) << 4u);
+    const std::uint32_t oq0 = p0 >> 4u;
+    const std::uint32_t o0 =
+        __builtin_amdgcn_perm(kE2m1MagT1, kE2m1MagT0, oq0 & 0x07070707u) | ((oq0 & 0x08080808u) << 4u);
+    const std::uint32_t e1 =
+        __builtin_amdgcn_perm(kE2m1MagT1, kE2m1MagT0, p1 & 0x07070707u) | ((p1 & 0x08080808u) << 4u);
+    const std::uint32_t oq1 = p1 >> 4u;
+    const std::uint32_t o1 =
+        __builtin_amdgcn_perm(kE2m1MagT1, kE2m1MagT0, oq1 & 0x07070707u) | ((oq1 & 0x08080808u) << 4u);
+    const float2_t e0a = __builtin_amdgcn_cvt_pk_f32_fp8(e0, 0);
+    const float2_t e0b = __builtin_amdgcn_cvt_pk_f32_fp8(e0, 1);
+    const float2_t o0a = __builtin_amdgcn_cvt_pk_f32_fp8(o0, 0);
+    const float2_t o0b = __builtin_amdgcn_cvt_pk_f32_fp8(o0, 1);
+    const float2_t e1a = __builtin_amdgcn_cvt_pk_f32_fp8(e1, 0);
+    const float2_t e1b = __builtin_amdgcn_cvt_pk_f32_fp8(e1, 1);
+    const float2_t o1a = __builtin_amdgcn_cvt_pk_f32_fp8(o1, 0);
+    const float2_t o1b = __builtin_amdgcn_cvt_pk_f32_fp8(o1, 1);
+    u[0] = e0a[0]; u[1] = o0a[0]; u[2] = e0a[1]; u[3] = o0a[1];
+    u[4] = e0b[0]; u[5] = o0b[0]; u[6] = e0b[1]; u[7] = o0b[1];
+    u[8] = e1a[0]; u[9] = o1a[0]; u[10] = e1a[1]; u[11] = o1a[1];
+    u[12] = e1b[0]; u[13] = o1b[0]; u[14] = e1b[1]; u[15] = o1b[1];
+}
+
+__device__ __forceinline__ void sa_kvshare_load_qr(const std::uint16_t* q, std::uint32_t t,
+                                                   std::uint32_t h, std::uint32_t n_heads,
+                                                   std::uint32_t lane, float (&qr)[16]) {
+    const auto* q_u4 = reinterpret_cast<const uint4*>(
+        q + (static_cast<std::size_t>(t) * n_heads + h) * 512u);
+    const uint4 qv0 = q_u4[lane];
+    const uint4 qv1 = q_u4[32u + lane];
+    qr[0] = bf16_to_f32(static_cast<std::uint16_t>(qv0.x & 0xFFFFu));
+    qr[1] = bf16_to_f32(static_cast<std::uint16_t>(qv0.x >> 16));
+    qr[2] = bf16_to_f32(static_cast<std::uint16_t>(qv0.y & 0xFFFFu));
+    qr[3] = bf16_to_f32(static_cast<std::uint16_t>(qv0.y >> 16));
+    qr[4] = bf16_to_f32(static_cast<std::uint16_t>(qv0.z & 0xFFFFu));
+    qr[5] = bf16_to_f32(static_cast<std::uint16_t>(qv0.z >> 16));
+    qr[6] = bf16_to_f32(static_cast<std::uint16_t>(qv0.w & 0xFFFFu));
+    qr[7] = bf16_to_f32(static_cast<std::uint16_t>(qv0.w >> 16));
+    qr[8] = bf16_to_f32(static_cast<std::uint16_t>(qv1.x & 0xFFFFu));
+    qr[9] = bf16_to_f32(static_cast<std::uint16_t>(qv1.x >> 16));
+    qr[10] = bf16_to_f32(static_cast<std::uint16_t>(qv1.y & 0xFFFFu));
+    qr[11] = bf16_to_f32(static_cast<std::uint16_t>(qv1.y >> 16));
+    qr[12] = bf16_to_f32(static_cast<std::uint16_t>(qv1.z & 0xFFFFu));
+    qr[13] = bf16_to_f32(static_cast<std::uint16_t>(qv1.z >> 16));
+    qr[14] = bf16_to_f32(static_cast<std::uint16_t>(qv1.w & 0xFFFFu));
+    qr[15] = bf16_to_f32(static_cast<std::uint16_t>(qv1.w >> 16));
+}
+
+__device__ __forceinline__ const std::uint8_t* sa_kvshare_win_ptr(
+    const std::uint8_t* win_kv, std::uint32_t win_row_bytes,
+    const std::uint8_t* cur_kv, bool bidir_cur, bool prefill_direct_win,
+    std::uint32_t tokens, std::uint32_t start_pos, std::uint32_t window_size,
+    std::uint32_t win_buf_len, std::uint32_t t, std::uint32_t idx, std::uint32_t n_past) {
+    if (cur_kv != nullptr) {
+        if (bidir_cur) {
+            if (idx < n_past) {
+                return win_kv + static_cast<std::size_t>(idx) * win_row_bytes;
+            }
+            if (idx - n_past < tokens) {
+                return cur_kv + static_cast<std::size_t>(idx - n_past) * win_row_bytes;
+            }
+            return nullptr;
+        }
+        const std::uint32_t abs_pos = start_pos + t;
+        const std::uint32_t w_lo = (abs_pos + 1u > window_size) ? (abs_pos + 1u - window_size) : 0u;
+        const std::uint32_t p = w_lo + idx;
+        if (p < start_pos) {
+            return win_kv + static_cast<std::size_t>(p % window_size) * win_row_bytes;
+        }
+        return cur_kv + static_cast<std::size_t>(p - start_pos) * win_row_bytes;
+    }
+    if (prefill_direct_win) {
+        const std::uint32_t w_lo = (t + 1u > window_size) ? (t + 1u - window_size) : 0u;
+        return win_kv + static_cast<std::size_t>(w_lo + idx) * win_row_bytes;
+    }
+    const std::uint32_t abs_pos = start_pos + t;
+    const std::uint32_t oldest = (abs_pos + 1u < window_size) ? 0u : ((abs_pos + 1u) % window_size);
+    const std::uint32_t slot = (oldest + idx) % window_size;
+    if (slot < win_buf_len) {
+        return win_kv + static_cast<std::size_t>(slot) * win_row_bytes;
+    }
+    return nullptr;
+}
+
+template <int G>
+__device__ __forceinline__ void sa_kvshare_consume_tile(
+    const float4 (&lds_u)[G][4][32], const float (&lds_sc0)[G][32],
+    const float (&lds_sc1)[G][32], const std::uint8_t (&lds_valid)[G],
+    int nr, std::uint32_t lane, const float (&qr)[16], float scale,
+    float (&acc)[16], float& m_max, float& l_sum) {
+    float s[G];
+    float tmax = m_max;
+    const bool fast_all = (nr == G) && (lds_valid[0] != 0u) && (lds_valid[1] != 0u) &&
+                          (lds_valid[2] != 0u) && (lds_valid[3] != 0u);
+    if (fast_all) {
+        #pragma unroll
+        for (int r = 0; r < G; ++r) {
+            const float4 u0 = lds_u[r][0][lane];
+            const float4 u1 = lds_u[r][1][lane];
+            const float4 u2 = lds_u[r][2][lane];
+            const float4 u3 = lds_u[r][3][lane];
+            const float sc0 = lds_sc0[r][lane];
+            const float sc1 = lds_sc1[r][lane];
+            const float d0 = qr[0] * u0.x + qr[1] * u0.y + qr[2] * u0.z + qr[3] * u0.w +
+                             qr[4] * u1.x + qr[5] * u1.y + qr[6] * u1.z + qr[7] * u1.w;
+            const float d1 = qr[8] * u2.x + qr[9] * u2.y + qr[10] * u2.z + qr[11] * u2.w +
+                             qr[12] * u3.x + qr[13] * u3.y + qr[14] * u3.z + qr[15] * u3.w;
+            s[r] = __shfl(wave_sum(__builtin_fmaf(d0, sc0, d1 * sc1)), 0, 32) * scale;
+            tmax = fmaxf(tmax, s[r]);
+        }
+        const float alpha = exp2f(m_max - tmax);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) acc[i] *= alpha;
+        l_sum *= alpha;
+        #pragma unroll
+        for (int r = 0; r < G; ++r) {
+            const float p = exp2f(s[r] - tmax);
+            const float p0 = p * lds_sc0[r][lane];
+            const float p1 = p * lds_sc1[r][lane];
+            const float4 u0 = lds_u[r][0][lane];
+            const float4 u1 = lds_u[r][1][lane];
+            const float4 u2 = lds_u[r][2][lane];
+            const float4 u3 = lds_u[r][3][lane];
+            acc[0] = __builtin_fmaf(p0, u0.x, acc[0]);
+            acc[1] = __builtin_fmaf(p0, u0.y, acc[1]);
+            acc[2] = __builtin_fmaf(p0, u0.z, acc[2]);
+            acc[3] = __builtin_fmaf(p0, u0.w, acc[3]);
+            acc[4] = __builtin_fmaf(p0, u1.x, acc[4]);
+            acc[5] = __builtin_fmaf(p0, u1.y, acc[5]);
+            acc[6] = __builtin_fmaf(p0, u1.z, acc[6]);
+            acc[7] = __builtin_fmaf(p0, u1.w, acc[7]);
+            acc[8] = __builtin_fmaf(p1, u2.x, acc[8]);
+            acc[9] = __builtin_fmaf(p1, u2.y, acc[9]);
+            acc[10] = __builtin_fmaf(p1, u2.z, acc[10]);
+            acc[11] = __builtin_fmaf(p1, u2.w, acc[11]);
+            acc[12] = __builtin_fmaf(p1, u3.x, acc[12]);
+            acc[13] = __builtin_fmaf(p1, u3.y, acc[13]);
+            acc[14] = __builtin_fmaf(p1, u3.z, acc[14]);
+            acc[15] = __builtin_fmaf(p1, u3.w, acc[15]);
+            l_sum += p;
+        }
+        m_max = tmax;
+        return;
+    }
+    bool any_valid = false;
+    #pragma unroll
+    for (int r = 0; r < G; ++r) {
+        if (r < nr && lds_valid[r] != 0u) {
+            const float4 u0 = lds_u[r][0][lane];
+            const float4 u1 = lds_u[r][1][lane];
+            const float4 u2 = lds_u[r][2][lane];
+            const float4 u3 = lds_u[r][3][lane];
+            const float sc0 = lds_sc0[r][lane];
+            const float sc1 = lds_sc1[r][lane];
+            const float d0 = qr[0] * u0.x + qr[1] * u0.y + qr[2] * u0.z + qr[3] * u0.w +
+                             qr[4] * u1.x + qr[5] * u1.y + qr[6] * u1.z + qr[7] * u1.w;
+            const float d1 = qr[8] * u2.x + qr[9] * u2.y + qr[10] * u2.z + qr[11] * u2.w +
+                             qr[12] * u3.x + qr[13] * u3.y + qr[14] * u3.z + qr[15] * u3.w;
+            s[r] = __shfl(wave_sum(__builtin_fmaf(d0, sc0, d1 * sc1)), 0, 32) * scale;
+            tmax = fmaxf(tmax, s[r]);
+            any_valid = true;
+        }
+    }
+    if (!any_valid) return;
+    const float alpha = exp2f(m_max - tmax);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] *= alpha;
+    l_sum *= alpha;
+    #pragma unroll
+    for (int r = 0; r < G; ++r) {
+        if (r < nr && lds_valid[r] != 0u) {
+            const float p = exp2f(s[r] - tmax);
+            const float p0 = p * lds_sc0[r][lane];
+            const float p1 = p * lds_sc1[r][lane];
+            const float4 u0 = lds_u[r][0][lane];
+            const float4 u1 = lds_u[r][1][lane];
+            const float4 u2 = lds_u[r][2][lane];
+            const float4 u3 = lds_u[r][3][lane];
+            acc[0] = __builtin_fmaf(p0, u0.x, acc[0]);
+            acc[1] = __builtin_fmaf(p0, u0.y, acc[1]);
+            acc[2] = __builtin_fmaf(p0, u0.z, acc[2]);
+            acc[3] = __builtin_fmaf(p0, u0.w, acc[3]);
+            acc[4] = __builtin_fmaf(p0, u1.x, acc[4]);
+            acc[5] = __builtin_fmaf(p0, u1.y, acc[5]);
+            acc[6] = __builtin_fmaf(p0, u1.z, acc[6]);
+            acc[7] = __builtin_fmaf(p0, u1.w, acc[7]);
+            acc[8] = __builtin_fmaf(p1, u2.x, acc[8]);
+            acc[9] = __builtin_fmaf(p1, u2.y, acc[9]);
+            acc[10] = __builtin_fmaf(p1, u2.z, acc[10]);
+            acc[11] = __builtin_fmaf(p1, u2.w, acc[11]);
+            acc[12] = __builtin_fmaf(p1, u3.x, acc[12]);
+            acc[13] = __builtin_fmaf(p1, u3.y, acc[13]);
+            acc[14] = __builtin_fmaf(p1, u3.z, acc[14]);
+            acc[15] = __builtin_fmaf(p1, u3.w, acc[15]);
+            l_sum += p;
+        }
+    }
+    m_max = tmax;
+}
+
+template <int G>
+__global__ __launch_bounds__(G * 32)
+void sparse_attn_v41_kvshare_kernel(const std::uint16_t* __restrict__ q,
+                                    const std::uint8_t* __restrict__ win_kv,
+                                    std::uint32_t win_row_bytes,
+                                    const std::uint8_t* __restrict__ comp_kv,
+                                    std::uint32_t comp_row_bytes,
+                                    const float* __restrict__ attn_sink,
+                                    const std::int32_t* __restrict__ comp_topk_idxs,
+                                    std::uint16_t* __restrict__ o_out,
+                                    std::uint32_t tokens,
+                                    std::uint32_t start_pos,
+                                    std::uint32_t window_size,
+                                    std::uint32_t win_buf_len,
+                                    bool prefill_direct_win,
+                                    std::uint32_t comp_topk,
+                                    std::uint32_t comp_offset,
+                                    std::uint32_t n_heads,
+                                    const std::uint32_t* __restrict__ d_pos,
+                                    std::uint32_t comp_ratio,
+                                    const std::uint8_t* __restrict__ cur_kv,
+                                    bool bidir_cur) {
+    __shared__ float4 lds_u[G][4][32];
+    __shared__ float lds_sc0[G][32];
+    __shared__ float lds_sc1[G][32];
+    __shared__ std::uint8_t lds_valid[G];
+
+    if (d_pos != nullptr) {
+        start_pos = *d_pos;
+        if (comp_ratio > 0u) {
+            const std::uint32_t cl = (start_pos + 1u) / comp_ratio;
+            if (cl < comp_topk) comp_topk = cl;
+        }
+    }
+    const std::uint32_t wave = threadIdx.x >> 5;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t t = blockIdx.y;
+    const std::uint32_t h = blockIdx.x * G + wave;
+    if (t >= tokens || blockIdx.x * G >= n_heads) return;
+
+    const bool h_valid = (h < n_heads);
+    constexpr float kLog2e = 1.4426950408889634f;
+    const float scale = rsqrtf(512.0f) * kLog2e;
+    float qr[16] = {};
+    float acc[16] = {};
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    if (h_valid) {
+        sa_kvshare_load_qr(q, t, h, n_heads, lane, qr);
+        m_max = attn_sink[h] * kLog2e;
+        l_sum = 1.0f;
+    }
+
+    const std::uint32_t n_past = (start_pos < window_size) ? start_pos : window_size;
+    std::uint32_t n_win = 0u;
+    if (cur_kv != nullptr) {
+        if (bidir_cur) {
+            n_win = n_past + tokens;
+        } else {
+            const std::uint32_t abs_pos = start_pos + t;
+            const std::uint32_t w_lo = (abs_pos + 1u > window_size) ? (abs_pos + 1u - window_size) : 0u;
+            n_win = abs_pos - w_lo + 1u;
+        }
+    } else if (prefill_direct_win) {
+        const std::uint32_t w_lo = (t + 1u > window_size) ? (t + 1u - window_size) : 0u;
+        n_win = t - w_lo + 1u;
+    } else {
+        const std::uint32_t abs_pos = start_pos + t;
+        n_win = (abs_pos + 1u < window_size) ? (abs_pos + 1u) : window_size;
+    }
+
+    for (std::uint32_t i0 = 0u; i0 < n_win; i0 += G) {
+        const std::uint32_t idx = i0 + wave;
+        std::uint8_t valid = 0u;
+        if (idx < n_win) {
+            const std::uint8_t* ptr = sa_kvshare_win_ptr(
+                win_kv, win_row_bytes, cur_kv, bidir_cur, prefill_direct_win,
+                tokens, start_pos, window_size, win_buf_len, t, idx, n_past);
+            if (ptr != nullptr) {
+                float u[16], sc0, sc1;
+                sa_kvshare_decode_win_fp8(ptr, lane, u, sc0, sc1);
+                lds_u[wave][0][lane] = make_float4(u[0], u[1], u[2], u[3]);
+                lds_u[wave][1][lane] = make_float4(u[4], u[5], u[6], u[7]);
+                lds_u[wave][2][lane] = make_float4(u[8], u[9], u[10], u[11]);
+                lds_u[wave][3][lane] = make_float4(u[12], u[13], u[14], u[15]);
+                lds_sc0[wave][lane] = sc0;
+                lds_sc1[wave][lane] = sc1;
+                valid = 1u;
+            }
+        }
+        if (lane == 0u) lds_valid[wave] = valid;
+        __syncthreads();
+        const int nr = static_cast<int>((i0 + G <= n_win) ? G : (n_win - i0));
+        if (h_valid) {
+            sa_kvshare_consume_tile<G>(lds_u, lds_sc0, lds_sc1, lds_valid,
+                                       nr, lane, qr, scale, acc, m_max, l_sum);
+        }
+        __syncthreads();
+    }
+
+    if (comp_kv != nullptr && comp_topk_idxs != nullptr && comp_topk > 0u) {
+        const std::int32_t* idxs = comp_topk_idxs + static_cast<std::size_t>(t) * comp_topk;
+        for (std::uint32_t i0 = 0u; i0 < comp_topk; i0 += G) {
+            const std::uint32_t idx = i0 + wave;
+            std::uint8_t valid = 0u;
+            if (idx < comp_topk) {
+                const std::int32_t raw_idx = idxs[idx];
+                if (raw_idx >= static_cast<std::int32_t>(comp_offset)) {
+                    const std::uint32_t ci = static_cast<std::uint32_t>(raw_idx) - comp_offset;
+                    float u[16], sc0, sc1;
+                    sa_kvshare_decode_comp_fp4(comp_kv + static_cast<std::size_t>(ci) * comp_row_bytes,
+                                               lane, u, sc0, sc1);
+                    lds_u[wave][0][lane] = make_float4(u[0], u[1], u[2], u[3]);
+                    lds_u[wave][1][lane] = make_float4(u[4], u[5], u[6], u[7]);
+                    lds_u[wave][2][lane] = make_float4(u[8], u[9], u[10], u[11]);
+                    lds_u[wave][3][lane] = make_float4(u[12], u[13], u[14], u[15]);
+                    lds_sc0[wave][lane] = sc0;
+                    lds_sc1[wave][lane] = sc1;
+                    valid = 1u;
+                }
+            }
+            if (lane == 0u) lds_valid[wave] = valid;
+            __syncthreads();
+            const int nr = static_cast<int>((i0 + G <= comp_topk) ? G : (comp_topk - i0));
+            if (h_valid) {
+                sa_kvshare_consume_tile<G>(lds_u, lds_sc0, lds_sc1, lds_valid,
+                                           nr, lane, qr, scale, acc, m_max, l_sum);
+            }
+            __syncthreads();
+        }
+    }
+
+    if (!h_valid) return;
+    const float inv_l = 1.0f / l_sum;
+    auto* o_u4 = reinterpret_cast<uint4*>(
+        o_out + (static_cast<std::size_t>(t) * n_heads + h) * 512u);
+    uint4 o0{}, o1{};
+    o0.x = static_cast<std::uint32_t>(f32_to_bf16_rne(acc[0] * inv_l)) |
+           (static_cast<std::uint32_t>(f32_to_bf16_rne(acc[1] * inv_l)) << 16);
+    o0.y = static_cast<std::uint32_t>(f32_to_bf16_rne(acc[2] * inv_l)) |
+           (static_cast<std::uint32_t>(f32_to_bf16_rne(acc[3] * inv_l)) << 16);
+    o0.z = static_cast<std::uint32_t>(f32_to_bf16_rne(acc[4] * inv_l)) |
+           (static_cast<std::uint32_t>(f32_to_bf16_rne(acc[5] * inv_l)) << 16);
+    o0.w = static_cast<std::uint32_t>(f32_to_bf16_rne(acc[6] * inv_l)) |
+           (static_cast<std::uint32_t>(f32_to_bf16_rne(acc[7] * inv_l)) << 16);
+    o1.x = static_cast<std::uint32_t>(f32_to_bf16_rne(acc[8] * inv_l)) |
+           (static_cast<std::uint32_t>(f32_to_bf16_rne(acc[9] * inv_l)) << 16);
+    o1.y = static_cast<std::uint32_t>(f32_to_bf16_rne(acc[10] * inv_l)) |
+           (static_cast<std::uint32_t>(f32_to_bf16_rne(acc[11] * inv_l)) << 16);
+    o1.z = static_cast<std::uint32_t>(f32_to_bf16_rne(acc[12] * inv_l)) |
+           (static_cast<std::uint32_t>(f32_to_bf16_rne(acc[13] * inv_l)) << 16);
+    o1.w = static_cast<std::uint32_t>(f32_to_bf16_rne(acc[14] * inv_l)) |
+           (static_cast<std::uint32_t>(f32_to_bf16_rne(acc[15] * inv_l)) << 16);
+    o_u4[lane] = o0;
+    o_u4[32u + lane] = o1;
+}
+
+template <int G, int SPLITS>
+__global__ __launch_bounds__(G * 32)
+void sparse_attn_v41_kvshare_split_kernel(const std::uint16_t* __restrict__ q,
+                                          const std::uint8_t* __restrict__ win_kv,
+                                          std::uint32_t win_row_bytes,
+                                          const std::uint8_t* __restrict__ comp_kv,
+                                          std::uint32_t comp_row_bytes,
+                                          const std::int32_t* __restrict__ comp_topk_idxs,
+                                          float* __restrict__ p_out,
+                                          float* __restrict__ p_ml,
+                                          std::uint32_t tokens,
+                                          std::uint32_t start_pos,
+                                          std::uint32_t window_size,
+                                          std::uint32_t win_buf_len,
+                                          bool prefill_direct_win,
+                                          std::uint32_t comp_topk,
+                                          std::uint32_t comp_offset,
+                                          std::uint32_t n_heads,
+                                          const std::uint32_t* __restrict__ d_pos,
+                                          std::uint32_t comp_ratio,
+                                          const std::uint8_t* __restrict__ cur_kv,
+                                          bool bidir_cur) {
+    __shared__ float4 lds_u[G][4][32];
+    __shared__ float lds_sc0[G][32];
+    __shared__ float lds_sc1[G][32];
+    __shared__ std::uint8_t lds_valid[G];
+
+    if (d_pos != nullptr) {
+        start_pos = *d_pos;
+        if (comp_ratio > 0u) {
+            const std::uint32_t cl = (start_pos + 1u) / comp_ratio;
+            if (cl < comp_topk) comp_topk = cl;
+        }
+    }
+    const std::uint32_t wave = threadIdx.x >> 5;
+    const std::uint32_t lane = threadIdx.x & 31u;
+    const std::uint32_t t = blockIdx.y;
+    const std::uint32_t s_id = blockIdx.z;
+    const std::uint32_t h = blockIdx.x * G + wave;
+    if (t >= tokens || blockIdx.x * G >= n_heads) return;
+
+    const bool h_valid = (h < n_heads);
+    const std::uint32_t n_past = (start_pos < window_size) ? start_pos : window_size;
+    std::uint32_t n_win = 0u;
+    if (cur_kv != nullptr) {
+        if (bidir_cur) {
+            n_win = n_past + tokens;
+        } else {
+            const std::uint32_t abs_pos = start_pos + t;
+            const std::uint32_t w_lo = (abs_pos + 1u > window_size) ? (abs_pos + 1u - window_size) : 0u;
+            n_win = abs_pos - w_lo + 1u;
+        }
+    } else if (prefill_direct_win) {
+        const std::uint32_t w_lo = (t + 1u > window_size) ? (t + 1u - window_size) : 0u;
+        n_win = t - w_lo + 1u;
+    } else {
+        const std::uint32_t abs_pos = start_pos + t;
+        n_win = (abs_pos + 1u < window_size) ? (abs_pos + 1u) : window_size;
+    }
+    const bool has_comp = (comp_kv != nullptr && comp_topk_idxs != nullptr && comp_topk > 0u);
+    const std::uint32_t n_comp = has_comp ? comp_topk : 0u;
+    const std::uint32_t total = n_win + n_comp;
+    const std::uint32_t chunk = (total + SPLITS - 1u) / SPLITS;
+    const std::uint32_t lo = s_id * chunk;
+    const std::uint32_t hi = (lo + chunk < total) ? (lo + chunk) : total;
+
+    if (lo >= hi) {
+        if (h_valid && lane == 0u) {
+            const std::size_t slot = (static_cast<std::size_t>(t) * n_heads + h) * SPLITS + s_id;
+            p_ml[slot * 2u] = -1e30f;
+            p_ml[slot * 2u + 1u] = 0.0f;
+        }
+        return;
+    }
+
+    constexpr float kLog2e = 1.4426950408889634f;
+    const float scale = rsqrtf(512.0f) * kLog2e;
+    float qr[16] = {};
+    float acc[16] = {};
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+    if (h_valid) {
+        sa_kvshare_load_qr(q, t, h, n_heads, lane, qr);
+    }
+
+    const std::int32_t* idxs = has_comp ? (comp_topk_idxs + static_cast<std::size_t>(t) * comp_topk) : nullptr;
+    for (std::uint32_t i0 = lo; i0 < hi; i0 += G) {
+        const std::uint32_t idx = i0 + wave;
+        std::uint8_t valid = 0u;
+        if (idx < hi) {
+            if (idx < n_win) {
+                const std::uint8_t* ptr = sa_kvshare_win_ptr(
+                    win_kv, win_row_bytes, cur_kv, bidir_cur, prefill_direct_win,
+                    tokens, start_pos, window_size, win_buf_len, t, idx, n_past);
+                if (ptr != nullptr) {
+                    float u[16], sc0, sc1;
+                    sa_kvshare_decode_win_fp8(ptr, lane, u, sc0, sc1);
+                    lds_u[wave][0][lane] = make_float4(u[0], u[1], u[2], u[3]);
+                    lds_u[wave][1][lane] = make_float4(u[4], u[5], u[6], u[7]);
+                    lds_u[wave][2][lane] = make_float4(u[8], u[9], u[10], u[11]);
+                    lds_u[wave][3][lane] = make_float4(u[12], u[13], u[14], u[15]);
+                    lds_sc0[wave][lane] = sc0;
+                    lds_sc1[wave][lane] = sc1;
+                    valid = 1u;
+                }
+            } else if (idxs != nullptr) {
+                const std::int32_t raw_idx = idxs[idx - n_win];
+                if (raw_idx >= static_cast<std::int32_t>(comp_offset)) {
+                    const std::uint32_t ci = static_cast<std::uint32_t>(raw_idx) - comp_offset;
+                    float u[16], sc0, sc1;
+                    sa_kvshare_decode_comp_fp4(comp_kv + static_cast<std::size_t>(ci) * comp_row_bytes,
+                                               lane, u, sc0, sc1);
+                    lds_u[wave][0][lane] = make_float4(u[0], u[1], u[2], u[3]);
+                    lds_u[wave][1][lane] = make_float4(u[4], u[5], u[6], u[7]);
+                    lds_u[wave][2][lane] = make_float4(u[8], u[9], u[10], u[11]);
+                    lds_u[wave][3][lane] = make_float4(u[12], u[13], u[14], u[15]);
+                    lds_sc0[wave][lane] = sc0;
+                    lds_sc1[wave][lane] = sc1;
+                    valid = 1u;
+                }
+            }
+        }
+        if (lane == 0u) lds_valid[wave] = valid;
+        __syncthreads();
+        const int nr = static_cast<int>((i0 + G <= hi) ? G : (hi - i0));
+        if (h_valid) {
+            sa_kvshare_consume_tile<G>(lds_u, lds_sc0, lds_sc1, lds_valid,
+                                       nr, lane, qr, scale, acc, m_max, l_sum);
+        }
+        __syncthreads();
+    }
+
+    if (!h_valid) return;
+    const std::size_t slot = (static_cast<std::size_t>(t) * n_heads + h) * SPLITS + s_id;
+    float* dst = p_out + slot * 512u;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        reinterpret_cast<float4*>(dst)[i * 32u + lane] =
+            make_float4(acc[i * 4], acc[i * 4 + 1], acc[i * 4 + 2], acc[i * 4 + 3]);
+    }
+    if (lane == 0u) {
+        p_ml[slot * 2u] = m_max;
+        p_ml[slot * 2u + 1u] = l_sum;
+    }
+}
+
+template <int SPLITS>
+__global__ __launch_bounds__(128)
+void sparse_attn_v41_split_reduce_kernel(const float* __restrict__ p_out,
+                                         const float* __restrict__ p_ml,
+                                         const float* __restrict__ attn_sink,
+                                         std::uint16_t* __restrict__ o_out,
+                                         std::uint32_t n_heads) {
+    constexpr float kLog2e = 1.4426950408889634f;
+    const std::uint32_t h = blockIdx.x;
+    const std::uint32_t t = blockIdx.y;
+    const std::uint32_t d = threadIdx.x;
+    const std::size_t base = (static_cast<std::size_t>(t) * n_heads + h) * SPLITS;
+    const float sink_l2 = attn_sink[h] * kLog2e;
+    float m_max = sink_l2;
+    #pragma unroll
+    for (int s = 0; s < SPLITS; ++s) {
+        const float l_s = p_ml[(base + s) * 2u + 1u];
+        if (l_s > 0.0f) {
+            m_max = fmaxf(m_max, p_ml[(base + s) * 2u]);
+        }
+    }
+    float l_sum = exp2f(sink_l2 - m_max);
+    float w[SPLITS];
+    #pragma unroll
+    for (int s = 0; s < SPLITS; ++s) {
+        const float l_s = p_ml[(base + s) * 2u + 1u];
+        if (l_s > 0.0f) {
+            w[s] = exp2f(p_ml[(base + s) * 2u] - m_max);
+            l_sum += l_s * w[s];
+        } else {
+            w[s] = 0.0f;
+        }
+    }
+    const float inv_l = 1.0f / l_sum;
+    const std::uint32_t g_i = d & 31u;
+    const std::uint32_t q_i = d >> 5;
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < SPLITS; ++s) {
+        if (w[s] > 0.0f) {
+            const float4 pv = reinterpret_cast<const float4*>(p_out + (base + s) * 512u)[d];
+            v0 = __builtin_fmaf(pv.x, w[s], v0);
+            v1 = __builtin_fmaf(pv.y, w[s], v1);
+            v2 = __builtin_fmaf(pv.z, w[s], v2);
+            v3 = __builtin_fmaf(pv.w, w[s], v3);
+        }
+    }
+    std::uint16_t* dst = o_out + (static_cast<std::size_t>(t) * n_heads + h) * 512u;
+    const std::uint32_t off = (q_i < 2u ? (g_i * 8u + q_i * 4u) : (256u + g_i * 8u + (q_i - 2u) * 4u));
+    uint2 out_v{};
+    out_v.x = static_cast<std::uint32_t>(f32_to_bf16_rne(v0 * inv_l)) |
+              (static_cast<std::uint32_t>(f32_to_bf16_rne(v1 * inv_l)) << 16);
+    out_v.y = static_cast<std::uint32_t>(f32_to_bf16_rne(v2 * inv_l)) |
+              (static_cast<std::uint32_t>(f32_to_bf16_rne(v3 * inv_l)) << 16);
+    *reinterpret_cast<uint2*>(dst + off) = out_v;
 }
 
 extern __shared__ __align__(16) std::uint8_t sparse_attn_wmma_lds[];
@@ -6126,12 +6828,45 @@ Status launch_index_score(const std::uint16_t* q, const void* k_cache, bool k_is
                           std::uint32_t tokens, std::uint32_t start_pos, std::uint32_t ratio,
                           std::uint32_t comp_len, std::uint32_t index_heads,
                           std::uint32_t index_head_dim, hipStream_t stream,
-                          const std::uint32_t* d_pos, bool opt_shared_k) {
+                          const std::uint32_t* d_pos, bool opt_shared_k,
+                          bool opt_small) {
     if (tokens == 0u || comp_len == 0u) return Status::make_ok();
     const bool q_aligned = (reinterpret_cast<std::uintptr_t>(q) & 15u) == 0u;
     const bool k_aligned =
         ((reinterpret_cast<std::uintptr_t>(k_cache) & (k_is_fp4 ? 3u : 15u)) == 0u) &&
         (!k_is_fp4 || (k_row_bytes & 3u) == 0u);
+    if (opt_small && tokens <= 8u && index_heads == 32u && index_head_dim == 128u &&
+        (cand_bits == nullptr || cand_block_size > 0u) && q_aligned && k_aligned) {
+        if (tokens == 1u) {
+            const std::uint32_t raw_blks = (comp_len + 127u) / 128u;
+            const std::uint32_t cap = (d_pos != nullptr) ? 256u : 512u;
+            const std::uint32_t gx = (raw_blks < cap) ? raw_blks : cap;
+            const dim3 grid(gx > 0u ? gx : 1u, 1u);
+            if (k_is_fp4) {
+                index_score_small_wmma_1t_kernel<true><<<grid, 256u, 0, stream>>>(
+                    q, k_cache, k_row_bytes, weights, cand_bits, cand_block_size,
+                    scores_out, start_pos, ratio, comp_len, index_heads, index_head_dim, d_pos);
+            } else {
+                index_score_small_wmma_1t_kernel<false><<<grid, 256u, 0, stream>>>(
+                    q, k_cache, k_row_bytes, weights, cand_bits, cand_block_size,
+                    scores_out, start_pos, ratio, comp_len, index_heads, index_head_dim, d_pos);
+            }
+            return hip_check(hipGetLastError(), "index_score_small_wmma_1t_kernel", __FILE__, __LINE__);
+        }
+        if (d_pos == nullptr) {
+            const dim3 grid((comp_len + 127u) / 128u, 1u);
+            if (k_is_fp4) {
+                index_score_wmma_shared_k_kernel<true><<<grid, 256u, 0, stream>>>(
+                    q, k_cache, k_row_bytes, weights, cand_bits, cand_block_size, cand_words_stride,
+                    scores_out, tokens, start_pos, ratio, comp_len, index_heads, index_head_dim);
+            } else {
+                index_score_wmma_shared_k_kernel<false><<<grid, 256u, 0, stream>>>(
+                    q, k_cache, k_row_bytes, weights, cand_bits, cand_block_size, cand_words_stride,
+                    scores_out, tokens, start_pos, ratio, comp_len, index_heads, index_head_dim);
+            }
+            return hip_check(hipGetLastError(), "index_score_small_shared_k_kernel", __FILE__, __LINE__);
+        }
+    }
     if (tokens >= 16u && d_pos == nullptr && index_heads == 32u && index_head_dim == 128u &&
         (cand_bits == nullptr || cand_block_size > 0u) && q_aligned && k_aligned) {
         const dim3 grid((comp_len + 127u) / 128u, (tokens + 7u) / 8u);
@@ -6251,7 +6986,9 @@ Status launch_sparse_attn_v41(const std::uint16_t* q, const std::uint8_t* win_kv
                               std::uint32_t comp_offset, std::uint32_t n_heads,
                               std::uint32_t head_dim, hipStream_t stream,
                               const std::uint32_t* d_pos, std::uint32_t comp_ratio,
-                              const std::uint8_t* cur_kv, bool bidir_cur) {
+                              const std::uint8_t* cur_kv, bool bidir_cur,
+                              bool opt_kv_share, float* split_out,
+                              float* split_ml) {
     if (tokens == 0u || n_heads == 0u) return Status::make_ok();
     const bool wmma_aligned =
         ((reinterpret_cast<std::uintptr_t>(q) | reinterpret_cast<std::uintptr_t>(o_out) |
@@ -6261,6 +6998,54 @@ Status launch_sparse_attn_v41(const std::uint16_t* q, const std::uint8_t* win_kv
         (cur_kv == nullptr || (reinterpret_cast<std::uintptr_t>(cur_kv) & 15u) == 0u) &&
         (comp_kv == nullptr ||
          ((reinterpret_cast<std::uintptr_t>(comp_kv) & 15u) == 0u && (comp_row_bytes & 15u) == 0u));
+    if (opt_kv_share && head_dim == 512u && tokens <= 8u && !bidir_cur &&
+        (n_heads & 3u) == 0u && wmma_aligned) {
+        if (tokens <= 4u && split_out != nullptr && split_ml != nullptr && !prefill_direct_win) {
+            if (tokens == 1u) {
+                const dim3 grid(n_heads >> 2, 1u, 16u);
+                sparse_attn_v41_kvshare_split_kernel<4, 16><<<grid, 128u, 0, stream>>>(
+                    q, win_kv, win_row_bytes, comp_kv, comp_row_bytes, comp_topk_idxs,
+                    split_out, split_ml, tokens, start_pos, window_size, win_buf_len,
+                    prefill_direct_win, comp_topk, comp_offset, n_heads, d_pos, comp_ratio,
+                    cur_kv, bidir_cur);
+                Status st = hip_check(hipGetLastError(), "sparse_attn_v41_kvshare_split16", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                sparse_attn_v41_split_reduce_kernel<16><<<dim3(n_heads, 1u), 128u, 0, stream>>>(
+                    split_out, split_ml, attn_sink, o_out, n_heads);
+                return hip_check(hipGetLastError(), "sparse_attn_v41_split_reduce16", __FILE__, __LINE__);
+            }
+            if (tokens == 2u) {
+                const dim3 grid(n_heads >> 2, 2u, 8u);
+                sparse_attn_v41_kvshare_split_kernel<4, 8><<<grid, 128u, 0, stream>>>(
+                    q, win_kv, win_row_bytes, comp_kv, comp_row_bytes, comp_topk_idxs,
+                    split_out, split_ml, tokens, start_pos, window_size, win_buf_len,
+                    prefill_direct_win, comp_topk, comp_offset, n_heads, d_pos, comp_ratio,
+                    cur_kv, bidir_cur);
+                Status st = hip_check(hipGetLastError(), "sparse_attn_v41_kvshare_split8", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                sparse_attn_v41_split_reduce_kernel<8><<<dim3(n_heads, 2u), 128u, 0, stream>>>(
+                    split_out, split_ml, attn_sink, o_out, n_heads);
+                return hip_check(hipGetLastError(), "sparse_attn_v41_split_reduce8", __FILE__, __LINE__);
+            }
+            const dim3 grid(n_heads >> 2, tokens, 4u);
+            sparse_attn_v41_kvshare_split_kernel<4, 4><<<grid, 128u, 0, stream>>>(
+                q, win_kv, win_row_bytes, comp_kv, comp_row_bytes, comp_topk_idxs,
+                split_out, split_ml, tokens, start_pos, window_size, win_buf_len,
+                prefill_direct_win, comp_topk, comp_offset, n_heads, d_pos, comp_ratio,
+                cur_kv, bidir_cur);
+            Status st = hip_check(hipGetLastError(), "sparse_attn_v41_kvshare_split4", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            sparse_attn_v41_split_reduce_kernel<4><<<dim3(n_heads, tokens), 128u, 0, stream>>>(
+                split_out, split_ml, attn_sink, o_out, n_heads);
+            return hip_check(hipGetLastError(), "sparse_attn_v41_split_reduce4", __FILE__, __LINE__);
+        }
+        const dim3 grid(n_heads >> 2, tokens);
+        sparse_attn_v41_kvshare_kernel<4><<<grid, 128u, 0, stream>>>(
+            q, win_kv, win_row_bytes, comp_kv, comp_row_bytes, attn_sink, comp_topk_idxs, o_out,
+            tokens, start_pos, window_size, win_buf_len, prefill_direct_win, comp_topk, comp_offset,
+            n_heads, d_pos, comp_ratio, cur_kv, bidir_cur);
+        return hip_check(hipGetLastError(), "sparse_attn_v41_kvshare_kernel", __FILE__, __LINE__);
+    }
     if (head_dim == 512u && tokens >= 16u && d_pos == nullptr && !bidir_cur &&
         (n_heads & 15u) == 0u && window_size <= 1024u && comp_topk <= 2048u && wmma_aligned) {
         const std::uint32_t max_win_pad = (window_size + 15u) & ~15u;

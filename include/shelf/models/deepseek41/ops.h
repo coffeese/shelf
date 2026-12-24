@@ -184,7 +184,8 @@ Status launch_index_score(const std::uint16_t* q, const void* k_cache, bool k_is
                           std::uint32_t tokens, std::uint32_t start_pos, std::uint32_t ratio,
                           std::uint32_t comp_len, std::uint32_t index_heads,
                           std::uint32_t index_head_dim, hipStream_t stream,
-                          const std::uint32_t* d_pos = nullptr, bool opt_shared_k = false);
+                          const std::uint32_t* d_pos = nullptr, bool opt_shared_k = false,
+                          bool opt_small = false);
 
 Status launch_select_candidate_blocks(const float* scores, std::uint32_t* cand_bits_out,
                                       std::uint32_t cand_words_stride, std::uint32_t tokens,
@@ -228,7 +229,9 @@ Status launch_sparse_attn_v41(const std::uint16_t* q, const std::uint8_t* win_kv
                               std::uint32_t comp_offset, std::uint32_t n_heads,
                               std::uint32_t head_dim, hipStream_t stream,
                               const std::uint32_t* d_pos = nullptr, std::uint32_t comp_ratio = 0u,
-                              const std::uint8_t* cur_kv = nullptr, bool bidir_cur = false);
+                              const std::uint8_t* cur_kv = nullptr, bool bidir_cur = false,
+                              bool opt_kv_share = false, float* split_out = nullptr,
+                              float* split_ml = nullptr);
 
 Status launch_h_mean_hc(const std::uint16_t* h, std::uint16_t* dst, std::uint32_t tokens,
                         std::uint32_t hc_mult, std::uint32_t hidden_size, std::uint32_t dst_stride,

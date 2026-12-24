@@ -376,6 +376,12 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--sparse-opt", str(opts.sparse_opt)]
         if getattr(opts, "sampling_opt", None) is not None:
             argv += ["--sampling-opt", str(opts.sampling_opt)]
+        if getattr(opts, "index_small_opt", None) is not None:
+            argv += ["--index-small-opt", str(opts.index_small_opt)]
+        if getattr(opts, "attn_kv_share", None) is not None:
+            argv += ["--attn-kv-share", str(opts.attn_kv_share)]
+        if getattr(opts, "expert_cache_policy", None) is not None:
+            argv += ["--expert-cache-policy", opts.expert_cache_policy]
         if getattr(opts, "verify_async_d2h", None) is not None:
             argv += ["--verify-async-d2h", str(opts.verify_async_d2h)]
         if getattr(opts, "peer_sync_mode", None) is not None:
@@ -1485,6 +1491,12 @@ def build_server_parser(basic_only: bool = False):
                         help="DeepSeek-V4.1 長文 Sparse Attention 最適化（0=従来, 1=共有K+ベクトルTopK）")
     parser.add_argument("--sampling-opt", type=int, choices=(0, 1), default=None,
                         help="DeepSeek-V4.1 温度付き Sampling 最適化（0=従来, 1=疎分布+Draft q再利用）")
+    parser.add_argument("--index-small-opt", type=int, choices=(0, 1), default=None,
+                        help="DeepSeek-V4.1 Decode/Verify 小バッチ Indexer 最適化（0=従来, 1=WMMA+共有K）")
+    parser.add_argument("--attn-kv-share", type=int, choices=(0, 1), default=None,
+                        help="DeepSeek-V4.1 Sparse Attention ヘッド間 KV 共有（0=従来, 1=4ヘッド共有+Split-KV）")
+    parser.add_argument("--expert-cache-policy", choices=("legacy", "phase", "cost"), default=None,
+                        help="DeepSeek-V4.1 本体 Expert 動的配置ポリシー（既定 legacy）")
     parser.add_argument("--verify-async-d2h", type=int, choices=(0, 1), default=None,
                         help="DeepSeek-V4.1 Verify 入力の非同期 D2H（既定 0）")
     parser.add_argument("--peer-sync-mode", type=int, choices=(0, 1, 2, 3), default=None,
@@ -1531,6 +1543,9 @@ def parse_args(argv=None):
                 or opts.prefix_cache_mode is not None
                 or opts.sparse_opt is not None
                 or opts.sampling_opt is not None
+                or opts.index_small_opt is not None
+                or opts.attn_kv_share is not None
+                or opts.expert_cache_policy is not None
                 or opts.verify_async_d2h is not None
                 or opts.peer_sync_mode is not None
                 or opts.engram_scale_cache is not None
@@ -1859,6 +1874,9 @@ async def _serve(opts) -> int:
             opts.prefix_cache_mode is not None or
             opts.sparse_opt is not None or
             opts.sampling_opt is not None or
+            opts.index_small_opt is not None or
+            opts.attn_kv_share is not None or
+            opts.expert_cache_policy is not None or
             opts.verify_async_d2h is not None or
             opts.peer_sync_mode is not None or
             opts.engram_scale_cache is not None or

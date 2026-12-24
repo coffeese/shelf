@@ -1,6 +1,7 @@
 #pragma once
 
 #include <shelf/core/status.h>
+#include <shelf/models/deepseek41/cache_policy.h>
 #include <shelf/models/deepseek41/checkpoint.h>
 #include <shelf/models/deepseek41/cpu_mxfp4_moe.h>
 #include <shelf/models/deepseek41/online_ngram.h>
@@ -79,6 +80,9 @@ struct ExecutorOptions {
     std::uint32_t prefix_cache_mode = 0u;
     std::uint32_t sparse_opt = 0u;
     std::uint32_t sampling_opt = 0u;
+    std::uint32_t index_small_opt = 0u;
+    std::uint32_t attn_kv_share = 0u;
+    ExpertCachePolicy expert_cache_policy = ExpertCachePolicy::Legacy;
     std::uint32_t prefix_cache_max_checkpoints = 32u;
     std::size_t prefix_cache_max_bytes = std::size_t{2} << 30;
     bool enable_ngram = true;
@@ -103,6 +107,7 @@ struct GenerationStats {
     std::uint64_t cpu_expert_routes = 0;
     std::uint64_t stream_expert_routes = 0;
     std::uint64_t cache_promotes = 0;
+    DynamicCacheStats cache_stats{};
     std::uint64_t spec_rounds = 0;
     std::uint64_t spec_proposed = 0;
     std::uint64_t spec_accepted = 0;
@@ -336,6 +341,9 @@ class Executor {
     std::uint32_t prefix_cache_mode() const noexcept { return opt_.prefix_cache_mode; }
     std::uint32_t sparse_opt() const noexcept { return opt_.sparse_opt; }
     std::uint32_t sampling_opt() const noexcept { return opt_.sampling_opt; }
+    std::uint32_t index_small_opt() const noexcept { return opt_.index_small_opt; }
+    std::uint32_t attn_kv_share() const noexcept { return opt_.attn_kv_share; }
+    ExpertCachePolicy expert_cache_policy() const noexcept { return opt_.expert_cache_policy; }
     std::size_t prefix_cache_size() const noexcept { return prefix_cache_.size(); }
     bool ngram_active() const noexcept { return opt_.enable_ngram && ngram_.enabled(); }
     std::uint32_t ngram_max_drafts() const noexcept { return ngram_.config().max_drafts; }
@@ -381,7 +389,7 @@ class Executor {
                                std::uint8_t*& shared_idx_k, bool& has_candidates);
     Status emit_decode_shared(std::uint32_t layer_idx);
     void poll_dynamic_cache();
-    void maybe_promote_expert(std::uint32_t layer_idx);
+    void maybe_promote_expert(std::uint32_t layer_idx, bool is_prefill, std::uint32_t tokens);
     void drain_dynamic_cache();
 
     struct DynCacheState;
@@ -436,6 +444,8 @@ class Executor {
     float* d_idx_scores_ = nullptr;
     std::uint32_t* d_cand_mask_ = nullptr;
     std::int32_t* d_topk_idxs_ = nullptr;
+    float* d_sa_split_out_ = nullptr;
+    float* d_sa_split_ml_ = nullptr;
 
     std::uint16_t* d_engram_emb_ = nullptr;
     std::uint16_t* d_engram_kv_ = nullptr;

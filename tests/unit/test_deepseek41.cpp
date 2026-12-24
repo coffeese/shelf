@@ -4551,6 +4551,432 @@ int test_p22_sampling_opt_parity() {
 
 }
 
+int test_p23_index_small_opt_parity() {
+    std::uint32_t seed = 0x20261224u;
+    auto next_u32 = [&]() {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed;
+    };
+    hipStream_t strm = nullptr;
+    if (hipStreamCreate(&strm) != hipSuccess) return 1;
+    bool ok = true;
+    constexpr std::uint32_t H = 32u, D = 128u, cand_blk = 8u;
+
+    auto run_case = [&](std::uint32_t tokens, std::uint32_t clen, std::uint32_t ratio,
+                        std::uint32_t start_pos, bool is_fp4, bool use_cand, bool all_masked,
+                        bool use_dpos, bool unaligned_k, bool ties) {
+        const std::uint32_t max_clen = std::max(clen, 1u);
+        const std::uint32_t k_rb = is_fp4 ? v41_idx_k_row_bytes(D) : (D * 2u);
+        const std::uint32_t n_blk = (max_clen + cand_blk - 1u) / cand_blk;
+        const std::uint32_t stride = std::max(1u, (n_blk + 31u) >> 5);
+        std::vector<std::uint16_t> hq(static_cast<std::size_t>(tokens) * H * D);
+        std::vector<std::uint16_t> hw(static_cast<std::size_t>(tokens) * H);
+        std::vector<std::uint16_t> hk(static_cast<std::size_t>(max_clen) * D);
+        for (auto& v : hq) v = f32_to_bf16(ties ? 0.25f : (static_cast<float>(static_cast<int>(next_u32() % 201u) - 100) * 0.02f));
+        for (auto& v : hw) v = f32_to_bf16(ties ? 0.5f : (static_cast<float>(static_cast<int>(next_u32() % 201u) - 100) * 0.02f));
+        for (auto& v : hk) v = f32_to_bf16(ties ? 0.25f : (static_cast<float>(static_cast<int>(next_u32() % 201u) - 100) * 0.02f));
+        std::vector<std::uint32_t> hc(static_cast<std::size_t>(tokens) * stride, 0u);
+        if (use_cand && !all_masked) {
+            for (std::uint32_t t = 0u; t < tokens; ++t) {
+                for (std::uint32_t b = 0u; b < n_blk; ++b) {
+                    if ((b % 3u == 0u) || ((t + b) % 7u == 0u)) {
+                        hc[t * stride + (b >> 5)] |= (1u << (b & 31u));
+                    }
+                }
+            }
+        }
+        std::uint16_t *dq = nullptr, *dw = nullptr, *dk16 = nullptr;
+        std::uint8_t* dk4 = nullptr;
+        std::uint32_t *dc = nullptr, *dpos = nullptr;
+        float *ds0 = nullptr, *ds1 = nullptr;
+        std::int32_t *di0 = nullptr, *di1 = nullptr;
+        const std::uint32_t eff_clen = use_dpos ? ((start_pos + 1u) / ratio) : clen;
+        const std::uint32_t k_out = std::min(512u, eff_clen);
+        const std::size_t out_n = static_cast<std::size_t>(tokens) * std::max(clen, 1u);
+        (void)hipMalloc(&dq, hq.size() * 2u);
+        (void)hipMalloc(&dw, hw.size() * 2u);
+        (void)hipMalloc(&dk16, hk.size() * 2u + 16u);
+        (void)hipMalloc(&dc, hc.size() * 4u);
+        (void)hipMalloc(&dpos, 4u);
+        (void)hipMalloc(&ds0, out_n * 4u);
+        (void)hipMalloc(&ds1, out_n * 4u);
+        (void)hipMemset(ds0, 0x7f, out_n * 4u);
+        (void)hipMemset(ds1, 0x7f, out_n * 4u);
+        (void)hipMemcpy(dq, hq.data(), hq.size() * 2u, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dw, hw.data(), hw.size() * 2u, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dk16, hk.data(), hk.size() * 2u, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dc, hc.data(), hc.size() * 4u, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dpos, &start_pos, 4u, hipMemcpyHostToDevice);
+        const void* kptr = unaligned_k ? static_cast<const void*>(reinterpret_cast<const std::uint8_t*>(dk16) + 2u)
+                                       : static_cast<const void*>(dk16);
+        if (is_fp4) {
+            (void)hipMalloc(&dk4, static_cast<std::size_t>(max_clen) * k_rb + 16u);
+            auto stq = launch_kv_quant_fp4_pack(dk16, dk4, max_clen, D, k_rb, 32u, false, strm);
+            if (!stq.ok()) {
+                std::fprintf(stderr, "p23 kv_quant fail tok=%u clen=%u: %s\n", tokens, clen, stq.message().c_str());
+                ok = false;
+            }
+            kptr = unaligned_k ? static_cast<const void*>(dk4 + 1u) : static_cast<const void*>(dk4);
+        }
+        const std::uint32_t s_pos_arg = use_dpos ? 0u : start_pos;
+        const std::uint32_t* dpos_arg = use_dpos ? dpos : nullptr;
+        auto st0 = launch_index_score(dq, kptr, is_fp4, k_rb, dw, use_cand ? dc : nullptr, cand_blk, stride,
+                                      ds0, tokens, s_pos_arg, ratio, clen, H, D, strm, dpos_arg, true, false);
+        auto st1 = launch_index_score(dq, kptr, is_fp4, k_rb, dw, use_cand ? dc : nullptr, cand_blk, stride,
+                                      ds1, tokens, s_pos_arg, ratio, clen, H, D, strm, dpos_arg, true, true);
+        if (!st0.ok() || !st1.ok()) {
+            std::fprintf(stderr, "p23 launch fail tok=%u clen=%u st0=%s st1=%s\n",
+                         tokens, clen, st0.message().c_str(), st1.message().c_str());
+            ok = false;
+        }
+        if (eff_clen > 0u) {
+            const std::size_t in_n = static_cast<std::size_t>(tokens) * k_out;
+            (void)hipMalloc(&di0, in_n * 4u);
+            (void)hipMalloc(&di1, in_n * 4u);
+            auto tk0 = launch_index_topk(ds0, di0, tokens, s_pos_arg, ratio, clen, k_out, 128u, strm, dpos_arg, false);
+            auto tk1 = launch_index_topk(ds1, di1, tokens, s_pos_arg, ratio, clen, k_out, 128u, strm, dpos_arg, true);
+            if (!tk0.ok() || !tk1.ok()) {
+                std::fprintf(stderr, "p23 topk launch fail tok=%u clen=%u\n", tokens, clen);
+                ok = false;
+            }
+        }
+        (void)hipStreamSynchronize(strm);
+        if (eff_clen > 0u) {
+            const std::size_t chk_n = static_cast<std::size_t>(tokens) * eff_clen;
+            std::vector<float> s0(chk_n), s1(chk_n);
+            (void)hipMemcpy(s0.data(), ds0, chk_n * 4u, hipMemcpyDeviceToHost);
+            (void)hipMemcpy(s1.data(), ds1, chk_n * 4u, hipMemcpyDeviceToHost);
+            double max_abs = 0.0, diff2 = 0.0, ref2 = 0.0;
+            for (std::size_t i = 0u; i < chk_n; ++i) {
+                if (std::isinf(s0[i]) != std::isinf(s1[i])) {
+                    std::fprintf(stderr, "p23 mask mismatch tok=%u clen=%u i=%zu %.6g vs %.6g\n",
+                                 tokens, clen, i, s0[i], s1[i]);
+                    ok = false;
+                    break;
+                }
+                if (std::isinf(s0[i])) continue;
+                const double d = static_cast<double>(s0[i]) - static_cast<double>(s1[i]);
+                max_abs = std::max(max_abs, std::abs(d));
+                diff2 += d * d;
+                ref2 += static_cast<double>(s0[i]) * static_cast<double>(s0[i]);
+            }
+            const double rel_l2 = std::sqrt(diff2 / std::max(ref2, 1e-30));
+            if (max_abs > 1e-4 && rel_l2 > 1e-4) {
+                std::fprintf(stderr, "p23 score err tok=%u clen=%u fp4=%d max_abs=%.3e rel_l2=%.3e\n",
+                             tokens, clen, is_fp4 ? 1 : 0, max_abs, rel_l2);
+                ok = false;
+            }
+            const std::size_t in_n = static_cast<std::size_t>(tokens) * k_out;
+            std::vector<std::int32_t> i0(in_n), i1(in_n);
+            (void)hipMemcpy(i0.data(), di0, in_n * 4u, hipMemcpyDeviceToHost);
+            (void)hipMemcpy(i1.data(), di1, in_n * 4u, hipMemcpyDeviceToHost);
+            if (!ties && i0 != i1) {
+                std::size_t first = 0u;
+                while (first < in_n && i0[first] == i1[first]) ++first;
+                std::fprintf(stderr, "p23 topk diff tok=%u clen=%u fp4=%d cand=%d first=%zu (%d vs %d)\n",
+                             tokens, clen, is_fp4 ? 1 : 0, use_cand ? 1 : 0, first, i0[first], i1[first]);
+                ok = false;
+            }
+        }
+        (void)hipFree(dq); (void)hipFree(dw); (void)hipFree(dk16);
+        if (dk4) (void)hipFree(dk4);
+        (void)hipFree(dc); (void)hipFree(dpos); (void)hipFree(ds0); (void)hipFree(ds1);
+        if (di0) (void)hipFree(di0);
+        if (di1) (void)hipFree(di1);
+    };
+
+    for (std::uint32_t tok : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 15u, 16u}) {
+        run_case(tok, 513u, 2u, 1020u, true, true, false, false, false, false);
+        run_case(tok, 512u, 1u, 511u, false, false, false, false, false, false);
+    }
+    for (std::uint32_t clen : {0u, 1u, 15u, 17u, 127u, 511u, 512u, 513u}) {
+        run_case(1u, clen, 1u, clen > 0u ? clen - 1u : 0u, true, false, false, false, false, false);
+    }
+    run_case(1u, 514u, 2u, 1025u, true, true, false, true, false, false);
+    run_case(1u, 514u, 2u, 1026u, true, true, false, true, false, false);
+    run_case(1u, 514u, 2u, 1027u, false, true, false, true, false, false);
+    run_case(4u, 513u, 1u, 512u, true, true, true, false, false, false);
+    run_case(1u, 513u, 1u, 512u, true, true, true, true, false, false);
+    run_case(1u, 129u, 1u, 128u, true, false, false, false, true, false);
+    run_case(4u, 129u, 1u, 128u, true, false, false, false, false, true);
+
+    std::fprintf(stderr, "p23_index_small_opt_parity: %s\n", ok ? "PASS" : "FAIL");
+    (void)hipStreamDestroy(strm);
+    return ok ? 0 : 1;
+}
+
+int test_p24_attn_kv_share_parity() {
+    std::uint32_t seed = 0x20261225u;
+    auto next_u32 = [&]() {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return seed;
+    };
+    hipStream_t strm = nullptr;
+    if (hipStreamCreate(&strm) != hipSuccess) return 1;
+    bool ok = true;
+    constexpr std::uint32_t NH = 64u, HD = 512u, WIN = 128u;
+    const std::uint32_t win_rb = v41_win_row_bytes(HD);
+    const std::uint32_t comp_rb = v41_comp_row_bytes(HD);
+
+    auto run_case = [&](std::uint32_t tokens, std::uint32_t start_pos, std::uint32_t comp_len,
+                        std::uint32_t comp_topk, bool use_cur_kv, bool use_dpos, bool use_split,
+                        bool bidir_cur, bool has_invalid_idx) {
+        const std::uint32_t max_tok = std::max(tokens, 1u);
+        const std::uint32_t max_comp = std::max(comp_len, 1u);
+        std::vector<std::uint16_t> hq(static_cast<std::size_t>(max_tok) * NH * HD);
+        std::vector<std::uint16_t> hwin16(static_cast<std::size_t>(WIN) * HD);
+        std::vector<std::uint16_t> hcur16(static_cast<std::size_t>(max_tok) * HD);
+        std::vector<std::uint16_t> hcomp16(static_cast<std::size_t>(max_comp) * HD);
+        std::vector<float> hsink(NH);
+        for (auto& v : hq) v = f32_to_bf16(static_cast<float>(static_cast<int>(next_u32() % 201u) - 100) * 0.015f);
+        for (auto& v : hwin16) v = f32_to_bf16(static_cast<float>(static_cast<int>(next_u32() % 201u) - 100) * 0.015f);
+        for (auto& v : hcur16) v = f32_to_bf16(static_cast<float>(static_cast<int>(next_u32() % 201u) - 100) * 0.015f);
+        for (auto& v : hcomp16) v = f32_to_bf16(static_cast<float>(static_cast<int>(next_u32() % 201u) - 100) * 0.015f);
+        for (auto& v : hsink) v = static_cast<float>(static_cast<int>(next_u32() % 101u) - 50) * 0.02f;
+        std::vector<std::int32_t> htopk(static_cast<std::size_t>(max_tok) * std::max(comp_topk, 1u), -1);
+        if (comp_topk > 0u && comp_len > 0u) {
+            for (std::uint32_t t = 0u; t < tokens; ++t) {
+                for (std::uint32_t i = 0u; i < comp_topk; ++i) {
+                    if (has_invalid_idx && (i % 7u == 3u)) {
+                        htopk[t * comp_topk + i] = -1;
+                    } else {
+                        htopk[t * comp_topk + i] = static_cast<std::int32_t>(WIN + (i * 17u + t * 5u) % comp_len);
+                    }
+                }
+            }
+        }
+        std::uint16_t *dq = nullptr, *dw16 = nullptr, *dcu16 = nullptr, *dco16 = nullptr;
+        std::uint16_t *do0 = nullptr, *do1 = nullptr;
+        std::uint8_t *dw8 = nullptr, *dcu8 = nullptr, *dco4 = nullptr;
+        float *dsink = nullptr, *d_so = nullptr, *d_sm = nullptr;
+        std::int32_t* dtopk = nullptr;
+        std::uint32_t* dpos = nullptr;
+        const std::size_t on = static_cast<std::size_t>(tokens) * NH * HD;
+        (void)hipMalloc(&dq, hq.size() * 2u);
+        (void)hipMalloc(&dw16, hwin16.size() * 2u);
+        (void)hipMalloc(&dcu16, hcur16.size() * 2u);
+        (void)hipMalloc(&dco16, hcomp16.size() * 2u);
+        (void)hipMalloc(&dw8, static_cast<std::size_t>(WIN) * win_rb);
+        (void)hipMalloc(&dcu8, static_cast<std::size_t>(max_tok) * win_rb);
+        (void)hipMalloc(&dco4, static_cast<std::size_t>(max_comp) * comp_rb);
+        (void)hipMalloc(&do0, on * 2u);
+        (void)hipMalloc(&do1, on * 2u);
+        (void)hipMalloc(&dsink, NH * 4u);
+        (void)hipMalloc(&dtopk, htopk.size() * 4u);
+        (void)hipMalloc(&dpos, 4u);
+        (void)hipMalloc(&d_so, static_cast<std::size_t>(16u) * NH * HD * 4u);
+        (void)hipMalloc(&d_sm, static_cast<std::size_t>(16u) * NH * 2u * 4u);
+        (void)hipMemcpy(dq, hq.data(), hq.size() * 2u, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dw16, hwin16.data(), hwin16.size() * 2u, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dcu16, hcur16.data(), hcur16.size() * 2u, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dco16, hcomp16.data(), hcomp16.size() * 2u, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dsink, hsink.data(), NH * 4u, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dtopk, htopk.data(), htopk.size() * 4u, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dpos, &start_pos, 4u, hipMemcpyHostToDevice);
+        if (!launch_kv_quant_fp8_32_pack(dw16, dw8, WIN, HD, win_rb, strm).ok() ||
+            !launch_kv_quant_fp8_32_pack(dcu16, dcu8, max_tok, HD, win_rb, strm).ok() ||
+            !launch_kv_quant_fp4_pack(dco16, dco4, max_comp, HD, comp_rb, 16u, true, strm).ok()) {
+            std::fprintf(stderr, "p24 pack failed\n");
+            ok = false;
+        }
+        const std::uint8_t* c_ptr = (comp_len > 0u && comp_topk > 0u) ? dco4 : nullptr;
+        const std::int32_t* tk_ptr = (comp_len > 0u && comp_topk > 0u) ? dtopk : nullptr;
+        const std::uint8_t* cur_ptr = use_cur_kv ? dcu8 : nullptr;
+        const std::uint32_t sp_arg = use_dpos ? 0u : start_pos;
+        const std::uint32_t* dp_arg = use_dpos ? dpos : nullptr;
+        if (!launch_sparse_attn_v41(dq, dw8, win_rb, c_ptr, comp_rb, dsink, tk_ptr, do0,
+                                    tokens, sp_arg, WIN, WIN, false, comp_topk, WIN, NH, HD,
+                                    strm, dp_arg, 1u, cur_ptr, bidir_cur, false, nullptr, nullptr).ok() ||
+            !launch_sparse_attn_v41(dq, dw8, win_rb, c_ptr, comp_rb, dsink, tk_ptr, do1,
+                                    tokens, sp_arg, WIN, WIN, false, comp_topk, WIN, NH, HD,
+                                    strm, dp_arg, 1u, cur_ptr, bidir_cur, true,
+                                    use_split ? d_so : nullptr, use_split ? d_sm : nullptr).ok()) {
+            std::fprintf(stderr, "p24 launch failed\n");
+            ok = false;
+        }
+        (void)hipStreamSynchronize(strm);
+        std::vector<std::uint16_t> ho0(on), ho1(on);
+        (void)hipMemcpy(ho0.data(), do0, on * 2u, hipMemcpyDeviceToHost);
+        (void)hipMemcpy(ho1.data(), do1, on * 2u, hipMemcpyDeviceToHost);
+        double max_abs = 0.0, diff2 = 0.0, ref2 = 0.0;
+        for (std::size_t i = 0u; i < on; ++i) {
+            const float a = h_bf16_to_f32(ho0[i]);
+            const float b = h_bf16_to_f32(ho1[i]);
+            const double d = static_cast<double>(a) - static_cast<double>(b);
+            max_abs = std::max(max_abs, std::abs(d));
+            diff2 += d * d;
+            ref2 += static_cast<double>(a) * static_cast<double>(a);
+        }
+        const double rel_l2 = std::sqrt(diff2 / std::max(ref2, 1e-30));
+        if (rel_l2 > 2e-3) {
+            std::fprintf(stderr, "p24 mismatch tok=%u sp=%u cl=%u tk=%u cur=%d dpos=%d spl=%d max_abs=%.4g rel_l2=%.4g\n",
+                         tokens, start_pos, comp_len, comp_topk, use_cur_kv ? 1 : 0, use_dpos ? 1 : 0,
+                         use_split ? 1 : 0, max_abs, rel_l2);
+            ok = false;
+        }
+        (void)hipFree(dq); (void)hipFree(dw16); (void)hipFree(dcu16); (void)hipFree(dco16);
+        (void)hipFree(dw8); (void)hipFree(dcu8); (void)hipFree(dco4);
+        (void)hipFree(do0); (void)hipFree(do1); (void)hipFree(dsink);
+        (void)hipFree(dtopk); (void)hipFree(dpos); (void)hipFree(d_so); (void)hipFree(d_sm);
+    };
+
+    run_case(1u, 300u, 256u, 130u, false, true, true, false, true);
+    run_case(1u, 300u, 256u, 130u, false, true, false, false, true);
+    run_case(1u, 17u, 0u, 0u, false, true, true, false, false);
+    run_case(1u, 5u, 4u, 4u, false, true, true, false, false);
+    run_case(2u, 200u, 256u, 67u, true, false, true, false, true);
+    run_case(4u, 200u, 256u, 65u, true, false, true, false, false);
+    run_case(5u, 200u, 256u, 67u, true, false, false, false, true);
+    run_case(8u, 200u, 256u, 129u, true, false, false, false, true);
+    run_case(4u, 120u, 64u, 32u, true, false, true, true, false);
+    run_case(1u, 120u, 64u, 32u, false, false, true, false, false);
+
+    std::fprintf(stderr, "p24_attn_kv_share_parity: %s\n", ok ? "PASS" : "FAIL");
+    (void)hipStreamDestroy(strm);
+    return ok ? 0 : 1;
+}
+
+int test_p25_cache_policy_invariants() {
+    bool ok = true;
+    constexpr std::uint32_t L = 2u, E = 16u;
+    constexpr std::size_t D = 3u;
+    std::vector<std::vector<ExpertLocation>> init_loc(L, std::vector<ExpertLocation>(E, ExpertLocation{-1, 0u}));
+    std::vector<std::vector<std::size_t>> dev_slots(L, {2u, 2u, 2u});
+    std::vector<std::vector<std::size_t>> prot(L, {1u, 1u, 1u});
+    std::vector<std::vector<float>> priors(L, std::vector<float>(E, 0.0f));
+    for (std::uint32_t l = 0u; l < L; ++l) {
+        for (std::size_t d = 0u; d < D; ++d) {
+            for (std::uint32_t s = 0u; s < 2u; ++s) {
+                const std::uint32_t e = static_cast<std::uint32_t>(d * 2u + s);
+                init_loc[l][e] = ExpertLocation{static_cast<std::int32_t>(d), s};
+                priors[l][e] = (s == 0u) ? 0.5f : 0.01f;
+            }
+        }
+    }
+
+    for (ExpertCachePolicy pol : {ExpertCachePolicy::Legacy, ExpertCachePolicy::Phase, ExpertCachePolicy::Cost}) {
+        CachePolicyState st{};
+        st.init(L, E, D, init_loc, dev_slots, prot, priors);
+        if (!st.check_invariants()) {
+            std::fprintf(stderr, "p25 init invariant fail pol=%u\n", static_cast<unsigned>(pol));
+            ok = false;
+        }
+        std::vector<bool> dev_free(D, true);
+        bool injected_fail = false;
+        for (std::uint32_t step = 0u; step < 80u; ++step) {
+            const bool is_pf = (step < 10u);
+            const std::uint32_t toks = is_pf ? 2048u : 1u;
+            for (std::uint32_t l = 0u; l < L; ++l) {
+                st.on_step_start(l, is_pf, pol);
+                const std::uint32_t hot_cpu = is_pf ? 7u : (9u + (step / 20u));
+                std::vector<std::uint32_t> cands;
+                for (std::uint32_t r = 0u; r < (is_pf ? 16u : 4u); ++r) {
+                    const std::uint32_t e = (r == 0u) ? hot_cpu : (r % 3u == 0u ? (10u + (step % 4u)) : (r % 6u));
+                    st.record_route(l, e, is_pf, !is_pf && (step % 2u == 0u), toks, pol);
+                    if (st.expert_loc[l][e].device_slot < 0) cands.push_back(e);
+                }
+                const auto dec = st.select_promote(l, is_pf, cands, dev_free, 13000000u, pol);
+                if (dec.valid) {
+                    st.reserve_promote(l, dec, 13000000u);
+                    if (st.expert_loc[l][dec.new_expert].device_slot >= 0 ||
+                        st.expert_promoting[l][dec.new_expert] != 1u) {
+                        std::fprintf(stderr, "p25 pre-publish invariant fail\n");
+                        ok = false;
+                    }
+                    if (!injected_fail) {
+                        st.fail_promote(dec.dev, l, dec.slot, dec.new_expert, dec.victim_expert);
+                        injected_fail = true;
+                    } else {
+                        st.complete_promote(dec.dev, l, dec.slot, dec.new_expert, 13000000u, 800.0);
+                    }
+                }
+                if (!st.check_invariants()) {
+                    std::fprintf(stderr, "p25 step invariant fail pol=%u step=%u l=%u\n",
+                                 static_cast<unsigned>(pol), step, l);
+                    ok = false;
+                }
+            }
+        }
+        if (st.stats.promotes_fail == 0u && pol == ExpertCachePolicy::Legacy) {
+            std::fprintf(stderr, "p25 expected fail rollback coverage pol=%u\n", static_cast<unsigned>(pol));
+            ok = false;
+        }
+        {
+            const std::uint32_t vic = st.slot_expert[0][0][1];
+            if (vic != CachePolicyState::kEmptySlot) {
+                PromoteDecision fdec{true, 0u, 1u, vic, 15u, 100.0};
+                st.reserve_promote(0u, fdec, 13000000u);
+                st.fail_promote(0u, 0u, 1u, 15u, vic);
+                if (!st.check_invariants() || st.expert_loc[0][vic].device_slot != 0 ||
+                    st.expert_promoting[0][15] != 0u) {
+                    std::fprintf(stderr, "p25 explicit rollback fail pol=%u\n", static_cast<unsigned>(pol));
+                    ok = false;
+                }
+            }
+        }
+        st.reset_stats();
+        if (st.stats.promotes_req != 0u || !st.check_invariants()) {
+            std::fprintf(stderr, "p25 reset_stats invariant fail\n");
+            ok = false;
+        }
+    }
+
+    {
+        CachePolicyState st{};
+        st.init(1u, E, D, init_loc, dev_slots, prot, priors);
+        st.on_step_start(0u, true, ExpertCachePolicy::Phase);
+        st.record_route(0u, 12u, true, false, 2048u, ExpertCachePolicy::Phase);
+        if (st.score_pf[0][12] > 0.01f || st.score_gen[0][12] != 0.0f) {
+            std::fprintf(stderr, "p25 phase normalization fail pf=%.6f gen=%.6f\n",
+                         st.score_pf[0][12], st.score_gen[0][12]);
+            ok = false;
+        }
+    }
+
+    {
+        CachePolicyState st{};
+        st.init(1u, E, D, init_loc, dev_slots, prot, priors);
+        st.est_xfer_us = 10000.0;
+        st.est_cpu_save_us = 50.0;
+        st.on_step_start(0u, false, ExpertCachePolicy::Cost);
+        st.record_route(0u, 12u, false, false, 1u, ExpertCachePolicy::Cost);
+        std::vector<bool> dev_free(D, true);
+        const auto dec = st.select_promote(0u, false, {12u}, dev_free, 13000000u, ExpertCachePolicy::Cost);
+        if (dec.valid) {
+            std::fprintf(stderr, "p25 cost gate failed to suppress negative-gain swap\n");
+            ok = false;
+        }
+    }
+
+    {
+        CachePolicyState st{};
+        st.init(1u, E, D, init_loc, dev_slots, prot, priors);
+        st.est_xfer_us = 200.0;
+        st.est_cpu_save_us = 500.0;
+        st.score_gen[0][1] = 10.0f;
+        st.score_gen[0][3] = 10.0f;
+        st.score_gen[0][5] = 10.0f;
+        st.score_gen[0][1] = 0.0f;
+        st.step_clock = 20u;
+        st.record_route(0u, 12u, false, false, 1u, ExpertCachePolicy::Cost);
+        st.score_gen[0][12] = 5.0f;
+        std::vector<bool> dev_free(D, true);
+        const auto dec = st.select_promote(0u, false, {12u}, dev_free, 13000000u, ExpertCachePolicy::Cost);
+        if (!dec.valid || dec.dev != 0u || dec.victim_expert != 1u) {
+            std::fprintf(stderr, "p25 cost cross-gpu pick fail valid=%d dev=%zu vic=%u\n",
+                         dec.valid ? 1 : 0, dec.dev, dec.victim_expert);
+            ok = false;
+        }
+    }
+
+    std::fprintf(stderr, "p25_cache_policy_invariants: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main() {
     if (test_cpu_mxfp4_moe() != 0) return 1;
     if (test_config_and_engram_nvme() != 0) return 1;
@@ -4575,5 +5001,8 @@ int main() {
     if (test_p20_prefix_cache_paged() != 0) return 1;
     if (test_p21_sparse_opt_parity() != 0) return 1;
     if (test_p22_sampling_opt_parity() != 0) return 1;
+    if (test_p23_index_small_opt_parity() != 0) return 1;
+    if (test_p24_attn_kv_share_parity() != 0) return 1;
+    if (test_p25_cache_policy_invariants() != 0) return 1;
     return 0;
 }

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -1293,17 +1294,17 @@ struct Executor::DynCacheState {
         std::uint32_t layer = 0;
         std::uint32_t slot_idx = 0;
         std::uint32_t new_expert = 0;
+        std::uint32_t victim_expert = 0;
+        double xfer_us = 0.0;
         std::uint8_t* dst_gpu_base = nullptr;
         HostMxfp4Expert host_src{};
     };
 
     ExpertSlotLayout layout{};
-    std::vector<std::vector<ExpertLocation>> expert_loc;
-    std::vector<std::vector<std::vector<std::uint32_t>>> slot_expert;
-    std::vector<std::vector<float>> expert_score;
-    std::vector<std::vector<std::uint64_t>> expert_last_step;
-    std::vector<std::vector<std::uint8_t>> expert_promoting;
-    std::uint64_t step_clock = 0;
+    CachePolicyState tracker{};
+    std::FILE* trace_fp = nullptr;
+    std::mutex trace_mu;
+    std::vector<std::uint32_t> trace_routes_buf;
 
     std::vector<std::unique_ptr<XferChannel>> channels;
     std::mutex mu;
@@ -1337,6 +1338,7 @@ struct Executor::DynCacheState {
             }
             if (ch == nullptr) continue;
 
+            const auto tx0 = std::chrono::steady_clock::now();
             std::memcpy(ch->staging + layout.w1_codes_off, ch->host_src.w1.codes, layout.w1_codes_bytes);
             std::memcpy(ch->staging + layout.w1_scales_off, ch->host_src.w1.scales, layout.w1_scales_bytes);
             std::memcpy(ch->staging + layout.w2_codes_off, ch->host_src.w2.codes, layout.w2_codes_bytes);
@@ -1344,11 +1346,19 @@ struct Executor::DynCacheState {
             std::memcpy(ch->staging + layout.w3_codes_off, ch->host_src.w3.codes, layout.w3_codes_bytes);
             std::memcpy(ch->staging + layout.w3_scales_off, ch->host_src.w3.scales, layout.w3_scales_bytes);
 
-            (void)hipSetDevice(ch->device_id);
-            (void)hipMemcpyAsync(ch->dst_gpu_base, ch->staging, layout.total_bytes,
-                                 hipMemcpyHostToDevice, ch->stream);
-            (void)hipEventRecord(ch->done_ev, ch->stream);
-            ch->state.store(2, std::memory_order_release);
+            bool ok = true;
+            if (hipSetDevice(ch->device_id) != hipSuccess) ok = false;
+            if (ok && hipMemcpyAsync(ch->dst_gpu_base, ch->staging, layout.total_bytes,
+                                     hipMemcpyHostToDevice, ch->stream) != hipSuccess) {
+                ok = false;
+            }
+            if (ok && hipEventRecord(ch->done_ev, ch->stream) != hipSuccess) {
+                ok = false;
+            }
+            ch->xfer_us = std::chrono::duration<double, std::micro>(
+                              std::chrono::steady_clock::now() - tx0)
+                              .count();
+            ch->state.store(ok ? 2 : 3, std::memory_order_release);
         }
     }
 
@@ -1385,6 +1395,13 @@ struct Executor::DynCacheState {
             }
         }
         channels.clear();
+        {
+            std::lock_guard<std::mutex> lk(trace_mu);
+            if (trace_fp != nullptr) {
+                std::fclose(trace_fp);
+                trace_fp = nullptr;
+            }
+        }
         return first_err;
     }
 };
@@ -1691,6 +1708,8 @@ Executor::Executor(Executor&& other) noexcept
       d_idx_scores_(other.d_idx_scores_),
       d_cand_mask_(other.d_cand_mask_),
       d_topk_idxs_(other.d_topk_idxs_),
+      d_sa_split_out_(other.d_sa_split_out_),
+      d_sa_split_ml_(other.d_sa_split_ml_),
       d_engram_emb_(other.d_engram_emb_),
       d_engram_kv_(other.d_engram_kv_),
       d_route_ids_(other.d_route_ids_),
@@ -2285,6 +2304,11 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
     ex.d_sh_mid_ = bump_alloc<std::uint16_t>(ex.ws_base_, off, ex.ws_cap_, static_cast<std::size_t>(T) * I);
     ex.d_sh_out_ = bump_alloc<std::uint16_t>(ex.ws_base_, off, ex.ws_cap_, static_cast<std::size_t>(T) * H);
     ex.d_moe_out_f32_ = bump_alloc<float>(ex.ws_base_, off, ex.ws_cap_, static_cast<std::size_t>(T) * H);
+    if (options.attn_kv_share != 0u &&
+        static_cast<std::size_t>(T) * H >= static_cast<std::size_t>(16u) * NH * (HD + 2u)) {
+        ex.d_sa_split_out_ = ex.d_moe_out_f32_;
+        ex.d_sa_split_ml_ = ex.d_moe_out_f32_ + static_cast<std::size_t>(16u) * NH * HD;
+    }
     ex.d_moe_peer_f32_ = bump_alloc<float>(ex.ws_base_, off, ex.ws_cap_, static_cast<std::size_t>(T) * H);
     ex.d_ex_gate_ = bump_alloc<std::uint16_t>(ex.ws_base_, off, ex.ws_cap_, static_cast<std::size_t>(T) * I);
     ex.d_ex_up_ = bump_alloc<std::uint16_t>(ex.ws_base_, off, ex.ws_cap_, static_cast<std::size_t>(T) * I);
@@ -2473,33 +2497,48 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
 
     if (options.enable_dynamic_cache && has_split_experts) {
         auto dc = std::make_unique<DynCacheState>();
-            dc->layout = checkpoint.expert_slot_layout();
-            dc->expert_loc.resize(n_layers);
-            dc->slot_expert.resize(n_layers);
-            dc->expert_score.resize(n_layers);
-            dc->expert_last_step.resize(n_layers);
-            dc->expert_promoting.resize(n_layers);
-            const std::size_t n_devs = checkpoint.devices().size();
-            for (std::uint32_t l = 0; l < n_layers; ++l) {
-                const auto& lw = checkpoint.layer(l);
-                dc->expert_loc[l] = lw.expert_loc;
-                dc->slot_expert[l].resize(n_devs);
-                for (std::size_t d = 0; d < n_devs; ++d) {
-                    dc->slot_expert[l][d].assign(lw.gpu_experts[d].size(), DynCacheState::kEmptySlot);
-                }
-                dc->expert_score[l].assign(c.n_routed_experts, 0.0f);
-                dc->expert_last_step[l].assign(c.n_routed_experts, 0u);
-                dc->expert_promoting[l].assign(c.n_routed_experts, 0u);
-                for (std::uint32_t e = 0; e < c.n_routed_experts; ++e) {
-                    const auto& loc = lw.expert_loc[e];
-                    if (loc.device_slot >= 0) {
-                        dc->slot_expert[l][static_cast<std::size_t>(loc.device_slot)][loc.expert_index] = e;
-                        const float pr = (e < lw.expert_prior.size()) ? lw.expert_prior[e] : 0.0f;
-                        dc->expert_score[l][e] = 1.0f + 400.0f * pr;
-                    }
-                }
-            }
+        dc->layout = checkpoint.expert_slot_layout();
+        const std::size_t n_devs = checkpoint.devices().size();
+        std::vector<std::vector<ExpertLocation>> init_loc(n_layers);
+        std::vector<std::vector<std::size_t>> dev_slot_counts(n_layers, std::vector<std::size_t>(n_devs, 0u));
+        std::vector<std::vector<std::size_t>> prot_counts(n_layers, std::vector<std::size_t>(n_devs, 0u));
+        std::vector<std::vector<float>> init_priors(n_layers);
+        for (std::uint32_t l = 0; l < n_layers; ++l) {
+            const auto& lw = checkpoint.layer(l);
+            init_loc[l] = lw.expert_loc;
+            init_priors[l] = lw.expert_prior;
             for (std::size_t d = 0; d < n_devs; ++d) {
+                dev_slot_counts[l][d] = lw.gpu_experts[d].size();
+                prot_counts[l][d] = checkpoint.gpu_protect_count(lw.gpu_experts[d].size());
+            }
+        }
+        dc->tracker.init(n_layers, c.n_routed_experts, n_devs, init_loc, dev_slot_counts, prot_counts,
+                         init_priors);
+        if (const char* tpath = std::getenv("SHELF_DS41_CACHE_TRACE"); tpath != nullptr && tpath[0] != '\0') {
+            dc->trace_fp = std::fopen(tpath, "w");
+            if (dc->trace_fp != nullptr) {
+                nlohmann::json meta = {
+                    {"n_layers", n_layers},
+                    {"n_experts", c.n_routed_experts},
+                    {"n_devs", n_devs},
+                    {"xfer_bytes", dc->layout.total_bytes},
+                    {"dev_slots", dev_slot_counts},
+                    {"protect", prot_counts},
+                    {"init_loc", nlohmann::json::array()},
+                    {"init_prior", init_priors},
+                };
+                for (std::uint32_t l = 0; l < n_layers; ++l) {
+                    nlohmann::json larr = nlohmann::json::array();
+                    for (std::uint32_t e = 0; e < c.n_routed_experts; ++e) {
+                        larr.push_back({init_loc[l][e].device_slot, init_loc[l][e].expert_index});
+                    }
+                    meta["init_loc"].push_back(std::move(larr));
+                }
+                const std::string line = meta.dump() + "\n";
+                std::fwrite(line.data(), 1u, line.size(), dc->trace_fp);
+            }
+        }
+        for (std::size_t d = 0; d < n_devs; ++d) {
                 auto ch = std::make_unique<DynCacheState::XferChannel>();
                 ch->device_id = checkpoint.devices()[d];
                 st = hip_check(hipSetDevice(ch->device_id), "hipSetDevice(xfer_init)", __FILE__, __LINE__);
@@ -2705,6 +2744,7 @@ Status Executor::reset() {
     stat_cpu_routes_ = 0u;
     stat_stream_routes_ = 0u;
     stat_cache_promotes_ = 0u;
+    if (dyn_cache_) dyn_cache_->tracker.reset_stats();
     stat_engram_ms_ = 0.0;
     prof_engram_gpu_ms_ = 0.0;
     prof_mhc_ms_ = 0.0;
@@ -2807,15 +2847,17 @@ void Executor::poll_dynamic_cache() {
     auto& dc = *dyn_cache_;
     for (std::size_t d = 0; d < dc.channels.size(); ++d) {
         auto& ch = *dc.channels[d];
-        if (ch.state.load(std::memory_order_acquire) == 2) {
+        const int st = ch.state.load(std::memory_order_acquire);
+        if (st == 2) {
             if (hipEventQuery(ch.done_ev) == hipSuccess) {
-                dc.expert_loc[ch.layer][ch.new_expert] =
-                    ExpertLocation{static_cast<std::int32_t>(d), ch.slot_idx};
-                dc.slot_expert[ch.layer][d][ch.slot_idx] = ch.new_expert;
-                dc.expert_promoting[ch.layer][ch.new_expert] = 0u;
+                dc.tracker.complete_promote(d, ch.layer, ch.slot_idx, ch.new_expert,
+                                            dc.layout.total_bytes, ch.xfer_us);
                 ch.state.store(0, std::memory_order_release);
                 ++stat_cache_promotes_;
             }
+        } else if (st == 3) {
+            dc.tracker.fail_promote(d, ch.layer, ch.slot_idx, ch.new_expert, ch.victim_expert);
+            ch.state.store(0, std::memory_order_release);
         }
     }
 }
@@ -2828,15 +2870,20 @@ void Executor::drain_dynamic_cache() {
         while (ch.state.load(std::memory_order_acquire) == 1) {
             std::this_thread::yield();
         }
-        if (ch.state.load(std::memory_order_acquire) == 2) {
+        const int st = ch.state.load(std::memory_order_acquire);
+        if (st == 2) {
             (void)hipSetDevice(ch.device_id);
-            (void)hipEventSynchronize(ch.done_ev);
-            dc.expert_loc[ch.layer][ch.new_expert] =
-                ExpertLocation{static_cast<std::int32_t>(d), ch.slot_idx};
-            dc.slot_expert[ch.layer][d][ch.slot_idx] = ch.new_expert;
-            dc.expert_promoting[ch.layer][ch.new_expert] = 0u;
+            if (hipEventSynchronize(ch.done_ev) == hipSuccess) {
+                dc.tracker.complete_promote(d, ch.layer, ch.slot_idx, ch.new_expert,
+                                            dc.layout.total_bytes, ch.xfer_us);
+                ++stat_cache_promotes_;
+            } else {
+                dc.tracker.fail_promote(d, ch.layer, ch.slot_idx, ch.new_expert, ch.victim_expert);
+            }
             ch.state.store(0, std::memory_order_release);
-            ++stat_cache_promotes_;
+        } else if (st == 3) {
+            dc.tracker.fail_promote(d, ch.layer, ch.slot_idx, ch.new_expert, ch.victim_expert);
+            ch.state.store(0, std::memory_order_release);
         }
     }
     if (ckpt_ != nullptr && !ckpt_->devices().empty()) {
@@ -2844,67 +2891,41 @@ void Executor::drain_dynamic_cache() {
     }
 }
 
-void Executor::maybe_promote_expert(std::uint32_t layer_idx) {
+void Executor::maybe_promote_expert(std::uint32_t layer_idx, bool is_prefill,
+                                    std::uint32_t tokens) {
     if (!dyn_cache_ || cpu_routes_.empty()) return;
     auto& dc = *dyn_cache_;
     const auto& lw = ckpt_->layer(layer_idx);
     const std::size_t n_devs = dc.channels.size();
 
-    std::size_t free_dev = n_devs;
-    for (std::size_t d = n_devs; d-- > 0;) {
+    std::vector<bool> dev_free(n_devs, false);
+    bool any_free = false;
+    for (std::size_t d = 0u; d < n_devs; ++d) {
         if (!lw.gpu_experts[d].empty() && dc.channels[d]->state.load(std::memory_order_acquire) == 0) {
-            free_dev = d;
-            break;
+            dev_free[d] = true;
+            any_free = true;
         }
     }
-    if (free_dev >= n_devs) return;
+    if (!any_free) return;
 
-    std::uint32_t best_cand = DynCacheState::kEmptySlot;
-    float best_cand_score = 1.99f;
-    for (const auto& rt : cpu_routes_) {
-        const std::uint32_t e = rt.expert;
-        if (dc.expert_loc[layer_idx][e].device_slot >= 0 || dc.expert_promoting[layer_idx][e] != 0u) {
-            continue;
-        }
-        const float sc = dc.expert_score[layer_idx][e];
-        if (sc > best_cand_score) {
-            best_cand_score = sc;
-            best_cand = e;
-        }
-    }
-    if (best_cand == DynCacheState::kEmptySlot) return;
+    std::vector<std::uint32_t> cands;
+    cands.reserve(cpu_routes_.size());
+    for (const auto& rt : cpu_routes_) cands.push_back(rt.expert);
 
-    const auto& slots = dc.slot_expert[layer_idx][free_dev];
-    const std::size_t n_slots = slots.size();
-    const std::size_t protect_lo = ckpt_->gpu_protect_count(n_slots);
-    std::uint32_t victim_slot = DynCacheState::kEmptySlot;
-    float victim_score = best_cand_score - 0.25f;
-    std::uint64_t victim_step = UINT64_MAX;
-    for (std::size_t s = protect_lo; s < n_slots; ++s) {
-        const std::uint32_t ve = slots[s];
-        if (ve == DynCacheState::kEmptySlot) continue;
-        if (dc.expert_last_step[layer_idx][ve] >= dc.step_clock) continue;
-        const float vsc = dc.expert_score[layer_idx][ve];
-        const std::uint64_t vst = dc.expert_last_step[layer_idx][ve];
-        if (vsc < victim_score || (vsc == victim_score && vst < victim_step)) {
-            victim_score = vsc;
-            victim_step = vst;
-            victim_slot = static_cast<std::uint32_t>(s);
-        }
-    }
-    if (victim_slot == DynCacheState::kEmptySlot) return;
+    const PromoteDecision dec = dc.tracker.select_promote(
+        layer_idx, is_prefill, cands, dev_free, dc.layout.total_bytes,
+        opt_.expert_cache_policy, tokens);
+    if (!dec.valid) return;
 
-    const std::uint32_t victim_e = slots[victim_slot];
-    dc.expert_loc[layer_idx][victim_e] = ExpertLocation{-1, victim_e};
-    dc.slot_expert[layer_idx][free_dev][victim_slot] = DynCacheState::kEmptySlot;
-    dc.expert_promoting[layer_idx][best_cand] = 1u;
-
-    auto& ch = *dc.channels[free_dev];
+    dc.tracker.reserve_promote(layer_idx, dec, dc.layout.total_bytes);
+    auto& ch = *dc.channels[dec.dev];
     ch.layer = layer_idx;
-    ch.slot_idx = victim_slot;
-    ch.new_expert = best_cand;
-    ch.dst_gpu_base = lw.gpu_experts[free_dev][victim_slot].slot_base;
-    ch.host_src = lw.host_experts[best_cand];
+    ch.slot_idx = dec.slot;
+    ch.new_expert = dec.new_expert;
+    ch.victim_expert = dec.victim_expert;
+    ch.xfer_us = 0.0;
+    ch.dst_gpu_base = lw.gpu_experts[dec.dev][dec.slot].slot_base;
+    ch.host_src = lw.host_experts[dec.new_expert];
     {
         std::lock_guard<std::mutex> lk(dc.mu);
         ch.state.store(1, std::memory_order_release);
@@ -3085,10 +3106,11 @@ Status Executor::emit_decode_pre_moe(std::uint32_t l, std::uint8_t*& shared_comp
                                     has_candidates);
             const std::uint32_t cand_blk = std::max(1u, c.candidate_block_size);
 
+            const bool use_idx_small = (opt_.index_small_opt != 0u);
             st = launch_index_score(d_iq_, shared_idx_k, kv_v41_, idx_k_row_bytes_, d_iw_,
                                     uses_cand ? d_cand_mask_ : nullptr, cand_blk, cand_words_stride_,
                                     d_idx_scores_, 1u, 0u, ratio, max_comp_len, c.index_n_heads,
-                                    c.index_head_dim, stream0_, d_decode_pos_);
+                                    c.index_head_dim, stream0_, d_decode_pos_, false, use_idx_small);
             if (!st.ok()) return st;
             if (is_cand_src) {
                 st = launch_select_candidate_blocks(d_idx_scores_, d_cand_mask_, cand_words_stride_,
@@ -3098,7 +3120,8 @@ Status Executor::emit_decode_pre_moe(std::uint32_t l, std::uint8_t*& shared_comp
                 has_candidates = true;
             }
             st = launch_index_topk(d_idx_scores_, d_topk_idxs_, 1u, 0u, ratio, max_comp_len,
-                                   c.index_topk, c.sliding_window, stream0_, d_decode_pos_);
+                                   c.index_topk, c.sliding_window, stream0_, d_decode_pos_,
+                                   use_idx_small);
             if (!st.ok()) return st;
         }
 
@@ -3127,7 +3150,8 @@ Status Executor::emit_decode_pre_moe(std::uint32_t l, std::uint8_t*& shared_comp
                                     lw.attn_sink, ratio > 0u ? d_topk_idxs_ : nullptr, d_o_, 1u, 0u,
                                     c.sliding_window, c.sliding_window, false,
                                     ratio > 0u ? c.index_topk : 0u, c.sliding_window, NH, HD,
-                                    stream0_, d_decode_pos_, ratio);
+                                    stream0_, d_decode_pos_, ratio, nullptr, false,
+                                    opt_.attn_kv_share != 0u, d_sa_split_out_, d_sa_split_ml_);
     } else {
         st = launch_sparse_attn(d_q_, reinterpret_cast<const std::uint16_t*>(d_win_kv_[l]),
                                 ratio > 0u ? reinterpret_cast<const std::uint16_t*>(shared_comp_kv) : nullptr,
@@ -3333,15 +3357,10 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
         ++stat_peer_prelaunch_calls_;
     }
     poll_dynamic_cache();
-    if (dyn_cache_ && layer_idx == 0u) {
-        ++dyn_cache_->step_clock;
-        if ((dyn_cache_->step_clock & 63u) == 0u) {
-            for (auto& row : dyn_cache_->expert_score) {
-                for (float& s : row) s *= 0.90f;
-            }
-        }
+    if (dyn_cache_) {
+        dyn_cache_->tracker.on_step_start(layer_idx, is_prefill_step, opt_.expert_cache_policy);
     }
-    const auto& cur_loc = dyn_cache_ ? dyn_cache_->expert_loc[layer_idx] : lw.expert_loc;
+    const auto& cur_loc = dyn_cache_ ? dyn_cache_->tracker.expert_loc[layer_idx] : lw.expert_loc;
     for (auto& dr : dev_routes_) dr.clear();
     cpu_routes_.clear();
     auto* rec_row = opt_.record_expert_profile
@@ -3373,8 +3392,11 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
                 ++(*rec_sub_row)[e];
             }
             if (dyn_cache_) {
-                dyn_cache_->expert_score[layer_idx][e] += 1.0f;
-                dyn_cache_->expert_last_step[layer_idx][e] = dyn_cache_->step_clock;
+                dyn_cache_->tracker.record_route(layer_idx, e, is_prefill_step, is_verify_step,
+                                                 tokens, opt_.expert_cache_policy);
+                if (dyn_cache_->trace_fp != nullptr) {
+                    dyn_cache_->trace_routes_buf.push_back(e);
+                }
             }
             const auto& loc = cur_loc[e];
             if (loc.device_slot >= 0) {
@@ -3389,6 +3411,18 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
                 ++stat_cpu_routes_;
             }
         }
+    }
+    if (dyn_cache_ && dyn_cache_->trace_fp != nullptr) {
+        std::lock_guard<std::mutex> lk(dyn_cache_->trace_mu);
+        std::fprintf(dyn_cache_->trace_fp, "{\"l\":%u,\"p\":%u,\"t\":%u,\"acc_w\":%.3f,\"r\":[",
+                     layer_idx, static_cast<std::uint32_t>(moe_phase), tokens,
+                     is_verify_step ? dyn_cache_->tracker.recent_verify_acc : 1.0);
+        for (std::size_t i = 0u; i < dyn_cache_->trace_routes_buf.size(); ++i) {
+            if (i > 0u) std::fputc(',', dyn_cache_->trace_fp);
+            std::fprintf(dyn_cache_->trace_fp, "%u", dyn_cache_->trace_routes_buf[i]);
+        }
+        std::fputs("]}\n", dyn_cache_->trace_fp);
+        dyn_cache_->trace_routes_buf.clear();
     }
 
     const auto t_mg0 = std::chrono::steady_clock::now();
@@ -3706,6 +3740,9 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
     }
     const auto t_cpu1 = std::chrono::steady_clock::now();
     const double cpu_ms = std::chrono::duration<double, std::milli>(t_cpu1 - t_cpu0).count();
+    if (dyn_cache_ && cpu_run_count > 0u) {
+        dyn_cache_->tracker.update_cpu_cost_sample(cpu_ms, cpu_run_count);
+    }
     if (opt_.profile) {
         prof_moe_cpu_ms_ += cpu_ms;
         if (moe_phase == MoePhase::Verify) prof_verify_moe_cpu_ms_ += cpu_ms;
@@ -3853,7 +3890,7 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
         st = launch_mhc_post(d_sub_out_, cur_h, d_post_, d_comb_, alt_h, tokens, c.hc_mult, H, stream0_);
         if (!st.ok()) return st;
     }
-    maybe_promote_expert(layer_idx);
+    maybe_promote_expert(layer_idx, is_prefill_step, tokens);
     if (opt_.profile) {
         st = hip_check(hipStreamSynchronize(stream0_), "hipStreamSynchronize(prof_moe)", __FILE__, __LINE__);
         if (!st.ok()) return st;
@@ -4309,11 +4346,13 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
                             (void)hipEventCreate(&pe3);
                             (void)hipEventRecord(pe0, stream0_);
                         }
+                        const bool use_idx_small =
+                            (opt_.index_small_opt != 0u && moe_phase != MoePhase::Prefill && b_toks <= 8u);
                         st = launch_index_score(iq_tile, shared_idx_k, kv_v41_, idx_k_row_bytes_, iw_tile,
                                                 cand_in, cand_blk, cand_words_stride_, d_idx_scores_,
                                                 b_toks, start_pos + tb, ratio, comp_len,
                                                 c.index_n_heads, c.index_head_dim, stream0_, nullptr,
-                                                opt_.sparse_opt != 0u);
+                                                opt_.sparse_opt != 0u, use_idx_small);
                         if (!st.ok()) return st;
                         if (opt_.profile) (void)hipEventRecord(pe1, stream0_);
                         if (is_cand_src) {
@@ -4329,7 +4368,7 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
                             d_topk_idxs_ + static_cast<std::size_t>(tb) * shared_comp_topk;
                         st = launch_index_topk(d_idx_scores_, topk_tile, b_toks, start_pos + tb, ratio,
                                                comp_len, shared_comp_topk, shared_comp_offset, stream0_, nullptr,
-                                               opt_.sparse_opt != 0u);
+                                               (opt_.sparse_opt != 0u) || use_idx_small);
                         if (!st.ok()) return st;
                         if (opt_.profile) {
                             (void)hipEventRecord(pe3, stream0_);
@@ -4390,13 +4429,16 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
             (void)hipEventRecord(sa0, stream0_);
         }
         if (kv_v41_) {
+            const bool use_kv_share =
+                (opt_.attn_kv_share != 0u && moe_phase != MoePhase::Prefill && count <= 8u);
             st = launch_sparse_attn_v41(d_q_, win_ptr, win_row_bytes_,
                                         ratio > 0u ? shared_comp_kv : nullptr, comp_row_bytes_,
                                         lw.attn_sink, ratio > 0u ? shared_topk_idxs : nullptr, d_o_,
                                         count, start_pos, c.sliding_window, win_len, prefill_direct,
                                         ratio > 0u ? shared_comp_topk : 0u,
                                         ratio > 0u ? shared_comp_offset : 0u, NH, HD, stream0_,
-                                        nullptr, 0u, split_win ? d_kv_packed_ : nullptr, false);
+                                        nullptr, 0u, split_win ? d_kv_packed_ : nullptr, false,
+                                        use_kv_share, d_sa_split_out_, d_sa_split_ml_);
             if (!st.ok()) return st;
             if (opt_.profile) {
                 (void)hipEventRecord(sa1, stream0_);
@@ -4683,6 +4725,7 @@ Status Executor::restore_prefix_checkpoint(const PrefixCheckpoint& cp) {
     stat_cpu_routes_ = 0u;
     stat_stream_routes_ = 0u;
     stat_cache_promotes_ = 0u;
+    if (dyn_cache_) dyn_cache_->tracker.reset_stats();
     stat_engram_ms_ = 0.0;
     prof_engram_gpu_ms_ = 0.0;
     prof_mhc_ms_ = 0.0;
@@ -6549,6 +6592,10 @@ Result<GenerationResult> Executor::generate(
             ++stat_spec_rounds_;
             stat_spec_proposed_ += cur_drafts;
             stat_spec_accepted_ += accepted;
+            if (dyn_cache_ && cur_drafts > 0u) {
+                dyn_cache_->tracker.update_verify_acc(
+                    static_cast<double>(accepted) / static_cast<double>(cur_drafts));
+            }
             const std::size_t vw = std::min<std::size_t>(verify_count, 8u);
             ++stat_verify_w_rounds_[vw];
             stat_verify_w_rows_[vw] += verify_count;
@@ -6738,6 +6785,7 @@ Result<GenerationResult> Executor::generate(
     out.stats.cpu_expert_routes = stat_cpu_routes_;
     out.stats.stream_expert_routes = stat_stream_routes_;
     out.stats.cache_promotes = stat_cache_promotes_;
+    if (dyn_cache_) out.stats.cache_stats = dyn_cache_->tracker.stats;
     out.stats.spec_rounds = stat_spec_rounds_;
     out.stats.spec_proposed = stat_spec_proposed_;
     out.stats.spec_accepted = stat_spec_accepted_;
