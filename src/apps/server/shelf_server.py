@@ -704,6 +704,12 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--sampling-opt", str(opts.sampling_opt)]
         if getattr(opts, "index_small_opt", None) is not None:
             argv += ["--index-small-opt", str(opts.index_small_opt)]
+        if getattr(opts, "index_prefill_wmma", None) is not None:
+            argv += ["--index-prefill-wmma", str(opts.index_prefill_wmma)]
+        if getattr(opts, "host_expert_advise", None) is not None:
+            argv += ["--host-expert-advise", opts.host_expert_advise]
+        if getattr(opts, "host_expert_willneed_mib", None) is not None:
+            argv += ["--host-expert-willneed-mib", str(opts.host_expert_willneed_mib)]
         if getattr(opts, "attn_kv_share", None) is not None:
             argv += ["--attn-kv-share", str(opts.attn_kv_share)]
         if getattr(opts, "expert_cache_policy", None) is not None:
@@ -1831,6 +1837,12 @@ def build_server_parser(basic_only: bool = False):
                         help="DeepSeek-V4.1 温度付き Sampling 最適化（0=従来, 1=疎分布+Draft q再利用）")
     parser.add_argument("--index-small-opt", type=int, choices=(0, 1), default=None,
                         help="DeepSeek-V4.1 Decode/Verify 小バッチ Indexer 最適化（0=従来, 1=WMMA+共有K）")
+    parser.add_argument("--index-prefill-wmma", type=int, choices=(0, 1), default=None,
+                        help="DeepSeek-V4.1 Prefill 1..15行タイルへの WMMA+共有K Indexer 適用（既定 0）")
+    parser.add_argument("--host-expert-advise", choices=("off", "seq", "willneed"), default=None,
+                        help="DeepSeek-V4.1 ホスト常駐 Expert mmap への madvise 助言（既定 off）")
+    parser.add_argument("--host-expert-willneed-mib", type=int, default=None,
+                        help="DeepSeek-V4.1 --host-expert-advise willneed 時の上限容量 (MiB, 既定 4096)")
     parser.add_argument("--attn-kv-share", type=int, choices=(0, 1), default=None,
                         help="DeepSeek-V4.1 Sparse Attention ヘッド間 KV 共有（0=従来, 1=4ヘッド共有+Split-KV）")
     parser.add_argument("--expert-cache-policy", choices=("legacy", "phase", "cost", "auto"), default=None,
@@ -1899,6 +1911,9 @@ def parse_args(argv=None):
                 or opts.sparse_opt is not None
                 or opts.sampling_opt is not None
                 or opts.index_small_opt is not None
+                or opts.index_prefill_wmma is not None
+                or opts.host_expert_advise is not None
+                or opts.host_expert_willneed_mib is not None
                 or opts.attn_kv_share is not None
                 or opts.expert_cache_policy is not None
                 or opts.spec_policy is not None
@@ -2060,6 +2075,8 @@ def parse_args(argv=None):
         parser.error("--gpu-protect-ratio must be between 0.0 and 1.0")
     if opts.expert_vram_margin_mib is not None and opts.expert_vram_margin_mib < 0:
         parser.error("--expert-vram-margin-mib must be >= 0")
+    if opts.host_expert_willneed_mib is not None and opts.host_expert_willneed_mib < 0:
+        parser.error("--host-expert-willneed-mib must be >= 0")
     if opts.expert_vram_margin_mib and opts.gpu_experts:
         parser.error("--expert-vram-margin-mib cannot be combined with --gpu-experts")
     if opts.dfly_drafts is None:
@@ -2241,6 +2258,9 @@ async def _serve(opts) -> int:
             opts.sparse_opt is not None or
             opts.sampling_opt is not None or
             opts.index_small_opt is not None or
+            opts.index_prefill_wmma is not None or
+            opts.host_expert_advise is not None or
+            opts.host_expert_willneed_mib is not None or
             opts.attn_kv_share is not None or
             opts.expert_cache_policy is not None or
             opts.spec_policy is not None or

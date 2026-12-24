@@ -82,6 +82,7 @@ struct ExecutorOptions {
     std::uint32_t sparse_opt = 0u;
     std::uint32_t sampling_opt = 0u;
     std::uint32_t index_small_opt = 0u;
+    std::uint32_t index_prefill_wmma = 0u;
     std::uint32_t attn_kv_share = 0u;
     ExpertCachePolicy expert_cache_policy = ExpertCachePolicy::Legacy;
     SpecPolicy spec_policy = SpecPolicy::Fixed;
@@ -224,6 +225,7 @@ struct GenerationStats {
     std::uint64_t prof_idx_topk_calls = 0;
     std::uint64_t prof_idx_topk_large = 0;
     std::uint64_t prof_idx_comp_len_sum = 0;
+    std::uint64_t prof_idx_tile_hist[4]{};
     double sampling_cpu_ms = 0.0;
     std::uint64_t sampling_q_reused = 0;
     std::uint64_t sampling_draft_logits_saved_bytes = 0;
@@ -356,6 +358,7 @@ class Executor {
     std::uint32_t sparse_opt() const noexcept { return opt_.sparse_opt; }
     std::uint32_t sampling_opt() const noexcept { return opt_.sampling_opt; }
     std::uint32_t index_small_opt() const noexcept { return opt_.index_small_opt; }
+    std::uint32_t index_prefill_wmma() const noexcept { return opt_.index_prefill_wmma; }
     std::uint32_t attn_kv_share() const noexcept { return opt_.attn_kv_share; }
     ExpertCachePolicy expert_cache_policy() const noexcept { return opt_.expert_cache_policy; }
     SpecPolicy spec_policy() const noexcept { return opt_.spec_policy; }
@@ -642,6 +645,7 @@ class Executor {
     std::uint64_t prof_idx_topk_calls_ = 0;
     std::uint64_t prof_idx_topk_large_ = 0;
     std::uint64_t prof_idx_comp_len_sum_ = 0;
+    std::uint64_t prof_idx_tile_hist_[4]{};
     std::uint64_t stat_spec_rounds_ = 0;
     std::uint64_t stat_spec_proposed_ = 0;
     std::uint64_t stat_spec_accepted_ = 0;

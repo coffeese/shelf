@@ -168,6 +168,9 @@ class DeepSeek41ServerTest(unittest.TestCase):
             "--sparse-opt", "1",
             "--sampling-opt", "1",
             "--index-small-opt", "1",
+            "--index-prefill-wmma", "1",
+            "--host-expert-advise", "willneed",
+            "--host-expert-willneed-mib", "2048",
             "--attn-kv-share", "1",
             "--expert-cache-policy", "auto",
             "--spec-policy", "auto",
@@ -187,6 +190,9 @@ class DeepSeek41ServerTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--sparse-opt") + 1], "1")
         self.assertEqual(argv[argv.index("--sampling-opt") + 1], "1")
         self.assertEqual(argv[argv.index("--index-small-opt") + 1], "1")
+        self.assertEqual(argv[argv.index("--index-prefill-wmma") + 1], "1")
+        self.assertEqual(argv[argv.index("--host-expert-advise") + 1], "willneed")
+        self.assertEqual(argv[argv.index("--host-expert-willneed-mib") + 1], "2048")
         self.assertEqual(argv[argv.index("--attn-kv-share") + 1], "1")
         self.assertEqual(argv[argv.index("--expert-cache-policy") + 1], "auto")
         self.assertEqual(argv[argv.index("--spec-policy") + 1], "auto")
@@ -212,6 +218,9 @@ class DeepSeek41ServerTest(unittest.TestCase):
                 ["--sparse-opt", "1"],
                 ["--sampling-opt", "1"],
                 ["--index-small-opt", "1"],
+                ["--index-prefill-wmma", "1"],
+                ["--host-expert-advise", "seq"],
+                ["--host-expert-willneed-mib", "1024"],
                 ["--attn-kv-share", "1"],
                 ["--expert-cache-policy", "phase"],
                 ["--spec-policy", "auto"],

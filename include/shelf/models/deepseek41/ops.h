@@ -185,7 +185,7 @@ Status launch_index_score(const std::uint16_t* q, const void* k_cache, bool k_is
                           std::uint32_t comp_len, std::uint32_t index_heads,
                           std::uint32_t index_head_dim, hipStream_t stream,
                           const std::uint32_t* d_pos = nullptr, bool opt_shared_k = false,
-                          bool opt_small = false);
+                          bool opt_small = false, bool opt_prefill_all_widths = false);
 
 Status launch_select_candidate_blocks(const float* scores, std::uint32_t* cand_bits_out,
                                       std::uint32_t cand_words_stride, std::uint32_t tokens,

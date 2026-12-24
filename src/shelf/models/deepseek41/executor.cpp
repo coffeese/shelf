@@ -2861,6 +2861,7 @@ Status Executor::reset() {
     prof_idx_topk_calls_ = 0u;
     prof_idx_topk_large_ = 0u;
     prof_idx_comp_len_sum_ = 0u;
+    std::memset(prof_idx_tile_hist_, 0, sizeof(prof_idx_tile_hist_));
     stat_spec_rounds_ = 0;
     stat_spec_proposed_ = 0;
     stat_spec_accepted_ = 0;
@@ -4559,11 +4560,17 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
                         }
                         const bool use_idx_small =
                             (opt_.index_small_opt != 0u && moe_phase != MoePhase::Prefill && b_toks <= 8u);
+                        const bool use_idx_pf_all =
+                            (opt_.index_prefill_wmma != 0u && moe_phase == MoePhase::Prefill);
+                        if (opt_.profile) {
+                            const std::size_t hb = (b_toks <= 8u) ? 0u : (b_toks <= 15u) ? 1u : (b_toks <= 31u) ? 2u : 3u;
+                            ++prof_idx_tile_hist_[hb];
+                        }
                         st = launch_index_score(iq_tile, shared_idx_k, kv_v41_, idx_k_row_bytes_, iw_tile,
                                                 cand_in, cand_blk, cand_words_stride_, d_idx_scores_,
                                                 b_toks, start_pos + tb, ratio, comp_len,
                                                 c.index_n_heads, c.index_head_dim, stream0_, nullptr,
-                                                opt_.sparse_opt != 0u, use_idx_small);
+                                                opt_.sparse_opt != 0u, use_idx_small, use_idx_pf_all);
                         if (!st.ok()) return st;
                         if (opt_.profile) (void)hipEventRecord(pe1, stream0_);
                         if (is_cand_src) {
@@ -4999,6 +5006,7 @@ Status Executor::restore_prefix_checkpoint(const PrefixCheckpoint& cp) {
     prof_idx_topk_calls_ = 0u;
     prof_idx_topk_large_ = 0u;
     prof_idx_comp_len_sum_ = 0u;
+    std::memset(prof_idx_tile_hist_, 0, sizeof(prof_idx_tile_hist_));
     stat_spec_rounds_ = 0u;
     stat_spec_proposed_ = 0u;
     stat_spec_accepted_ = 0u;
@@ -7223,6 +7231,7 @@ Result<GenerationResult> Executor::generate(
     out.stats.prof_idx_topk_calls = prof_idx_topk_calls_;
     out.stats.prof_idx_topk_large = prof_idx_topk_large_;
     out.stats.prof_idx_comp_len_sum = prof_idx_comp_len_sum_;
+    std::memcpy(out.stats.prof_idx_tile_hist, prof_idx_tile_hist_, sizeof(prof_idx_tile_hist_));
     if (ckpt_ != nullptr && ckpt_->engram().enabled()) {
         out.stats.engram_io_stats = ckpt_->engram().io_stats();
     }

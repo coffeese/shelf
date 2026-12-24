@@ -5127,6 +5127,131 @@ int test_p31_spec_policy() {
     return ok ? 0 : 1;
 }
 
+int test_p36_index_prefill_wmma_parity() {
+    bool ok = true;
+    constexpr std::uint32_t H = 32u;
+    constexpr std::uint32_t D = 128u;
+    constexpr std::uint32_t cand_blk = 8u;
+    hipStream_t strm = nullptr;
+    if (hipStreamCreate(&strm) != hipSuccess) return 1;
+    std::mt19937 rng(3636u);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    auto run_case = [&](std::uint32_t tokens, std::uint32_t clen, std::uint32_t ratio,
+                        bool is_fp4, bool use_cand, bool unaligned_k) {
+        const std::uint32_t start_pos = (clen > 0u) ? (clen * ratio - 1u) : 0u;
+        const std::uint32_t max_clen = std::max(clen, 1u);
+        const std::uint32_t n_blk = (max_clen + cand_blk - 1u) / cand_blk;
+        const std::uint32_t stride = std::max(1u, (n_blk + 31u) >> 5);
+        const std::uint32_t k_rb = v41_idx_k_row_bytes(D);
+
+        std::vector<std::uint16_t> hq(static_cast<std::size_t>(tokens) * H * D);
+        std::vector<std::uint16_t> hw(static_cast<std::size_t>(tokens) * H);
+        std::vector<std::uint16_t> hk(static_cast<std::size_t>(max_clen) * D);
+        std::vector<std::uint32_t> hc(static_cast<std::size_t>(tokens) * stride, 0xFFFFFFFFu);
+        for (auto& v : hq) v = f32_to_bf16(dist(rng));
+        for (auto& v : hw) v = f32_to_bf16(dist(rng));
+        for (auto& v : hk) v = f32_to_bf16(dist(rng));
+        if (use_cand) {
+            for (std::uint32_t t = 0u; t < tokens; ++t) {
+                for (std::uint32_t w = 0u; w < stride; ++w) {
+                    hc[static_cast<std::size_t>(t) * stride + w] = (w & 1u) ? 0x0F0F0F0Fu : 0xAAAA5555u;
+                }
+            }
+        }
+        std::uint16_t *dq = nullptr, *dw = nullptr, *dk16 = nullptr;
+        std::uint8_t* dk4 = nullptr;
+        std::uint32_t* dc = nullptr;
+        float *ds0 = nullptr, *ds1 = nullptr;
+        std::int32_t *di0 = nullptr, *di1 = nullptr;
+        const std::size_t out_n = static_cast<std::size_t>(tokens) * max_clen;
+        (void)hipMalloc(&dq, hq.size() * 2u);
+        (void)hipMalloc(&dw, hw.size() * 2u);
+        (void)hipMalloc(&dk16, hk.size() * 2u + 16u);
+        (void)hipMalloc(&dc, hc.size() * 4u);
+        (void)hipMalloc(&ds0, out_n * 4u);
+        (void)hipMalloc(&ds1, out_n * 4u);
+        (void)hipMemset(ds0, 0x7f, out_n * 4u);
+        (void)hipMemset(ds1, 0x7f, out_n * 4u);
+        (void)hipMemcpy(dq, hq.data(), hq.size() * 2u, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dw, hw.data(), hw.size() * 2u, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dk16, hk.data(), hk.size() * 2u, hipMemcpyHostToDevice);
+        (void)hipMemcpy(dc, hc.data(), hc.size() * 4u, hipMemcpyHostToDevice);
+        const void* kptr = unaligned_k ? static_cast<const void*>(reinterpret_cast<const std::uint8_t*>(dk16) + 2u)
+                                       : static_cast<const void*>(dk16);
+        if (is_fp4) {
+            (void)hipMalloc(&dk4, static_cast<std::size_t>(max_clen) * k_rb + 16u);
+            auto stq = launch_kv_quant_fp4_pack(dk16, dk4, max_clen, D, k_rb, 32u, false, strm);
+            if (!stq.ok()) ok = false;
+            kptr = unaligned_k ? static_cast<const void*>(dk4 + 1u) : static_cast<const void*>(dk4);
+        }
+        auto st0 = launch_index_score(dq, kptr, is_fp4, k_rb, dw, use_cand ? dc : nullptr, cand_blk, stride,
+                                      ds0, tokens, start_pos, ratio, clen, H, D, strm, nullptr, true, false, false);
+        auto st1 = launch_index_score(dq, kptr, is_fp4, k_rb, dw, use_cand ? dc : nullptr, cand_blk, stride,
+                                      ds1, tokens, start_pos, ratio, clen, H, D, strm, nullptr, true, false, true);
+        if (!st0.ok() || !st1.ok()) {
+            std::fprintf(stderr, "p36 launch fail tok=%u clen=%u\n", tokens, clen);
+            ok = false;
+        }
+        const std::uint32_t k_out = std::min(512u, clen);
+        if (clen > 0u) {
+            (void)hipMalloc(&di0, static_cast<std::size_t>(tokens) * k_out * 4u);
+            (void)hipMalloc(&di1, static_cast<std::size_t>(tokens) * k_out * 4u);
+            if (!launch_index_topk(ds0, di0, tokens, start_pos, ratio, clen, k_out, 128u, strm, nullptr, true).ok() ||
+                !launch_index_topk(ds1, di1, tokens, start_pos, ratio, clen, k_out, 128u, strm, nullptr, true).ok()) {
+                ok = false;
+            }
+        }
+        (void)hipStreamSynchronize(strm);
+        if (clen > 0u) {
+            const std::size_t chk_n = static_cast<std::size_t>(tokens) * clen;
+            std::vector<float> s0(chk_n), s1(chk_n);
+            (void)hipMemcpy(s0.data(), ds0, chk_n * 4u, hipMemcpyDeviceToHost);
+            (void)hipMemcpy(s1.data(), ds1, chk_n * 4u, hipMemcpyDeviceToHost);
+            double diff2 = 0.0, ref2 = 0.0;
+            for (std::size_t i = 0u; i < chk_n; ++i) {
+                if (std::isinf(s0[i]) != std::isinf(s1[i])) {
+                    std::fprintf(stderr, "p36 mask mismatch tok=%u clen=%u fp4=%d cand=%d i=%zu\n",
+                                 tokens, clen, is_fp4 ? 1 : 0, use_cand ? 1 : 0, i);
+                    ok = false;
+                    break;
+                }
+                if (std::isinf(s0[i])) continue;
+                const double d = static_cast<double>(s0[i]) - static_cast<double>(s1[i]);
+                diff2 += d * d;
+                ref2 += static_cast<double>(s0[i]) * static_cast<double>(s0[i]);
+            }
+            const double rel_l2 = (ref2 > 0.0) ? std::sqrt(diff2 / ref2) : 0.0;
+            if (rel_l2 > 1e-4) {
+                std::fprintf(stderr, "p36 score rel_l2=%.6g tok=%u clen=%u fp4=%d cand=%d\n",
+                             rel_l2, tokens, clen, is_fp4 ? 1 : 0, use_cand ? 1 : 0);
+                ok = false;
+            }
+        }
+        (void)hipFree(dq);
+        (void)hipFree(dw);
+        (void)hipFree(dk16);
+        if (dk4) (void)hipFree(dk4);
+        (void)hipFree(dc);
+        (void)hipFree(ds0);
+        (void)hipFree(ds1);
+        if (di0) (void)hipFree(di0);
+        if (di1) (void)hipFree(di1);
+    };
+
+    for (std::uint32_t tok : {1u, 7u, 8u, 9u, 12u, 15u, 16u, 17u, 31u, 32u, 33u}) {
+        run_case(tok, 513u, 1u, true, true, false);
+    }
+    for (std::uint32_t clen : {0u, 1u, 511u, 512u, 513u}) {
+        run_case(12u, clen, 2u, true, false, false);
+        run_case(9u, clen, 1u, false, true, false);
+    }
+    run_case(12u, 513u, 1u, true, false, true);
+    (void)hipStreamDestroy(strm);
+    std::fprintf(stderr, "p36_index_prefill_wmma_parity: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main() {
     if (test_cpu_mxfp4_moe() != 0) return 1;
     if (test_config_and_engram_nvme() != 0) return 1;
@@ -5156,5 +5281,6 @@ int main() {
     if (test_p25_cache_policy_invariants() != 0) return 1;
     if (test_p30_cache_policy_auto() != 0) return 1;
     if (test_p31_spec_policy() != 0) return 1;
+    if (test_p36_index_prefill_wmma_parity() != 0) return 1;
     return 0;
 }

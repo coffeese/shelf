@@ -108,6 +108,9 @@ void print_usage(FILE* fp) {
         "  --sparse-opt 0|1 (default 0)\n"
         "  --sampling-opt 0|1 (default 0)\n"
         "  --index-small-opt 0|1 (default 0)\n"
+        "  --index-prefill-wmma 0|1 (default 0)\n"
+        "  --host-expert-advise off|seq|willneed (default off)\n"
+        "  --host-expert-willneed-mib M (default 4096)\n"
         "  --attn-kv-share 0|1 (default 0)\n"
         "  --expert-cache-policy legacy|phase|cost|auto (default legacy)\n"
         "  --spec-policy fixed|auto|single (default fixed)\n"
@@ -996,6 +999,34 @@ int run_compute(int argc, char** argv) {
                 exec_opt.index_small_opt > 1u) {
                 return 2;
             }
+        } else if (arg == "--index-prefill-wmma") {
+            std::string_view v;
+            if (!need_val(v) || !parse_u32(v, exec_opt.index_prefill_wmma) ||
+                exec_opt.index_prefill_wmma > 1u) {
+                return 2;
+            }
+        } else if (arg == "--host-expert-advise") {
+            std::string_view v;
+            if (!need_val(v)) return 2;
+            if (v == "off") {
+                load_opt.host_expert_advise = HostExpertAdvise::Off;
+            } else if (v == "seq") {
+                load_opt.host_expert_advise = HostExpertAdvise::Sequential;
+            } else if (v == "willneed") {
+                load_opt.host_expert_advise = HostExpertAdvise::WillNeed;
+            } else {
+                return 2;
+            }
+        } else if (arg == "--host-expert-willneed-mib") {
+            std::string_view v;
+            std::uint64_t mib = 0u;
+            if (!need_val(v)) return 2;
+            const auto res = std::from_chars(v.data(), v.data() + v.size(), mib);
+            if (res.ec != std::errc{} || res.ptr != v.data() + v.size() ||
+                mib > (std::numeric_limits<std::size_t>::max() >> 20)) {
+                return 2;
+            }
+            load_opt.host_expert_willneed_mib = mib;
         } else if (arg == "--attn-kv-share") {
             std::string_view v;
             if (!need_val(v) || !parse_u32(v, exec_opt.attn_kv_share) ||
@@ -1230,6 +1261,12 @@ int run_compute(int argc, char** argv) {
     if (load_opt.expert_vram_margin_mib > 0u) {
         std::fprintf(stderr, " vram_margin=%lluMiB",
                      static_cast<unsigned long long>(load_opt.expert_vram_margin_mib));
+    }
+    if (ckpt.host_advise_experts() > 0u) {
+        std::fprintf(stderr, " host_advise=%s(%lluexp,%.2fGiB)",
+                     load_opt.host_expert_advise == HostExpertAdvise::WillNeed ? "willneed" : "seq",
+                     static_cast<unsigned long long>(ckpt.host_advise_experts()),
+                     static_cast<double>(ckpt.host_advise_bytes()) / (1024.0 * 1024.0 * 1024.0));
     }
     std::fprintf(stderr, "\n");
 
@@ -1573,7 +1610,7 @@ int run_compute(int argc, char** argv) {
                 }
                 std::fprintf(stderr, "\n");
                 std::fprintf(stderr,
-                             "deepseek41 attn_diag: score=%.1f(calls=%llu) cand=%.1f topk=%.1f(calls=%llu,large=%llu,avg_clen=%.0f) sparse_attn=%.1f\n",
+                             "deepseek41 attn_diag: score=%.1f(calls=%llu) cand=%.1f topk=%.1f(calls=%llu,large=%llu,avg_clen=%.0f) sparse_attn=%.1f tile_hist=%llu,%llu,%llu,%llu\n",
                              stats.prof_idx_score_ms,
                              static_cast<unsigned long long>(stats.prof_idx_score_calls),
                              stats.prof_idx_cand_ms,
@@ -1584,7 +1621,11 @@ int run_compute(int argc, char** argv) {
                                  ? (static_cast<double>(stats.prof_idx_comp_len_sum) /
                                     static_cast<double>(stats.prof_idx_topk_calls))
                                  : 0.0,
-                             stats.prof_sparse_attn_ms);
+                             stats.prof_sparse_attn_ms,
+                             static_cast<unsigned long long>(stats.prof_idx_tile_hist[0]),
+                             static_cast<unsigned long long>(stats.prof_idx_tile_hist[1]),
+                             static_cast<unsigned long long>(stats.prof_idx_tile_hist[2]),
+                             static_cast<unsigned long long>(stats.prof_idx_tile_hist[3]));
             }
         }
         if (exec_opt.profile && !ckpt.devices().empty()) {

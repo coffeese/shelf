@@ -914,6 +914,8 @@ Checkpoint::Checkpoint(Checkpoint&& other) noexcept
       expert_layout_(other.expert_layout_),
       gpu_protect_ratio_(other.gpu_protect_ratio_),
       masked_expert_count_(other.masked_expert_count_),
+      host_advise_experts_(other.host_advise_experts_),
+      host_advise_bytes_(other.host_advise_bytes_),
       layers_(std::move(other.layers_)),
       dspark_(std::move(other.dspark_)) {
     other.pools_.clear();
@@ -925,6 +927,8 @@ Checkpoint::Checkpoint(Checkpoint&& other) noexcept
     other.head_codes_ = nullptr;
     other.head_scales_ = nullptr;
     other.masked_expert_count_ = 0u;
+    other.host_advise_experts_ = 0u;
+    other.host_advise_bytes_ = 0u;
     other.dspark_ = DSparkWeights{};
 }
 
@@ -947,6 +951,8 @@ Checkpoint& Checkpoint::operator=(Checkpoint&& other) noexcept {
         expert_layout_ = other.expert_layout_;
         gpu_protect_ratio_ = other.gpu_protect_ratio_;
         masked_expert_count_ = other.masked_expert_count_;
+        host_advise_experts_ = other.host_advise_experts_;
+        host_advise_bytes_ = other.host_advise_bytes_;
         layers_ = std::move(other.layers_);
         dspark_ = std::move(other.dspark_);
         other.pools_.clear();
@@ -958,6 +964,8 @@ Checkpoint& Checkpoint::operator=(Checkpoint&& other) noexcept {
         other.head_codes_ = nullptr;
         other.head_scales_ = nullptr;
         other.masked_expert_count_ = 0u;
+        other.host_advise_experts_ = 0u;
+        other.host_advise_bytes_ = 0u;
         other.dspark_ = DSparkWeights{};
     }
     return *this;
@@ -1564,6 +1572,62 @@ Result<Checkpoint> Checkpoint::load(const std::string& model_dir, const LoadOpti
                 lw.expert_loc[e] = ExpertLocation{static_cast<std::int32_t>(d),
                                                   static_cast<std::uint32_t>(lw.gpu_experts[d].size())};
                 lw.gpu_experts[d].push_back(ex_res.value());
+            }
+        }
+    }
+
+    if (options.host_expert_advise != HostExpertAdvise::Off) {
+        auto advise_range = [](const void* ptr, std::size_t bytes, int advice) {
+            if (ptr == nullptr || bytes == 0u) return;
+            const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(ptr);
+            const std::uintptr_t aligned = addr & ~std::uintptr_t{4095u};
+            const std::size_t len = bytes + static_cast<std::size_t>(addr - aligned);
+            (void)::madvise(reinterpret_cast<void*>(aligned), len, advice);
+        };
+        auto advise_expert = [&](const HostMxfp4Expert& ex, int advice) {
+            advise_range(ex.w1.codes, static_cast<std::size_t>(ex.w1.out_dim) * (ex.w1.in_dim / 2u), advice);
+            advise_range(ex.w1.scales, static_cast<std::size_t>(ex.w1.out_dim) * (ex.w1.in_dim / 32u), advice);
+            advise_range(ex.w2.codes, static_cast<std::size_t>(ex.w2.out_dim) * (ex.w2.in_dim / 2u), advice);
+            advise_range(ex.w2.scales, static_cast<std::size_t>(ex.w2.out_dim) * (ex.w2.in_dim / 32u), advice);
+            advise_range(ex.w3.codes, static_cast<std::size_t>(ex.w3.out_dim) * (ex.w3.in_dim / 2u), advice);
+            advise_range(ex.w3.scales, static_cast<std::size_t>(ex.w3.out_dim) * (ex.w3.in_dim / 32u), advice);
+        };
+        if (options.host_expert_advise == HostExpertAdvise::Sequential) {
+            for (std::uint32_t l = 0; l < ckpt.active_layers_; ++l) {
+                const auto& lw = ckpt.layers_[l];
+                for (std::uint32_t e = 0; e < c.n_routed_experts; ++e) {
+                    if (lw.expert_loc[e].device_slot < 0 && is_kept(l, e)) {
+                        advise_expert(lw.host_experts[e], MADV_SEQUENTIAL);
+                        ++ckpt.host_advise_experts_;
+                        ckpt.host_advise_bytes_ += one_expert_bytes;
+                    }
+                }
+            }
+        } else if (options.host_expert_advise == HostExpertAdvise::WillNeed) {
+            struct HostCand {
+                float p;
+                std::uint32_t l;
+                std::uint32_t e;
+            };
+            std::vector<HostCand> hcands;
+            for (std::uint32_t l = 0; l < ckpt.active_layers_; ++l) {
+                const auto& lw = ckpt.layers_[l];
+                for (std::uint32_t e = 0; e < c.n_routed_experts; ++e) {
+                    if (lw.expert_loc[e].device_slot < 0 && is_kept(l, e)) {
+                        hcands.push_back(HostCand{lw.expert_prior[e], l, e});
+                    }
+                }
+            }
+            std::stable_sort(hcands.begin(), hcands.end(),
+                             [](const HostCand& a, const HostCand& b) { return a.p > b.p; });
+            const std::size_t budget = static_cast<std::size_t>(options.host_expert_willneed_mib) << 20;
+            std::size_t used = 0u;
+            for (const auto& hc : hcands) {
+                if (used + one_expert_bytes > budget) break;
+                advise_expert(ckpt.layers_[hc.l].host_experts[hc.e], MADV_WILLNEED);
+                used += one_expert_bytes;
+                ++ckpt.host_advise_experts_;
+                ckpt.host_advise_bytes_ += one_expert_bytes;
             }
         }
     }

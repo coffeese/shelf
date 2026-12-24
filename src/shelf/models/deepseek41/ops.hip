@@ -6829,7 +6829,7 @@ Status launch_index_score(const std::uint16_t* q, const void* k_cache, bool k_is
                           std::uint32_t comp_len, std::uint32_t index_heads,
                           std::uint32_t index_head_dim, hipStream_t stream,
                           const std::uint32_t* d_pos, bool opt_shared_k,
-                          bool opt_small) {
+                          bool opt_small, bool opt_prefill_all_widths) {
     if (tokens == 0u || comp_len == 0u) return Status::make_ok();
     const bool q_aligned = (reinterpret_cast<std::uintptr_t>(q) & 15u) == 0u;
     const bool k_aligned =
@@ -6867,7 +6867,8 @@ Status launch_index_score(const std::uint16_t* q, const void* k_cache, bool k_is
             return hip_check(hipGetLastError(), "index_score_small_shared_k_kernel", __FILE__, __LINE__);
         }
     }
-    if (tokens >= 16u && d_pos == nullptr && index_heads == 32u && index_head_dim == 128u &&
+    if (((tokens >= 16u) || (opt_prefill_all_widths && opt_shared_k && tokens >= 1u)) &&
+        d_pos == nullptr && index_heads == 32u && index_head_dim == 128u &&
         (cand_bits == nullptr || cand_block_size > 0u) && q_aligned && k_aligned) {
         const dim3 grid((comp_len + 127u) / 128u, (tokens + 7u) / 8u);
         if (opt_shared_k) {

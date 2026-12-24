@@ -107,6 +107,12 @@ struct LayerWeights {
     std::vector<float> expert_prior;
 };
 
+enum class HostExpertAdvise : std::uint8_t {
+    Off = 0,
+    Sequential = 1,
+    WillNeed = 2,
+};
+
 struct LoadOptions {
     std::vector<int> devices = {0};
     std::vector<std::uint32_t> gpu_experts_per_layer;
@@ -127,6 +133,8 @@ struct LoadOptions {
     std::size_t primary_reserve_bytes = std::size_t{1024} << 20;
     std::size_t peer_reserve_bytes = std::size_t{256} << 20;
     std::uint64_t expert_vram_margin_mib = 0u;
+    HostExpertAdvise host_expert_advise = HostExpertAdvise::Off;
+    std::uint64_t host_expert_willneed_mib = 4096u;
 };
 
 struct DSparkWeights {
@@ -184,6 +192,8 @@ class Checkpoint {
     float gpu_protect_ratio() const noexcept { return gpu_protect_ratio_; }
     std::size_t gpu_protect_count(std::size_t n_slots) const noexcept;
     std::uint32_t masked_expert_count() const noexcept { return masked_expert_count_; }
+    std::uint64_t host_advise_experts() const noexcept { return host_advise_experts_; }
+    std::size_t host_advise_bytes() const noexcept { return host_advise_bytes_; }
     std::size_t device_used_bytes(std::size_t slot) const noexcept { return pools_[slot].offset; }
     std::size_t device_expert_count(std::size_t slot) const noexcept {
         std::size_t total = 0;
@@ -218,6 +228,8 @@ class Checkpoint {
     ExpertSlotLayout expert_layout_{};
     float gpu_protect_ratio_ = 1.0f / 3.0f;
     std::uint32_t masked_expert_count_ = 0u;
+    std::uint64_t host_advise_experts_ = 0u;
+    std::size_t host_advise_bytes_ = 0u;
     std::vector<LayerWeights> layers_;
     DSparkWeights dspark_{};
 };
