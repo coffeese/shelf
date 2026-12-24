@@ -8,6 +8,7 @@
 #include <immintrin.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
 #include <thread>
 #include <vector>
 
@@ -856,6 +857,61 @@ std::vector<std::uint32_t> detect_physical_cpus(const cpu_set_t& avail) {
     return phys;
 }
 
+std::vector<std::uint32_t> order_cpus_l3_spread(const std::vector<std::uint32_t>& phys) {
+    struct CcxGroup {
+        std::uint32_t key = 0u;
+        std::vector<std::uint32_t> cpus;
+    };
+    std::vector<CcxGroup> groups;
+    for (std::uint32_t c : phys) {
+        std::uint32_t key = c;
+        char path[96];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cache/index3/shared_cpu_list", c);
+        if (std::FILE* f = std::fopen(path, "r")) {
+            unsigned first_id = 0u;
+            if (std::fscanf(f, "%u", &first_id) == 1 && first_id < CPU_SETSIZE) {
+                key = static_cast<std::uint32_t>(first_id);
+            }
+            std::fclose(f);
+        }
+        bool found = false;
+        for (auto& g : groups) {
+            if (g.key == key) {
+                g.cpus.push_back(c);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            groups.push_back(CcxGroup{key, {c}});
+        }
+    }
+    std::vector<std::uint32_t> out;
+    out.reserve(phys.size());
+    std::size_t round = 0u;
+    while (out.size() < phys.size()) {
+        bool added = false;
+        for (const auto& g : groups) {
+            if (round < g.cpus.size()) {
+                out.push_back(g.cpus[round]);
+                added = true;
+            }
+        }
+        if (!added) break;
+        ++round;
+    }
+    return out;
+}
+
+void maybe_advise_hugepage(void* ptr, std::size_t bytes) noexcept {
+    if (ptr == nullptr || bytes < (std::size_t{2} << 20)) return;
+    const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(ptr);
+    const std::uintptr_t page = 4096u;
+    const std::uintptr_t aligned = addr & ~(page - 1u);
+    const std::size_t len = bytes + static_cast<std::size_t>(addr - aligned);
+    (void)::madvise(reinterpret_cast<void*>(aligned), len, MADV_HUGEPAGE);
+}
+
 struct ExpertGroup {
     std::uint32_t expert = 0;
     std::uint32_t route_begin = 0;
@@ -1097,6 +1153,8 @@ inline void sum4_f32_avx2(float* dst, const float* s0, const float* s1,
 
 struct CpuMxfp4Moe::Impl {
     std::uint32_t n_threads = 1;
+    CpuMoePinPolicy pin_policy = CpuMoePinPolicy::Seq;
+    bool use_thp = false;
     std::vector<std::thread> workers;
     alignas(64) std::atomic<std::uint64_t> epoch{0};
     alignas(64) std::atomic<std::uint32_t> done_count{0};
@@ -1120,12 +1178,16 @@ struct CpuMxfp4Moe::Impl {
     std::vector<std::uint32_t> tok_route_cursor;
     std::vector<std::uint32_t> tok_route_list;
 
-    explicit Impl(std::uint32_t threads) : n_threads(std::max(1u, threads)) {
+    explicit Impl(std::uint32_t threads, CpuMoePinPolicy pin, bool thp)
+        : n_threads(std::max(1u, threads)), pin_policy(pin), use_thp(thp) {
         cpu_set_t orig_avail;
         CPU_ZERO(&orig_avail);
         const bool have_mask = (pthread_getaffinity_np(pthread_self(), sizeof(orig_avail), &orig_avail) == 0);
-        const std::vector<std::uint32_t> phys =
+        std::vector<std::uint32_t> phys =
             have_mask ? detect_physical_cpus(orig_avail) : std::vector<std::uint32_t>{};
+        if (pin_policy == CpuMoePinPolicy::L3Spread && !phys.empty()) {
+            phys = order_cpus_l3_spread(phys);
+        }
         const bool can_pin = (have_mask && n_threads > 1u && n_threads <= phys.size());
         workers.reserve(n_threads > 1u ? n_threads - 1u : 0u);
         for (std::uint32_t i = 1u; i < n_threads; ++i) {
@@ -1849,7 +1911,16 @@ struct CpuMxfp4Moe::Impl {
     }
 };
 
-CpuMxfp4Moe::CpuMxfp4Moe(std::uint32_t threads) : impl_(std::make_unique<Impl>(threads)) {}
+CpuMxfp4Moe::CpuMxfp4Moe(std::uint32_t threads, CpuMoePinPolicy pin, bool use_thp)
+    : impl_(std::make_unique<Impl>(threads, pin, use_thp)) {}
+
+CpuMoePinPolicy CpuMxfp4Moe::pin_policy() const noexcept {
+    return impl_ ? impl_->pin_policy : CpuMoePinPolicy::Seq;
+}
+
+bool CpuMxfp4Moe::use_thp() const noexcept {
+    return impl_ ? impl_->use_thp : false;
+}
 CpuMxfp4Moe::~CpuMxfp4Moe() = default;
 
 std::uint32_t CpuMxfp4Moe::threads() const noexcept {
@@ -1921,19 +1992,34 @@ Status CpuMxfp4Moe::run(const HostMxfp4Expert* experts, std::uint32_t expert_cou
     const bool need_x_tok = all_single || !direct_x_grp;
 
     if (need_x_tok) {
-        if (im.x_tok_i8_buf.size() < tokens * H) im.x_tok_i8_buf.resize(tokens * H);
+        if (im.x_tok_i8_buf.size() < tokens * H) {
+            im.x_tok_i8_buf.resize(tokens * H);
+            if (im.use_thp) maybe_advise_hugepage(im.x_tok_i8_buf.data(), im.x_tok_i8_buf.size());
+        }
         if (im.x_tok_meta_buf.size() < tokens * H_s) im.x_tok_meta_buf.resize(tokens * H_s);
     }
     if (!all_single) {
-        if (im.x_grp_i8_buf.size() < route_count * H) im.x_grp_i8_buf.resize(route_count * H);
+        if (im.x_grp_i8_buf.size() < route_count * H) {
+            im.x_grp_i8_buf.resize(route_count * H);
+            if (im.use_thp) maybe_advise_hugepage(im.x_grp_i8_buf.data(), im.x_grp_i8_buf.size());
+        }
         if (im.x_grp_meta_buf.size() < route_count * H_s) im.x_grp_meta_buf.resize(route_count * H_s);
     }
     if (!fuse_mid_quant) {
-        if (im.mid_f32_buf.size() < route_count * I) im.mid_f32_buf.resize(route_count * I);
+        if (im.mid_f32_buf.size() < route_count * I) {
+            im.mid_f32_buf.resize(route_count * I);
+            if (im.use_thp) maybe_advise_hugepage(im.mid_f32_buf.data(), im.mid_f32_buf.size() * sizeof(float));
+        }
     }
-    if (im.mid_i8_buf.size() < route_count * I) im.mid_i8_buf.resize(route_count * I);
+    if (im.mid_i8_buf.size() < route_count * I) {
+        im.mid_i8_buf.resize(route_count * I);
+        if (im.use_thp) maybe_advise_hugepage(im.mid_i8_buf.data(), im.mid_i8_buf.size());
+    }
     if (im.mid_meta_buf.size() < route_count * I_s) im.mid_meta_buf.resize(route_count * I_s);
-    if (im.partials_buf.size() < route_count * H) im.partials_buf.resize(route_count * H);
+    if (im.partials_buf.size() < route_count * H) {
+        im.partials_buf.resize(route_count * H);
+        if (im.use_thp) maybe_advise_hugepage(im.partials_buf.data(), im.partials_buf.size() * sizeof(float));
+    }
 
     im.task.experts = experts;
     im.task.sorted_routes = im.sorted_routes.data();

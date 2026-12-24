@@ -382,6 +382,12 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--attn-kv-share", str(opts.attn_kv_share)]
         if getattr(opts, "expert_cache_policy", None) is not None:
             argv += ["--expert-cache-policy", opts.expert_cache_policy]
+        if getattr(opts, "hip_graph_ext", None) is not None:
+            argv += ["--hip-graph-ext", str(opts.hip_graph_ext)]
+        if getattr(opts, "cpu_moe_pin", None) is not None:
+            argv += ["--cpu-moe-pin", opts.cpu_moe_pin]
+        if getattr(opts, "cpu_moe_thp", None) is not None:
+            argv += ["--cpu-moe-thp", str(opts.cpu_moe_thp)]
         if getattr(opts, "verify_async_d2h", None) is not None:
             argv += ["--verify-async-d2h", str(opts.verify_async_d2h)]
         if getattr(opts, "peer_sync_mode", None) is not None:
@@ -1497,6 +1503,12 @@ def build_server_parser(basic_only: bool = False):
                         help="DeepSeek-V4.1 Sparse Attention ヘッド間 KV 共有（0=従来, 1=4ヘッド共有+Split-KV）")
     parser.add_argument("--expert-cache-policy", choices=("legacy", "phase", "cost"), default=None,
                         help="DeepSeek-V4.1 本体 Expert 動的配置ポリシー（既定 legacy）")
+    parser.add_argument("--hip-graph-ext", type=int, choices=(0, 1), default=None,
+                        help="DeepSeek-V4.1 Verify Shared / DSpark 向け拡張 HIP Graph（既定 0）")
+    parser.add_argument("--cpu-moe-pin", choices=("seq", "l3"), default=None,
+                        help="DeepSeek-V4.1 CPU MoE スレッドのコア割当（seq=連番, l3=L3 CCX分散）")
+    parser.add_argument("--cpu-moe-thp", type=int, choices=(0, 1), default=None,
+                        help="DeepSeek-V4.1 CPU MoE 作業領域への MADV_HUGEPAGE 助言（既定 0）")
     parser.add_argument("--verify-async-d2h", type=int, choices=(0, 1), default=None,
                         help="DeepSeek-V4.1 Verify 入力の非同期 D2H（既定 0）")
     parser.add_argument("--peer-sync-mode", type=int, choices=(0, 1, 2, 3), default=None,
@@ -1546,6 +1558,9 @@ def parse_args(argv=None):
                 or opts.index_small_opt is not None
                 or opts.attn_kv_share is not None
                 or opts.expert_cache_policy is not None
+                or opts.hip_graph_ext is not None
+                or opts.cpu_moe_pin is not None
+                or opts.cpu_moe_thp is not None
                 or opts.verify_async_d2h is not None
                 or opts.peer_sync_mode is not None
                 or opts.engram_scale_cache is not None
@@ -1877,6 +1892,9 @@ async def _serve(opts) -> int:
             opts.index_small_opt is not None or
             opts.attn_kv_share is not None or
             opts.expert_cache_policy is not None or
+            opts.hip_graph_ext is not None or
+            opts.cpu_moe_pin is not None or
+            opts.cpu_moe_thp is not None or
             opts.verify_async_d2h is not None or
             opts.peer_sync_mode is not None or
             opts.engram_scale_cache is not None or

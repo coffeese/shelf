@@ -27,15 +27,23 @@ struct CpuMoeRoute {
     float weight = 0.0f;
 };
 
+enum class CpuMoePinPolicy : std::uint8_t {
+    Seq = 0u,
+    L3Spread = 1u,
+};
+
 class CpuMxfp4Moe {
   public:
-    explicit CpuMxfp4Moe(std::uint32_t threads);
+    explicit CpuMxfp4Moe(std::uint32_t threads, CpuMoePinPolicy pin = CpuMoePinPolicy::Seq,
+                         bool use_thp = false);
     ~CpuMxfp4Moe();
 
     CpuMxfp4Moe(const CpuMxfp4Moe&) = delete;
     CpuMxfp4Moe& operator=(const CpuMxfp4Moe&) = delete;
 
     std::uint32_t threads() const noexcept;
+    CpuMoePinPolicy pin_policy() const noexcept;
+    bool use_thp() const noexcept;
 
     Status run(const HostMxfp4Expert* experts, std::uint32_t expert_count,
                const CpuMoeRoute* routes, std::uint32_t route_count,

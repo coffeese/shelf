@@ -83,6 +83,9 @@ struct ExecutorOptions {
     std::uint32_t index_small_opt = 0u;
     std::uint32_t attn_kv_share = 0u;
     ExpertCachePolicy expert_cache_policy = ExpertCachePolicy::Legacy;
+    std::uint32_t hip_graph_ext = 0u;
+    CpuMoePinPolicy cpu_moe_pin = CpuMoePinPolicy::Seq;
+    std::uint32_t cpu_moe_thp = 0u;
     std::uint32_t prefix_cache_max_checkpoints = 32u;
     std::size_t prefix_cache_max_bytes = std::size_t{2} << 30;
     bool enable_ngram = true;
@@ -108,6 +111,11 @@ struct GenerationStats {
     std::uint64_t stream_expert_routes = 0;
     std::uint64_t cache_promotes = 0;
     DynamicCacheStats cache_stats{};
+    std::uint64_t graph_captures = 0;
+    std::uint64_t graph_launches = 0;
+    std::uint64_t graph_fallbacks = 0;
+    double graph_build_ms = 0.0;
+    std::uint32_t cpu_moe_threads = 0;
     std::uint64_t spec_rounds = 0;
     std::uint64_t spec_proposed = 0;
     std::uint64_t spec_accepted = 0;
@@ -344,6 +352,10 @@ class Executor {
     std::uint32_t index_small_opt() const noexcept { return opt_.index_small_opt; }
     std::uint32_t attn_kv_share() const noexcept { return opt_.attn_kv_share; }
     ExpertCachePolicy expert_cache_policy() const noexcept { return opt_.expert_cache_policy; }
+    std::uint32_t hip_graph_ext() const noexcept { return opt_.hip_graph_ext; }
+    CpuMoePinPolicy cpu_moe_pin() const noexcept { return opt_.cpu_moe_pin; }
+    std::uint32_t cpu_moe_thp() const noexcept { return opt_.cpu_moe_thp; }
+    std::uint32_t cpu_moe_threads() const noexcept { return cpu_moe_ ? cpu_moe_->threads() : 0u; }
     std::size_t prefix_cache_size() const noexcept { return prefix_cache_.size(); }
     bool ngram_active() const noexcept { return opt_.enable_ngram && ngram_.enabled(); }
     std::uint32_t ngram_max_drafts() const noexcept { return ngram_.config().max_drafts; }
@@ -388,6 +400,10 @@ class Executor {
     Status emit_decode_pre_moe(std::uint32_t layer_idx, std::uint8_t*& shared_comp_kv,
                                std::uint8_t*& shared_idx_k, bool& has_candidates);
     Status emit_decode_shared(std::uint32_t layer_idx);
+    Status emit_shared_expert(std::uint32_t layer_idx, std::uint32_t tokens);
+    Status emit_dspark_pre_moe(std::uint32_t ml, std::uint16_t* cur_h, std::uint16_t* alt_h,
+                               float* cur_pre, float* nxt_pre, const std::uint32_t* d_pos);
+    Status emit_dspark_shared(std::uint32_t ml, std::uint32_t tokens);
     void poll_dynamic_cache();
     void maybe_promote_expert(std::uint32_t layer_idx, bool is_prefill, std::uint32_t tokens);
     void drain_dynamic_cache();
@@ -529,6 +545,16 @@ class Executor {
     std::vector<hipGraphExec_t> decode_pre_moe_graphs_;
     std::vector<hipGraphExec_t> decode_shared_graphs_;
     bool decode_graphs_captured_ = false;
+    std::vector<hipGraphExec_t> verify_shared_graphs_[9];
+    bool verify_shared_failed_[9]{};
+    std::vector<hipGraphExec_t> dspark_pre_moe_graphs_;
+    std::vector<hipGraphExec_t> dspark_shared_graphs_;
+    bool dspark_graphs_captured_ = false;
+    bool dspark_graphs_failed_ = false;
+    std::uint64_t stat_graph_captures_ = 0;
+    std::uint64_t stat_graph_launches_ = 0;
+    std::uint64_t stat_graph_fallbacks_ = 0;
+    double stat_graph_build_ms_ = 0.0;
 
     std::uint32_t pos_ = 0;
     std::vector<std::uint32_t> gpu_tokens_;

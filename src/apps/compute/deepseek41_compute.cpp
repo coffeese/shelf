@@ -109,6 +109,9 @@ void print_usage(FILE* fp) {
         "  --index-small-opt 0|1 (default 0)\n"
         "  --attn-kv-share 0|1 (default 0)\n"
         "  --expert-cache-policy legacy|phase|cost (default legacy)\n"
+        "  --hip-graph-ext 0|1 (default 0)\n"
+        "  --cpu-moe-pin seq|l3 (default seq)\n"
+        "  --cpu-moe-thp 0|1 (default 0)\n"
         "  --prefix-cache-checkpoints N|auto (default auto)\n"
         "  --ngram / --no-ngram (default on)\n"
         "  --ngram-drafts N (default 7)\n"
@@ -632,6 +635,36 @@ int run_serve_stdio(Executor& exec, const Checkpoint& ckpt, bool prefix_cache_au
                     {"dev_routes", out.stats.gpu_dev_routes},
                 };
             }
+            if (out.stats.graph_captures > 0u || out.stats.graph_launches > 0u ||
+                out.stats.graph_fallbacks > 0u) {
+                done_ev["graph_stats"] = {
+                    {"ext", exec.hip_graph_ext()},
+                    {"captures", out.stats.graph_captures},
+                    {"launches", out.stats.graph_launches},
+                    {"fallbacks", out.stats.graph_fallbacks},
+                    {"build_ms", out.stats.graph_build_ms},
+                };
+            }
+            if (out.stats.spec_rounds > 0u) {
+                Json vw = Json::object();
+                for (std::uint32_t w = 1u; w <= 8u; ++w) {
+                    if (out.stats.verify_w_rounds[w] > 0u) {
+                        vw[std::to_string(w)] = {
+                            {"rounds", out.stats.verify_w_rounds[w]},
+                            {"rows", out.stats.verify_w_rows[w]},
+                            {"accepted", out.stats.verify_w_accepted[w]},
+                            {"committed", out.stats.verify_w_committed[w]},
+                            {"ms", out.stats.verify_w_ms[w]},
+                        };
+                    }
+                }
+                done_ev["verify_stats"] = std::move(vw);
+            }
+            done_ev["cpu_moe_stats"] = {
+                {"threads", out.stats.cpu_moe_threads},
+                {"pin", exec.cpu_moe_pin() == CpuMoePinPolicy::L3Spread ? "l3" : "seq"},
+                {"thp", exec.cpu_moe_thp()},
+            };
             emit_json(done_ev);
         } catch (const Json::exception& e) {
             emit_error(req_id, "invalid_argument", e.what());
@@ -939,6 +972,28 @@ int run_compute(int argc, char** argv) {
             } else if (v == "cost") {
                 exec_opt.expert_cache_policy = ExpertCachePolicy::Cost;
             } else {
+                return 2;
+            }
+        } else if (arg == "--hip-graph-ext") {
+            std::string_view v;
+            if (!need_val(v) || !parse_u32(v, exec_opt.hip_graph_ext) ||
+                exec_opt.hip_graph_ext > 1u) {
+                return 2;
+            }
+        } else if (arg == "--cpu-moe-pin") {
+            std::string_view v;
+            if (!need_val(v)) return 2;
+            if (v == "seq") {
+                exec_opt.cpu_moe_pin = CpuMoePinPolicy::Seq;
+            } else if (v == "l3") {
+                exec_opt.cpu_moe_pin = CpuMoePinPolicy::L3Spread;
+            } else {
+                return 2;
+            }
+        } else if (arg == "--cpu-moe-thp") {
+            std::string_view v;
+            if (!need_val(v) || !parse_u32(v, exec_opt.cpu_moe_thp) ||
+                exec_opt.cpu_moe_thp > 1u) {
                 return 2;
             }
         } else if (arg == "--prefix-cache-checkpoints") {

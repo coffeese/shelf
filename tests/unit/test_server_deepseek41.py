@@ -160,6 +160,9 @@ class DeepSeek41ServerTest(unittest.TestCase):
             "--index-small-opt", "1",
             "--attn-kv-share", "1",
             "--expert-cache-policy", "cost",
+            "--hip-graph-ext", "1",
+            "--cpu-moe-pin", "l3",
+            "--cpu-moe-thp", "1",
             "--verify-async-d2h", "1",
             "--peer-sync-mode", "3",
         ])
@@ -174,6 +177,9 @@ class DeepSeek41ServerTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--index-small-opt") + 1], "1")
         self.assertEqual(argv[argv.index("--attn-kv-share") + 1], "1")
         self.assertEqual(argv[argv.index("--expert-cache-policy") + 1], "cost")
+        self.assertEqual(argv[argv.index("--hip-graph-ext") + 1], "1")
+        self.assertEqual(argv[argv.index("--cpu-moe-pin") + 1], "l3")
+        self.assertEqual(argv[argv.index("--cpu-moe-thp") + 1], "1")
         self.assertEqual(argv[argv.index("--verify-async-d2h") + 1], "1")
         self.assertEqual(argv[argv.index("--peer-sync-mode") + 1], "3")
 
@@ -194,6 +200,9 @@ class DeepSeek41ServerTest(unittest.TestCase):
                 ["--index-small-opt", "1"],
                 ["--attn-kv-share", "1"],
                 ["--expert-cache-policy", "phase"],
+                ["--hip-graph-ext", "1"],
+                ["--cpu-moe-pin", "l3"],
+                ["--cpu-moe-thp", "1"],
                 ["--verify-async-d2h", "1"],
                 ["--peer-sync-mode", "1"],
             ):

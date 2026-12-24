@@ -1787,6 +1787,14 @@ Executor::Executor(Executor&& other) noexcept
       decode_pre_moe_graphs_(std::move(other.decode_pre_moe_graphs_)),
       decode_shared_graphs_(std::move(other.decode_shared_graphs_)),
       decode_graphs_captured_(other.decode_graphs_captured_),
+      dspark_pre_moe_graphs_(std::move(other.dspark_pre_moe_graphs_)),
+      dspark_shared_graphs_(std::move(other.dspark_shared_graphs_)),
+      dspark_graphs_captured_(other.dspark_graphs_captured_),
+      dspark_graphs_failed_(other.dspark_graphs_failed_),
+      stat_graph_captures_(other.stat_graph_captures_),
+      stat_graph_launches_(other.stat_graph_launches_),
+      stat_graph_fallbacks_(other.stat_graph_fallbacks_),
+      stat_graph_build_ms_(other.stat_graph_build_ms_),
       pos_(other.pos_),
       gpu_tokens_(std::move(other.gpu_tokens_)),
       gpu_kv_valid_len_(other.gpu_kv_valid_len_),
@@ -1877,6 +1885,12 @@ Executor::Executor(Executor&& other) noexcept
       dspark_route_counts_(std::move(other.dspark_route_counts_)),
       dspark_recorded_rows_(std::move(other.dspark_recorded_rows_)) {
     std::memcpy(stat_verify_w_rounds_, other.stat_verify_w_rounds_, sizeof(stat_verify_w_rounds_));
+    for (std::size_t w = 0u; w < 9u; ++w) {
+        verify_shared_graphs_[w] = std::move(other.verify_shared_graphs_[w]);
+        verify_shared_failed_[w] = other.verify_shared_failed_[w];
+        other.verify_shared_graphs_[w].clear();
+        other.verify_shared_failed_[w] = false;
+    }
     std::memcpy(stat_verify_w_rows_, other.stat_verify_w_rows_, sizeof(stat_verify_w_rows_));
     std::memcpy(stat_verify_w_accepted_, other.stat_verify_w_accepted_, sizeof(stat_verify_w_accepted_));
     std::memcpy(stat_verify_w_committed_, other.stat_verify_w_committed_, sizeof(stat_verify_w_committed_));
@@ -1934,6 +1948,10 @@ Executor::Executor(Executor&& other) noexcept
     other.decode_pre_moe_graphs_.clear();
     other.decode_shared_graphs_.clear();
     other.decode_graphs_captured_ = false;
+    other.dspark_pre_moe_graphs_.clear();
+    other.dspark_shared_graphs_.clear();
+    other.dspark_graphs_captured_ = false;
+    other.dspark_graphs_failed_ = false;
     other.peers_.clear();
 }
 
@@ -1983,6 +2001,32 @@ Status Executor::shutdown() noexcept {
     decode_pre_moe_graphs_.clear();
     decode_shared_graphs_.clear();
     decode_graphs_captured_ = false;
+    for (std::size_t w = 0u; w < 9u; ++w) {
+        for (auto& g : verify_shared_graphs_[w]) {
+            if (g != nullptr) {
+                record(hipGraphExecDestroy(g), "hipGraphExecDestroy(verify_shared)");
+                g = nullptr;
+            }
+        }
+        verify_shared_graphs_[w].clear();
+        verify_shared_failed_[w] = false;
+    }
+    for (auto& g : dspark_pre_moe_graphs_) {
+        if (g != nullptr) {
+            record(hipGraphExecDestroy(g), "hipGraphExecDestroy(ds_pre)");
+            g = nullptr;
+        }
+    }
+    for (auto& g : dspark_shared_graphs_) {
+        if (g != nullptr) {
+            record(hipGraphExecDestroy(g), "hipGraphExecDestroy(ds_sh)");
+            g = nullptr;
+        }
+    }
+    dspark_pre_moe_graphs_.clear();
+    dspark_shared_graphs_.clear();
+    dspark_graphs_captured_ = false;
+    dspark_graphs_failed_ = false;
     if (ws_base_ != nullptr) {
         record(hipFree(ws_base_), "hipFree(ws)");
         ws_base_ = nullptr;
@@ -2401,6 +2445,14 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
     ex.cpu_routes_.reserve(static_cast<std::size_t>(T) * c.num_experts_per_tok);
     ex.decode_pre_moe_graphs_.assign(n_layers, nullptr);
     ex.decode_shared_graphs_.assign(n_layers, nullptr);
+    for (std::size_t w = 0u; w < 9u; ++w) {
+        ex.verify_shared_graphs_[w].assign(n_layers, nullptr);
+        ex.verify_shared_failed_[w] = false;
+    }
+    if (checkpoint.has_dspark()) {
+        ex.dspark_pre_moe_graphs_.assign(checkpoint.dspark().num_layers, nullptr);
+        ex.dspark_shared_graphs_.assign(checkpoint.dspark().num_layers, nullptr);
+    }
     ex.h_engram_slots_.resize(std::max<std::size_t>(1u, checkpoint.engram().num_layers()));
     if (want_verify) {
         const std::uint32_t B = c.dspark_block_size;
@@ -2493,7 +2545,8 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
     if (will_stream && phys_cpus.size() > n_devs_init + 2u) {
         moe_threads = std::min(moe_threads, static_cast<std::uint32_t>(phys_cpus.size() - n_devs_init));
     }
-    ex.cpu_moe_ = std::make_unique<CpuMxfp4Moe>(moe_threads);
+    ex.cpu_moe_ = std::make_unique<CpuMxfp4Moe>(moe_threads, options.cpu_moe_pin,
+                                                options.cpu_moe_thp != 0u);
 
     if (options.enable_dynamic_cache && has_split_experts) {
         auto dc = std::make_unique<DynCacheState>();
@@ -2757,6 +2810,10 @@ Status Executor::reset() {
     prof_verify_ms_ = 0.0;
     prof_commit_ms_ = 0.0;
     std::memset(stat_verify_w_rounds_, 0, sizeof(stat_verify_w_rounds_));
+    stat_graph_captures_ = 0u;
+    stat_graph_launches_ = 0u;
+    stat_graph_fallbacks_ = 0u;
+    stat_graph_build_ms_ = 0.0;
     std::memset(stat_verify_w_rows_, 0, sizeof(stat_verify_w_rows_));
     std::memset(stat_verify_w_accepted_, 0, sizeof(stat_verify_w_accepted_));
     std::memset(stat_verify_w_committed_, 0, sizeof(stat_verify_w_committed_));
@@ -2933,35 +2990,163 @@ void Executor::maybe_promote_expert(std::uint32_t layer_idx, bool is_prefill,
     dc.cv.notify_one();
 }
 
-Status Executor::emit_decode_shared(std::uint32_t layer_idx) {
+Status Executor::emit_shared_expert(std::uint32_t layer_idx, std::uint32_t tokens) {
     const auto& c = ckpt_->config();
     const auto& lw = ckpt_->layer(layer_idx);
     const std::uint32_t H = c.hidden_size;
     const std::uint32_t I = c.moe_intermediate_size;
+    const std::size_t elem_th = static_cast<std::size_t>(tokens) * H;
     const bool shared_fp8 =
         (lw.shared_w1.dtype == TensorDType::F8_E4M3 && lw.shared_w3.dtype == TensorDType::F8_E4M3);
-    std::uint8_t* mid_fp8_buf = d_scratch_fp8_ + H;
-    std::uint8_t* mid_sc_buf = d_scratch_scale_ + (H >> 5);
+    std::uint8_t* mid_fp8_buf = d_scratch_fp8_ + elem_th;
+    std::uint8_t* mid_sc_buf = d_scratch_scale_ + static_cast<std::size_t>(tokens) * (H >> 5);
     Status st = Status::make_ok();
     if (shared_fp8) {
-        st = launch_act_quant_fp8_32(d_x_, d_scratch_fp8_, d_scratch_scale_, 1u, H, stream0_);
+        st = launch_act_quant_fp8_32(d_x_, d_scratch_fp8_, d_scratch_scale_, tokens, H, stream0_);
         if (!st.ok()) return st;
-        st = launch_linear_prequant(lw.shared_w1, d_scratch_fp8_, d_scratch_scale_, d_sh_gate_, 1u, stream0_);
+        st = launch_linear_prequant(lw.shared_w1, d_scratch_fp8_, d_scratch_scale_, d_sh_gate_, tokens,
+                                    stream0_);
         if (!st.ok()) return st;
-        st = launch_linear_prequant(lw.shared_w3, d_scratch_fp8_, d_scratch_scale_, d_sh_up_, 1u, stream0_);
+        st = launch_linear_prequant(lw.shared_w3, d_scratch_fp8_, d_scratch_scale_, d_sh_up_, tokens,
+                                    stream0_);
         if (!st.ok()) return st;
     } else {
-        st = launch_linear(lw.shared_w1, d_x_, d_scratch_fp8_, d_scratch_scale_, d_sh_gate_, 1u, stream0_);
+        st = launch_linear(lw.shared_w1, d_x_, d_scratch_fp8_, d_scratch_scale_, d_sh_gate_, tokens,
+                           stream0_);
         if (!st.ok()) return st;
-        st = launch_linear(lw.shared_w3, d_x_, d_scratch_fp8_, d_scratch_scale_, d_sh_up_, 1u, stream0_);
+        st = launch_linear(lw.shared_w3, d_x_, d_scratch_fp8_, d_scratch_scale_, d_sh_up_, tokens,
+                           stream0_);
         if (!st.ok()) return st;
     }
-    st = launch_swiglu_clamped(d_sh_gate_, d_sh_up_, d_sh_mid_, 1u, I, c.swiglu_limit, 1.0f, stream0_);
+    st = launch_swiglu_clamped(d_sh_gate_, d_sh_up_, d_sh_mid_, tokens, I, c.swiglu_limit, 1.0f, stream0_);
     if (!st.ok()) return st;
-    st = launch_linear(lw.shared_w2, d_sh_mid_, mid_fp8_buf, mid_sc_buf, d_sh_out_, 1u, stream0_);
+    st = launch_linear(lw.shared_w2, d_sh_mid_, mid_fp8_buf, mid_sc_buf, d_sh_out_, tokens, stream0_);
     if (!st.ok()) return st;
-    return hip_check(hipMemsetAsync(d_moe_out_f32_, 0, static_cast<std::size_t>(H) * sizeof(float), stream0_),
+    return hip_check(hipMemsetAsync(d_moe_out_f32_, 0, elem_th * sizeof(float), stream0_),
                      "hipMemsetAsync(moe_out)", __FILE__, __LINE__);
+}
+
+Status Executor::emit_decode_shared(std::uint32_t layer_idx) {
+    return emit_shared_expert(layer_idx, 1u);
+}
+
+Status Executor::emit_dspark_pre_moe(std::uint32_t ml, std::uint16_t* cur_h, std::uint16_t* alt_h,
+                                     float* cur_pre, float* nxt_pre, const std::uint32_t* d_pos) {
+    const auto& c = ckpt_->config();
+    const auto& lw = ckpt_->dspark().layers[ml];
+    const std::uint32_t B = c.dspark_block_size;
+    const std::uint32_t H = c.hidden_size;
+    const std::uint32_t HC = c.hc_mult;
+    const std::uint32_t HD = c.head_dim;
+    const std::uint32_t NH = c.num_attention_heads;
+    const std::uint32_t RD = c.qk_rope_head_dim;
+    const std::uint32_t o_group_in = (NH * HD) / c.o_groups;
+    RopeParams rp{};
+    rp.theta = c.rope_theta;
+    rp.yarn_factor = 1.0f;
+    rp.yarn_orig_len = 0u;
+
+    Status st = launch_mhc_mix(cur_h, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base, nxt_pre,
+                               d_post_, d_comb_, d_mhc_scratch_, B, HC, H, c.hc_sinkhorn_iters,
+                               c.rms_norm_eps, c.hc_eps, stream0_);
+    if (!st.ok()) return st;
+    st = launch_mhc_pre_norm(cur_h, cur_pre, lw.attn_norm, d_x_, B, HC, H, c.rms_norm_eps, stream0_);
+    if (!st.ok()) return st;
+    if (lw.wq_a.dtype == TensorDType::F8_E4M3 && lw.wkv.dtype == TensorDType::F8_E4M3) {
+        st = launch_act_quant_fp8_32(d_x_, d_scratch_fp8_, d_scratch_scale_, B, H, stream0_);
+        if (!st.ok()) return st;
+        st = launch_linear_prequant(lw.wq_a, d_scratch_fp8_, d_scratch_scale_, d_qr_, B, stream0_);
+        if (!st.ok()) return st;
+        st = launch_linear_prequant(lw.wkv, d_scratch_fp8_, d_scratch_scale_, d_kv_, B, stream0_);
+        if (!st.ok()) return st;
+    } else {
+        st = launch_linear(lw.wq_a, d_x_, d_scratch_fp8_, d_scratch_scale_, d_qr_, B, stream0_);
+        if (!st.ok()) return st;
+        st = launch_linear(lw.wkv, d_x_, d_scratch_fp8_, d_scratch_scale_, d_kv_, B, stream0_);
+        if (!st.ok()) return st;
+    }
+    st = launch_rmsnorm(d_qr_, lw.q_norm, d_qr_, B, c.q_lora_rank, c.rms_norm_eps, stream0_);
+    if (!st.ok()) return st;
+    st = launch_linear(lw.wq_b, d_qr_, d_scratch_fp8_, d_scratch_scale_, d_q_, B, stream0_);
+    if (!st.ok()) return st;
+    st = launch_rope_tail(d_q_, B, NH, HD, RD, 0u, 1u, false, rp, stream0_, d_pos, 0u);
+    if (!st.ok()) return st;
+    st = launch_rmsnorm(d_kv_, lw.kv_norm, d_kv_, B, HD, c.rms_norm_eps, stream0_);
+    if (!st.ok()) return st;
+    st = launch_rope_tail(d_kv_, B, 1u, HD, RD, 0u, 1u, false, rp, stream0_, d_pos, 0u);
+    if (!st.ok()) return st;
+    st = launch_act_quant_fp8_32_inplace(d_kv_, B, HD, stream0_);
+    if (!st.ok()) return st;
+    st = launch_sparse_attn(d_q_, d_dspark_win_kv_[ml], nullptr, lw.attn_sink, nullptr, d_o_,
+                            B, 0u, c.sliding_window, c.sliding_window, false, 0u, 0u,
+                            NH, HD, stream0_, d_pos, 0u, d_kv_, true);
+    if (!st.ok()) return st;
+    st = launch_rope_tail(d_o_, B, NH, HD, RD, 0u, 1u, true, rp, stream0_, d_pos, 0u);
+    if (!st.ok()) return st;
+    if (lw.wo_a.dtype != TensorDType::F8_E4M3) {
+        st = launch_act_quant_fp8_32_inplace(d_o_, B, NH * HD, stream0_);
+        if (!st.ok()) return st;
+    }
+    st = launch_grouped_wo_a(lw.wo_a, d_o_, d_scratch_fp8_, d_scratch_scale_, d_oa_, B,
+                             c.o_groups, c.o_lora_rank, o_group_in, stream0_);
+    if (!st.ok()) return st;
+    st = launch_linear(lw.wo_b, d_oa_, d_scratch_fp8_, d_scratch_scale_, d_sub_out_, B, stream0_);
+    if (!st.ok()) return st;
+    st = launch_mhc_post(d_sub_out_, cur_h, d_post_, d_comb_, alt_h, B, HC, H, stream0_);
+    if (!st.ok()) return st;
+    st = launch_mhc_mix(alt_h, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base, cur_pre, d_post_,
+                        d_comb_, d_mhc_scratch_, B, HC, H, c.hc_sinkhorn_iters,
+                        c.rms_norm_eps, c.hc_eps, stream0_);
+    if (!st.ok()) return st;
+    return launch_mhc_pre_norm(alt_h, nxt_pre, lw.ffn_norm, d_x_, B, HC, H, c.rms_norm_eps, stream0_);
+}
+
+Status Executor::emit_dspark_shared(std::uint32_t ml, std::uint32_t tokens) {
+    const auto& c = ckpt_->config();
+    const auto& lw = ckpt_->dspark().layers[ml];
+    const std::uint32_t H = c.hidden_size;
+    const std::uint32_t I = c.moe_intermediate_size;
+    const std::size_t elem_th = static_cast<std::size_t>(tokens) * H;
+    const bool shared_fp8 =
+        (lw.shared_w1.dtype == TensorDType::F8_E4M3 && lw.shared_w3.dtype == TensorDType::F8_E4M3);
+    std::uint8_t* mid_fp8_buf = d_scratch_fp8_ + elem_th;
+    std::uint8_t* mid_sc_buf = d_scratch_scale_ + static_cast<std::size_t>(tokens) * (H >> 5);
+    Status st = Status::make_ok();
+    if (shared_fp8) {
+        st = launch_act_quant_fp8_32(d_x_, d_scratch_fp8_, d_scratch_scale_, tokens, H, stream0_);
+        if (!st.ok()) return st;
+        st = launch_linear_prequant(lw.shared_w1, d_scratch_fp8_, d_scratch_scale_, d_sh_gate_,
+                                    tokens, stream0_);
+        if (!st.ok()) return st;
+        st = launch_linear_prequant(lw.shared_w3, d_scratch_fp8_, d_scratch_scale_, d_sh_up_,
+                                    tokens, stream0_);
+        if (!st.ok()) return st;
+    } else {
+        st = launch_linear(lw.shared_w1, d_x_, d_scratch_fp8_, d_scratch_scale_, d_sh_gate_,
+                           tokens, stream0_);
+        if (!st.ok()) return st;
+        st = launch_linear(lw.shared_w3, d_x_, d_scratch_fp8_, d_scratch_scale_, d_sh_up_,
+                           tokens, stream0_);
+        if (!st.ok()) return st;
+    }
+    st = launch_swiglu_clamped(d_sh_gate_, d_sh_up_, d_sh_mid_, tokens, I, c.swiglu_limit, 1.0f,
+                               stream0_);
+    if (!st.ok()) return st;
+    if (shared_fp8 && lw.shared_w2.dtype == TensorDType::F8_E4M3) {
+        st = launch_act_quant_fp8_32(d_sh_mid_, mid_fp8_buf, mid_sc_buf, tokens, I, stream0_);
+        if (!st.ok()) return st;
+        st = launch_linear_prequant(lw.shared_w2, mid_fp8_buf, mid_sc_buf, d_sh_out_,
+                                    tokens, stream0_);
+        if (!st.ok()) return st;
+    } else {
+        st = launch_linear(lw.shared_w2, d_sh_mid_, d_scratch_fp8_, d_scratch_scale_, d_sh_out_,
+                           tokens, stream0_);
+        if (!st.ok()) return st;
+        st = launch_act_quant_fp8_32(d_x_, d_scratch_fp8_, d_scratch_scale_, tokens, H, stream0_);
+        if (!st.ok()) return st;
+    }
+    return hip_check(hipMemsetAsync(d_moe_out_f32_, 0, elem_th * sizeof(float), stream0_),
+                     "hipMemsetAsync(ds_moe_out)", __FILE__, __LINE__);
 }
 
 Status Executor::emit_decode_pre_moe(std::uint32_t l, std::uint8_t*& shared_comp_kv,
@@ -3252,32 +3437,48 @@ Status Executor::run_layer_moe(std::uint32_t layer_idx, std::uint32_t tokens,
 
     const bool shared_fp8 =
         (lw.shared_w1.dtype == TensorDType::F8_E4M3 && lw.shared_w3.dtype == TensorDType::F8_E4M3);
-    std::uint8_t* mid_fp8_buf = d_scratch_fp8_ + elem_th;
-    std::uint8_t* mid_sc_buf = d_scratch_scale_ + static_cast<std::size_t>(tokens) * (H >> 5);
-    if (shared_fp8) {
-        st = launch_act_quant_fp8_32(d_x_, d_scratch_fp8_, d_scratch_scale_, tokens, H, stream0_);
-        if (!st.ok()) return st;
-        st = launch_linear_prequant(lw.shared_w1, d_scratch_fp8_, d_scratch_scale_, d_sh_gate_,
-                                    tokens, stream0_);
-        if (!st.ok()) return st;
-        st = launch_linear_prequant(lw.shared_w3, d_scratch_fp8_, d_scratch_scale_, d_sh_up_,
-                                    tokens, stream0_);
-        if (!st.ok()) return st;
-    } else {
-        st = launch_linear(lw.shared_w1, d_x_, d_scratch_fp8_, d_scratch_scale_, d_sh_gate_, tokens,
-                           stream0_);
-        if (!st.ok()) return st;
-        st = launch_linear(lw.shared_w3, d_x_, d_scratch_fp8_, d_scratch_scale_, d_sh_up_, tokens,
-                           stream0_);
+    const bool use_ver_sh_graph =
+        (opt_.hip_graph_ext != 0u && opt_.enable_hip_graph && !opt_.profile &&
+         moe_phase == MoePhase::Verify && tokens >= 2u && tokens <= 8u &&
+         layer_idx < verify_shared_graphs_[tokens].size() && !verify_shared_failed_[tokens]);
+    bool ran_sh = false;
+    if (use_ver_sh_graph) {
+        hipGraphExec_t& ge = verify_shared_graphs_[tokens][layer_idx];
+        if (ge == nullptr) {
+            const auto t_gb0 = std::chrono::steady_clock::now();
+            hipGraph_t g = nullptr;
+            if (hipStreamBeginCapture(stream0_, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+                const Status cap_st = emit_shared_expert(layer_idx, tokens);
+                const hipError_t end_err = hipStreamEndCapture(stream0_, &g);
+                if (cap_st.ok() && end_err == hipSuccess && g != nullptr &&
+                    hipGraphInstantiate(&ge, g, nullptr, nullptr, 0) == hipSuccess) {
+                    ++stat_graph_captures_;
+                    stat_graph_build_ms_ +=
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_gb0)
+                            .count();
+                } else {
+                    ge = nullptr;
+                    verify_shared_failed_[tokens] = true;
+                    ++stat_graph_fallbacks_;
+                }
+                if (g != nullptr) (void)hipGraphDestroy(g);
+            } else {
+                verify_shared_failed_[tokens] = true;
+                ++stat_graph_fallbacks_;
+            }
+        }
+        if (ge != nullptr) {
+            st = hip_check(hipGraphLaunch(ge, stream0_), "hipGraphLaunch(verify_sh)", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            ++stat_graph_launches_;
+            ran_sh = true;
+        }
+    }
+    if (!ran_sh) {
+        st = emit_shared_expert(layer_idx, tokens);
         if (!st.ok()) return st;
     }
-    st = launch_swiglu_clamped(d_sh_gate_, d_sh_up_, d_sh_mid_, tokens, I, c.swiglu_limit, 1.0f, stream0_);
-    if (!st.ok()) return st;
-    st = launch_linear(lw.shared_w2, d_sh_mid_, mid_fp8_buf, mid_sc_buf, d_sh_out_, tokens, stream0_);
-    if (!st.ok()) return st;
-    st = hip_check(hipMemsetAsync(d_moe_out_f32_, 0, elem_th * sizeof(float), stream0_),
-                   "hipMemsetAsync(moe_out)", __FILE__, __LINE__);
-    if (!st.ok()) return st;
 
     return run_layer_moe_body(layer_idx, tokens, shared_fp8, cur_h, alt_h, t_rs0, async_x_d2h,
                               moe_phase);
@@ -4014,6 +4215,7 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
             }
 
             if (!decode_graphs_captured_) {
+                const auto t_gb0 = std::chrono::steady_clock::now();
                 st = hip_check(hipStreamSynchronize(stream0_), "hipStreamSynchronize(pre_cap)", __FILE__, __LINE__);
                 if (!st.ok()) return st;
                 hipGraph_t g_pre = nullptr;
@@ -4032,6 +4234,7 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
                                "hipGraphInstantiate(pre)", __FILE__, __LINE__);
                 (void)hipGraphDestroy(g_pre);
                 if (!st.ok()) return st;
+                ++stat_graph_captures_;
 
                 hipGraph_t g_sh = nullptr;
                 st = hip_check(hipStreamBeginCapture(stream0_, hipStreamCaptureModeThreadLocal),
@@ -4049,12 +4252,18 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
                                "hipGraphInstantiate(sh)", __FILE__, __LINE__);
                 (void)hipGraphDestroy(g_sh);
                 if (!st.ok()) return st;
+                ++stat_graph_captures_;
+                stat_graph_build_ms_ +=
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_gb0)
+                        .count();
             }
 
             const auto t_rs0 = std::chrono::steady_clock::now();
             st = hip_check(hipGraphLaunch(decode_pre_moe_graphs_[l], stream0_),
                            "hipGraphLaunch(pre)", __FILE__, __LINE__);
             if (!st.ok()) return st;
+            ++stat_graph_launches_;
             st = hip_check(hipMemcpyAsync(h_route_ids_, d_route_ids_,
                                           c.num_experts_per_tok * sizeof(std::int32_t),
                                           hipMemcpyDeviceToHost, stream0_),
@@ -4076,6 +4285,7 @@ Status Executor::forward_chunk(const std::uint32_t* token_ids, std::uint32_t cou
             st = hip_check(hipGraphLaunch(decode_shared_graphs_[l], stream0_),
                            "hipGraphLaunch(sh)", __FILE__, __LINE__);
             if (!st.ok()) return st;
+            ++stat_graph_launches_;
             const bool shared_fp8 =
                 (lw.shared_w1.dtype == TensorDType::F8_E4M3 && lw.shared_w3.dtype == TensorDType::F8_E4M3);
             st = run_layer_moe_body(l, 1u, shared_fp8, d_h_alt_, d_h_, t_rs0, false, moe_phase);
@@ -4738,6 +4948,10 @@ Status Executor::restore_prefix_checkpoint(const PrefixCheckpoint& cp) {
     prof_verify_ms_ = 0.0;
     prof_commit_ms_ = 0.0;
     std::memset(stat_verify_w_rounds_, 0, sizeof(stat_verify_w_rounds_));
+    stat_graph_captures_ = 0u;
+    stat_graph_launches_ = 0u;
+    stat_graph_fallbacks_ = 0u;
+    stat_graph_build_ms_ = 0.0;
     std::memset(stat_verify_w_rows_, 0, sizeof(stat_verify_w_rows_));
     std::memset(stat_verify_w_accepted_, 0, sizeof(stat_verify_w_accepted_));
     std::memset(stat_verify_w_committed_, 0, sizeof(stat_verify_w_committed_));
@@ -5346,46 +5560,48 @@ Status Executor::run_dspark_layer_moe(std::uint32_t mtp_idx, std::uint32_t token
     st = hip_check(hipEventRecord(router_done_ev_, stream0_), "hipEventRecord(ds_router)", __FILE__, __LINE__);
     if (!st.ok()) return st;
 
-    const bool shared_fp8 =
-        (lw.shared_w1.dtype == TensorDType::F8_E4M3 && lw.shared_w3.dtype == TensorDType::F8_E4M3);
-    std::uint8_t* mid_fp8_buf = d_scratch_fp8_ + elem_th;
-    std::uint8_t* mid_sc_buf = d_scratch_scale_ + static_cast<std::size_t>(tokens) * (H >> 5);
-    if (shared_fp8) {
-        st = launch_act_quant_fp8_32(d_x_, d_scratch_fp8_, d_scratch_scale_, tokens, H, stream0_);
-        if (!st.ok()) return st;
-        st = launch_linear_prequant(lw.shared_w1, d_scratch_fp8_, d_scratch_scale_, d_sh_gate_,
-                                    tokens, stream0_);
-        if (!st.ok()) return st;
-        st = launch_linear_prequant(lw.shared_w3, d_scratch_fp8_, d_scratch_scale_, d_sh_up_,
-                                    tokens, stream0_);
-        if (!st.ok()) return st;
-    } else {
-        st = launch_linear(lw.shared_w1, d_x_, d_scratch_fp8_, d_scratch_scale_, d_sh_gate_,
-                           tokens, stream0_);
-        if (!st.ok()) return st;
-        st = launch_linear(lw.shared_w3, d_x_, d_scratch_fp8_, d_scratch_scale_, d_sh_up_,
-                           tokens, stream0_);
+    const bool use_ds_sh_graph =
+        (opt_.hip_graph_ext != 0u && opt_.enable_hip_graph && !opt_.profile &&
+         tokens == c.dspark_block_size && mtp_idx < dspark_shared_graphs_.size() &&
+         !dspark_graphs_failed_);
+    bool ran_ds_sh = false;
+    if (use_ds_sh_graph) {
+        hipGraphExec_t& ge = dspark_shared_graphs_[mtp_idx];
+        if (ge == nullptr) {
+            const auto t_gb0 = std::chrono::steady_clock::now();
+            hipGraph_t g = nullptr;
+            if (hipStreamBeginCapture(stream0_, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+                const Status cap_st = emit_dspark_shared(mtp_idx, tokens);
+                const hipError_t end_err = hipStreamEndCapture(stream0_, &g);
+                if (cap_st.ok() && end_err == hipSuccess && g != nullptr &&
+                    hipGraphInstantiate(&ge, g, nullptr, nullptr, 0) == hipSuccess) {
+                    ++stat_graph_captures_;
+                    stat_graph_build_ms_ +=
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_gb0)
+                            .count();
+                } else {
+                    ge = nullptr;
+                    dspark_graphs_failed_ = true;
+                    ++stat_graph_fallbacks_;
+                }
+                if (g != nullptr) (void)hipGraphDestroy(g);
+            } else {
+                dspark_graphs_failed_ = true;
+                ++stat_graph_fallbacks_;
+            }
+        }
+        if (ge != nullptr) {
+            st = hip_check(hipGraphLaunch(ge, stream0_), "hipGraphLaunch(ds_sh)", __FILE__, __LINE__);
+            if (!st.ok()) return st;
+            ++stat_graph_launches_;
+            ran_ds_sh = true;
+        }
+    }
+    if (!ran_ds_sh) {
+        st = emit_dspark_shared(mtp_idx, tokens);
         if (!st.ok()) return st;
     }
-    st = launch_swiglu_clamped(d_sh_gate_, d_sh_up_, d_sh_mid_, tokens, I, c.swiglu_limit, 1.0f,
-                               stream0_);
-    if (!st.ok()) return st;
-    if (shared_fp8 && lw.shared_w2.dtype == TensorDType::F8_E4M3) {
-        st = launch_act_quant_fp8_32(d_sh_mid_, mid_fp8_buf, mid_sc_buf, tokens, I, stream0_);
-        if (!st.ok()) return st;
-        st = launch_linear_prequant(lw.shared_w2, mid_fp8_buf, mid_sc_buf, d_sh_out_,
-                                    tokens, stream0_);
-        if (!st.ok()) return st;
-    } else {
-        st = launch_linear(lw.shared_w2, d_sh_mid_, d_scratch_fp8_, d_scratch_scale_, d_sh_out_,
-                           tokens, stream0_);
-        if (!st.ok()) return st;
-        st = launch_act_quant_fp8_32(d_x_, d_scratch_fp8_, d_scratch_scale_, tokens, H, stream0_);
-        if (!st.ok()) return st;
-    }
-    st = hip_check(hipMemsetAsync(d_moe_out_f32_, 0, elem_th * sizeof(float), stream0_),
-                   "hipMemsetAsync(ds_moe_out)", __FILE__, __LINE__);
-    if (!st.ok()) return st;
 
     st = hip_check(hipEventSynchronize(router_done_ev_), "hipEventSynchronize(ds_router)", __FILE__, __LINE__);
     if (!st.ok()) return st;
@@ -5452,6 +5668,8 @@ Status Executor::run_dspark_layer_moe(std::uint32_t mtp_idx, std::uint32_t token
     st = hip_check(hipSetDevice(ckpt_->devices()[0]), "hipSetDevice(ds_0)", __FILE__, __LINE__);
     if (!st.ok()) return st;
     if (!dev_routes_[0].empty()) {
+        std::uint8_t* mid_fp8_buf = d_scratch_fp8_ + elem_th;
+        std::uint8_t* mid_sc_buf = d_scratch_scale_ + static_cast<std::size_t>(tokens) * (H >> 5);
         const auto& gex0 = lw.gpu_experts[0];
         for (const auto& rt : dev_routes_[0]) {
             const auto& ex = gex0[rt.local_expert];
@@ -5587,71 +5805,119 @@ Status Executor::run_dspark_draft(std::uint32_t cur_pos, std::uint32_t anchor_to
     float* cur_pre = d_pre_;
     float* nxt_pre = d_next_pre_;
 
+    const bool use_ds_graph =
+        (opt_.hip_graph_ext != 0u && opt_.enable_hip_graph && !opt_.profile &&
+         !dspark_graphs_failed_ && ds.num_layers <= dspark_pre_moe_graphs_.size());
+    if (use_ds_graph) {
+        *h_decode_pos_ = cur_pos;
+        st = hip_check(hipMemcpyAsync(d_decode_pos_, h_decode_pos_, sizeof(std::uint32_t),
+                                      hipMemcpyHostToDevice, stream0_),
+                       "hipMemcpyAsync(ds_pos)", __FILE__, __LINE__);
+        if (!st.ok()) return st;
+    }
+
     for (std::uint32_t ml = 0; ml < ds.num_layers; ++ml) {
-        const auto& lw = ds.layers[ml];
-        st = launch_mhc_mix(cur_h, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base, nxt_pre,
-                            d_post_, d_comb_, d_mhc_scratch_, B, HC, H, c.hc_sinkhorn_iters,
-                            c.rms_norm_eps, c.hc_eps, stream0_);
-        if (!st.ok()) return st;
-        st = launch_mhc_pre_norm(cur_h, cur_pre, lw.attn_norm, d_x_, B, HC, H, c.rms_norm_eps,
-                                 stream0_);
-        if (!st.ok()) return st;
+        bool ran_ds_pre = false;
+        if (use_ds_graph) {
+            hipGraphExec_t& ge = dspark_pre_moe_graphs_[ml];
+            if (ge == nullptr) {
+                const auto t_gb0 = std::chrono::steady_clock::now();
+                (void)hipStreamSynchronize(stream0_);
+                hipGraph_t g = nullptr;
+                if (hipStreamBeginCapture(stream0_, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+                    const Status cap_st =
+                        emit_dspark_pre_moe(ml, cur_h, alt_h, cur_pre, nxt_pre, d_decode_pos_);
+                    const hipError_t end_err = hipStreamEndCapture(stream0_, &g);
+                    if (cap_st.ok() && end_err == hipSuccess && g != nullptr &&
+                        hipGraphInstantiate(&ge, g, nullptr, nullptr, 0) == hipSuccess) {
+                        ++stat_graph_captures_;
+                        stat_graph_build_ms_ +=
+                            std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_gb0)
+                                .count();
+                    } else {
+                        ge = nullptr;
+                        dspark_graphs_failed_ = true;
+                        ++stat_graph_fallbacks_;
+                    }
+                    if (g != nullptr) (void)hipGraphDestroy(g);
+                } else {
+                    dspark_graphs_failed_ = true;
+                    ++stat_graph_fallbacks_;
+                }
+            }
+            if (ge != nullptr) {
+                st = hip_check(hipGraphLaunch(ge, stream0_), "hipGraphLaunch(ds_pre)", __FILE__, __LINE__);
+                if (!st.ok()) return st;
+                ++stat_graph_launches_;
+                ran_ds_pre = true;
+            }
+        }
+        if (!ran_ds_pre) {
+            const auto& lw = ds.layers[ml];
+            st = launch_mhc_mix(cur_h, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base, nxt_pre,
+                                d_post_, d_comb_, d_mhc_scratch_, B, HC, H, c.hc_sinkhorn_iters,
+                                c.rms_norm_eps, c.hc_eps, stream0_);
+            if (!st.ok()) return st;
+            st = launch_mhc_pre_norm(cur_h, cur_pre, lw.attn_norm, d_x_, B, HC, H, c.rms_norm_eps,
+                                     stream0_);
+            if (!st.ok()) return st;
 
-        if (lw.wq_a.dtype == TensorDType::F8_E4M3 && lw.wkv.dtype == TensorDType::F8_E4M3) {
-            st = launch_act_quant_fp8_32(d_x_, d_scratch_fp8_, d_scratch_scale_, B, H, stream0_);
+            if (lw.wq_a.dtype == TensorDType::F8_E4M3 && lw.wkv.dtype == TensorDType::F8_E4M3) {
+                st = launch_act_quant_fp8_32(d_x_, d_scratch_fp8_, d_scratch_scale_, B, H, stream0_);
+                if (!st.ok()) return st;
+                st = launch_linear_prequant(lw.wq_a, d_scratch_fp8_, d_scratch_scale_, d_qr_, B, stream0_);
+                if (!st.ok()) return st;
+                st = launch_linear_prequant(lw.wkv, d_scratch_fp8_, d_scratch_scale_, d_kv_, B, stream0_);
+                if (!st.ok()) return st;
+            } else {
+                st = launch_linear(lw.wq_a, d_x_, d_scratch_fp8_, d_scratch_scale_, d_qr_, B, stream0_);
+                if (!st.ok()) return st;
+                st = launch_linear(lw.wkv, d_x_, d_scratch_fp8_, d_scratch_scale_, d_kv_, B, stream0_);
+                if (!st.ok()) return st;
+            }
+            st = launch_rmsnorm(d_qr_, lw.q_norm, d_qr_, B, c.q_lora_rank, c.rms_norm_eps, stream0_);
             if (!st.ok()) return st;
-            st = launch_linear_prequant(lw.wq_a, d_scratch_fp8_, d_scratch_scale_, d_qr_, B, stream0_);
+            st = launch_linear(lw.wq_b, d_qr_, d_scratch_fp8_, d_scratch_scale_, d_q_, B, stream0_);
             if (!st.ok()) return st;
-            st = launch_linear_prequant(lw.wkv, d_scratch_fp8_, d_scratch_scale_, d_kv_, B, stream0_);
+            st = launch_rope_tail(d_q_, B, NH, HD, RD, cur_pos, 1u, false, rp, stream0_);
             if (!st.ok()) return st;
-        } else {
-            st = launch_linear(lw.wq_a, d_x_, d_scratch_fp8_, d_scratch_scale_, d_qr_, B, stream0_);
+
+            st = launch_rmsnorm(d_kv_, lw.kv_norm, d_kv_, B, HD, c.rms_norm_eps, stream0_);
             if (!st.ok()) return st;
-            st = launch_linear(lw.wkv, d_x_, d_scratch_fp8_, d_scratch_scale_, d_kv_, B, stream0_);
+            st = launch_rope_tail(d_kv_, B, 1u, HD, RD, cur_pos, 1u, false, rp, stream0_);
+            if (!st.ok()) return st;
+            st = launch_act_quant_fp8_32_inplace(d_kv_, B, HD, stream0_);
+            if (!st.ok()) return st;
+
+            st = launch_sparse_attn(d_q_, d_dspark_win_kv_[ml], nullptr, lw.attn_sink, nullptr, d_o_,
+                                    B, cur_pos, c.sliding_window, c.sliding_window, false, 0u, 0u,
+                                    NH, HD, stream0_, nullptr, 0u, d_kv_, true);
+            if (!st.ok()) return st;
+            st = launch_rope_tail(d_o_, B, NH, HD, RD, cur_pos, 1u, true, rp, stream0_);
+            if (!st.ok()) return st;
+            if (lw.wo_a.dtype != TensorDType::F8_E4M3) {
+                st = launch_act_quant_fp8_32_inplace(d_o_, B, NH * HD, stream0_);
+                if (!st.ok()) return st;
+            }
+            st = launch_grouped_wo_a(lw.wo_a, d_o_, d_scratch_fp8_, d_scratch_scale_, d_oa_, B,
+                                     c.o_groups, c.o_lora_rank, o_group_in, stream0_);
+            if (!st.ok()) return st;
+            st = launch_linear(lw.wo_b, d_oa_, d_scratch_fp8_, d_scratch_scale_, d_sub_out_, B, stream0_);
+            if (!st.ok()) return st;
+
+            st = launch_mhc_post(d_sub_out_, cur_h, d_post_, d_comb_, alt_h, B, HC, H, stream0_);
+            if (!st.ok()) return st;
+            st = launch_mhc_mix(alt_h, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base, cur_pre, d_post_,
+                                d_comb_, d_mhc_scratch_, B, HC, H, c.hc_sinkhorn_iters,
+                                c.rms_norm_eps, c.hc_eps, stream0_);
+            if (!st.ok()) return st;
+            st = launch_mhc_pre_norm(alt_h, nxt_pre, lw.ffn_norm, d_x_, B, HC, H, c.rms_norm_eps,
+                                     stream0_);
             if (!st.ok()) return st;
         }
-        st = launch_rmsnorm(d_qr_, lw.q_norm, d_qr_, B, c.q_lora_rank, c.rms_norm_eps, stream0_);
-        if (!st.ok()) return st;
-        st = launch_linear(lw.wq_b, d_qr_, d_scratch_fp8_, d_scratch_scale_, d_q_, B, stream0_);
-        if (!st.ok()) return st;
-        st = launch_rope_tail(d_q_, B, NH, HD, RD, cur_pos, 1u, false, rp, stream0_);
-        if (!st.ok()) return st;
-
-        st = launch_rmsnorm(d_kv_, lw.kv_norm, d_kv_, B, HD, c.rms_norm_eps, stream0_);
-        if (!st.ok()) return st;
-        st = launch_rope_tail(d_kv_, B, 1u, HD, RD, cur_pos, 1u, false, rp, stream0_);
-        if (!st.ok()) return st;
-        st = launch_act_quant_fp8_32_inplace(d_kv_, B, HD, stream0_);
-        if (!st.ok()) return st;
-
-        st = launch_sparse_attn(d_q_, d_dspark_win_kv_[ml], nullptr, lw.attn_sink, nullptr, d_o_,
-                                B, cur_pos, c.sliding_window, c.sliding_window, false, 0u, 0u,
-                                NH, HD, stream0_, nullptr, 0u, d_kv_, true);
-        if (!st.ok()) return st;
-        st = launch_rope_tail(d_o_, B, NH, HD, RD, cur_pos, 1u, true, rp, stream0_);
-        if (!st.ok()) return st;
-        if (lw.wo_a.dtype != TensorDType::F8_E4M3) {
-            st = launch_act_quant_fp8_32_inplace(d_o_, B, NH * HD, stream0_);
-            if (!st.ok()) return st;
-        }
-        st = launch_grouped_wo_a(lw.wo_a, d_o_, d_scratch_fp8_, d_scratch_scale_, d_oa_, B,
-                                 c.o_groups, c.o_lora_rank, o_group_in, stream0_);
-        if (!st.ok()) return st;
-        st = launch_linear(lw.wo_b, d_oa_, d_scratch_fp8_, d_scratch_scale_, d_sub_out_, B, stream0_);
-        if (!st.ok()) return st;
-
-        st = launch_mhc_post(d_sub_out_, cur_h, d_post_, d_comb_, alt_h, B, HC, H, stream0_);
-        if (!st.ok()) return st;
         std::swap(cur_h, alt_h);
         std::swap(cur_pre, nxt_pre);
-
-        st = launch_mhc_mix(cur_h, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base, nxt_pre, d_post_,
-                            d_comb_, d_mhc_scratch_, B, HC, H, c.hc_sinkhorn_iters,
-                            c.rms_norm_eps, c.hc_eps, stream0_);
-        if (!st.ok()) return st;
-        st = launch_mhc_pre_norm(cur_h, cur_pre, lw.ffn_norm, d_x_, B, HC, H, c.rms_norm_eps,
-                                 stream0_);
-        if (!st.ok()) return st;
 
         st = run_dspark_layer_moe(ml, B, cur_h, alt_h);
         if (!st.ok()) return st;
@@ -6342,17 +6608,15 @@ Result<GenerationResult> Executor::generate(
             const std::size_t engram_before = ckpt_->engram().history_size();
             const bool greedy_gpu_argmax =
                 (sampling.temperature <= 0.0f && opt_.gpu_argmax_mode > 0u && d_verify_ids_ != nullptr);
-            const auto t_ver0 = opt_.profile ? std::chrono::steady_clock::now()
-                                             : std::chrono::steady_clock::time_point{};
+            const auto t_ver0 = std::chrono::steady_clock::now();
             st = forward_chunk(verify_in.data(), verify_count, nullptr, true,
                                greedy_gpu_argmax ? nullptr : &verify_logits,
                                dspark_enabled_, nullptr, nullptr,
                                greedy_gpu_argmax ? &verify_ids : nullptr,
                                MoePhase::Verify);
             if (!st.ok()) return st;
-            const double ver_elapsed_ms = opt_.profile
-                ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ver0).count()
-                : 0.0;
+            const double ver_elapsed_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ver0).count();
             if (opt_.profile) {
                 prof_verify_ms_ += ver_elapsed_ms;
             }
@@ -6601,9 +6865,7 @@ Result<GenerationResult> Executor::generate(
             stat_verify_w_rows_[vw] += verify_count;
             stat_verify_w_accepted_[vw] += accepted;
             stat_verify_w_committed_[vw] += commit_count;
-            if (opt_.profile) {
-                stat_verify_w_ms_[vw] += ver_elapsed_ms;
-            }
+            stat_verify_w_ms_[vw] += ver_elapsed_ms;
             stat_dspark_proposed_ += dspark_prop_rnd;
             stat_dspark_accepted_ += dspark_acc_rnd;
             stat_verify_rows_ += verify_count;
@@ -6786,6 +7048,11 @@ Result<GenerationResult> Executor::generate(
     out.stats.stream_expert_routes = stat_stream_routes_;
     out.stats.cache_promotes = stat_cache_promotes_;
     if (dyn_cache_) out.stats.cache_stats = dyn_cache_->tracker.stats;
+    out.stats.graph_captures = stat_graph_captures_;
+    out.stats.graph_launches = stat_graph_launches_;
+    out.stats.graph_fallbacks = stat_graph_fallbacks_;
+    out.stats.graph_build_ms = stat_graph_build_ms_;
+    out.stats.cpu_moe_threads = cpu_moe_ ? cpu_moe_->threads() : 0u;
     out.stats.spec_rounds = stat_spec_rounds_;
     out.stats.spec_proposed = stat_spec_proposed_;
     out.stats.spec_accepted = stat_spec_accepted_;
