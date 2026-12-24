@@ -6373,8 +6373,11 @@ Result<GenerationResult> Executor::generate(
         if (!st.ok()) return st;
     }
 
+    bool cache_policy_switched = false;
     if (dyn_cache_) {
+        const std::uint64_t prev_sw = dyn_cache_->tracker.auto_stats.switches;
         dyn_cache_->tracker.begin_request(prompt_len - restored_tokens);
+        cache_policy_switched = (dyn_cache_->tracker.auto_stats.switches != prev_sw);
     }
 
     std::vector<float> logits;
@@ -6490,6 +6493,12 @@ Result<GenerationResult> Executor::generate(
                 ? SpecPolicy::Fixed
                 : opt_.spec_policy;
         sp_state.init(eff_sp_policy, dspark_enabled_, opt_.enable_ngram);
+        if (cache_policy_switched && opt_.policy_coordination != 0u &&
+            opt_.expert_cache_policy == ExpertCachePolicy::Auto &&
+            eff_sp_policy == SpecPolicy::Auto && sampling.temperature <= 0.0f &&
+            dyn_cache_) {
+            sp_state.on_cache_policy_changed(dyn_cache_->tracker.auto_stats.last_reason);
+        }
 
         while (!done_gen && out.tokens.size() < max_new_tokens) {
             if (should_cancel && should_cancel()) {
@@ -6539,6 +6548,7 @@ Result<GenerationResult> Executor::generate(
             const bool round_use_ds = sp_state.use_dspark();
             const bool round_use_ng = sp_state.use_ngram();
             const auto t_sp_rnd0 = std::chrono::steady_clock::now();
+            const std::uint64_t prev_g_cap = stat_graph_captures_;
             OnlineNgramPrep ng_prep{};
             if (round_use_ng && ng_cap > 0u) {
                 ng_prep = ngram_.prepare_direct(ng_cap, sampling.temperature > 0.0f, round_use_ds);
@@ -6615,7 +6625,7 @@ Result<GenerationResult> Executor::generate(
                 sro.mode = round_mode;
                 sro.elapsed_ms = rnd_ms;
                 sro.committed = 1u;
-                sp_state.on_round_done(sro);
+                sp_state.on_round_done(sro, stat_graph_captures_ != prev_g_cap);
                 if (on_token && !on_token(tok)) {
                     out.finish_reason = "cancelled";
                     done_gen = true;
@@ -6922,7 +6932,7 @@ Result<GenerationResult> Executor::generate(
                 sro.ng_accepted = ngram_acc_rnd;
                 sro.ds_proposed = dspark_prop_rnd;
                 sro.ds_accepted = dspark_acc_rnd;
-                sp_state.on_round_done(sro);
+                sp_state.on_round_done(sro, stat_graph_captures_ != prev_g_cap);
             }
 
             if (done_gen) {

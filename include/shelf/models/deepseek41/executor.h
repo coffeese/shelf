@@ -85,6 +85,7 @@ struct ExecutorOptions {
     std::uint32_t attn_kv_share = 0u;
     ExpertCachePolicy expert_cache_policy = ExpertCachePolicy::Legacy;
     SpecPolicy spec_policy = SpecPolicy::Fixed;
+    std::uint32_t policy_coordination = 0u;
     std::uint32_t hip_graph_ext = 0u;
     CpuMoePinPolicy cpu_moe_pin = CpuMoePinPolicy::Seq;
     std::uint32_t cpu_moe_thp = 0u;
@@ -358,6 +359,7 @@ class Executor {
     std::uint32_t attn_kv_share() const noexcept { return opt_.attn_kv_share; }
     ExpertCachePolicy expert_cache_policy() const noexcept { return opt_.expert_cache_policy; }
     SpecPolicy spec_policy() const noexcept { return opt_.spec_policy; }
+    std::uint32_t policy_coordination() const noexcept { return opt_.policy_coordination; }
     std::uint32_t hip_graph_ext() const noexcept { return opt_.hip_graph_ext; }
     CpuMoePinPolicy cpu_moe_pin() const noexcept { return opt_.cpu_moe_pin; }
     std::uint32_t cpu_moe_thp() const noexcept { return opt_.cpu_moe_thp; }

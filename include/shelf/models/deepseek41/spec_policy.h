@@ -61,6 +61,8 @@ struct SpecPolicyStats {
     double spec_ms = 0.0;
     std::uint64_t ng_probes = 0u;
     std::uint64_t ds_probes = 0u;
+    std::uint64_t coord_resets = 0u;
+    std::uint64_t graph_excluded_rounds = 0u;
     const char* last_reason = "init";
 };
 
@@ -165,7 +167,19 @@ struct SpecPolicyState {
         }
     }
 
-    void on_round_done(const SpecRoundObs& obs) noexcept {
+    void on_cache_policy_changed(const char* reason) noexcept {
+        if (policy != SpecPolicy::Auto) return;
+        has_spec_sample = false;
+        has_pause_sample = false;
+        last_spec_ms_per_tok *= 0.5;
+        last_pause_ms_per_tok *= 0.5;
+        rounds_in_mode = 0u;
+        reset_window();
+        ++stats.coord_resets;
+        stats.last_reason = (reason != nullptr) ? reason : "coord_reset";
+    }
+
+    void on_round_done(const SpecRoundObs& obs, bool exclude_timing = false) noexcept {
         ++total_rounds;
         ++rounds_in_mode;
         switch (obs.mode) {
@@ -196,6 +210,10 @@ struct SpecPolicyState {
         }
 
         if (policy != SpecPolicy::Auto) return;
+        if (exclude_timing) {
+            ++stats.graph_excluded_rounds;
+            return;
+        }
 
         ++win_rounds;
         win_ms += obs.elapsed_ms;

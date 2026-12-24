@@ -319,6 +319,332 @@ def _build_compute_client(opts, *, is_hy4: bool, is_deepseek41: bool = False):
     return ReplicaRouter(replicas, devices=groups, shared_ple_fd=shared_ple_fd)
 
 
+_DEEPSEEK41_PRESETS = {
+    ("balanced", 2): {
+        "cpu_threads": 28,
+        "cpu_moe_pin": "l3",
+        "cpu_moe_thp": 1,
+        "hip_graph_ext": 1,
+        "dspark_gpu_experts": 64,
+        "expert_vram_margin_mib": 256,
+        "expert_cache_policy": "cost",
+        "spec_policy": "fixed",
+        "policy_coordination": 0,
+        "no_ngram": True,
+        "max_seq_len": 131072,
+        "kv_cache_dtype": "v41",
+        "prefill_chunk": 2048,
+        "lm_head_int8": 1,
+        "stream_prefill": 1,
+        "gpu_argmax": 1,
+        "engram_scale_cache": "ram",
+        "gpu_moe_small_mode": 2,
+        "peer_sync_mode": 3,
+        "gpu_moe_decode": 5,
+        "gpu_moe_verify": 5,
+        "prefix_cache": 1,
+        "prefix_cache_mode": 1,
+        "sparse_opt": 1,
+        "sampling_opt": 1,
+        "index_small_opt": 1,
+        "attn_kv_share": 1,
+    },
+    ("balanced", 3): {
+        "cpu_threads": 28,
+        "cpu_moe_pin": "l3",
+        "cpu_moe_thp": 1,
+        "hip_graph_ext": 0,
+        "dspark_gpu_experts": 64,
+        "expert_vram_margin_mib": 0,
+        "expert_cache_policy": "auto",
+        "spec_policy": "auto",
+        "policy_coordination": 0,
+        "no_ngram": False,
+        "max_seq_len": 131072,
+        "kv_cache_dtype": "v41",
+        "prefill_chunk": 2048,
+        "lm_head_int8": 1,
+        "stream_prefill": 1,
+        "gpu_argmax": 1,
+        "engram_scale_cache": "ram",
+        "gpu_moe_small_mode": 2,
+        "peer_sync_mode": 3,
+        "gpu_moe_decode": 5,
+        "gpu_moe_verify": 5,
+        "prefix_cache": 1,
+        "prefix_cache_mode": 1,
+        "sparse_opt": 1,
+        "sampling_opt": 1,
+        "index_small_opt": 1,
+        "attn_kv_share": 1,
+    },
+    ("long-context", 2): {
+        "cpu_threads": 28,
+        "cpu_moe_pin": "l3",
+        "cpu_moe_thp": 1,
+        "hip_graph_ext": 1,
+        "dspark_gpu_experts": 64,
+        "expert_vram_margin_mib": 256,
+        "expert_cache_policy": "cost",
+        "spec_policy": "fixed",
+        "policy_coordination": 0,
+        "no_ngram": True,
+        "max_seq_len": 262144,
+        "kv_cache_dtype": "v41",
+        "prefill_chunk": 2048,
+        "lm_head_int8": 1,
+        "stream_prefill": 1,
+        "gpu_argmax": 1,
+        "engram_scale_cache": "ram",
+        "gpu_moe_small_mode": 2,
+        "peer_sync_mode": 3,
+        "gpu_moe_decode": 5,
+        "gpu_moe_verify": 5,
+        "prefix_cache": 1,
+        "prefix_cache_mode": 1,
+        "sparse_opt": 1,
+        "sampling_opt": 1,
+        "index_small_opt": 1,
+        "attn_kv_share": 1,
+    },
+    ("long-context", 3): {
+        "cpu_threads": 28,
+        "cpu_moe_pin": "l3",
+        "cpu_moe_thp": 1,
+        "hip_graph_ext": 0,
+        "dspark_gpu_experts": 64,
+        "expert_vram_margin_mib": 256,
+        "expert_cache_policy": "auto",
+        "spec_policy": "auto",
+        "policy_coordination": 0,
+        "no_ngram": False,
+        "max_seq_len": 524288,
+        "kv_cache_dtype": "v41",
+        "prefill_chunk": 2048,
+        "lm_head_int8": 1,
+        "stream_prefill": 1,
+        "gpu_argmax": 1,
+        "engram_scale_cache": "ram",
+        "gpu_moe_small_mode": 2,
+        "peer_sync_mode": 3,
+        "gpu_moe_decode": 5,
+        "gpu_moe_verify": 5,
+        "prefix_cache": 1,
+        "prefix_cache_mode": 1,
+        "sparse_opt": 1,
+        "sampling_opt": 1,
+        "index_small_opt": 1,
+        "attn_kv_share": 1,
+    },
+}
+
+
+def detect_hip_devices() -> tuple[list[dict], str]:
+    mock_raw = os.environ.get("SHELF_TEST_HIP_DEVICES_JSON")
+    if mock_raw is not None:
+        try:
+            data = json.loads(mock_raw)
+            if isinstance(data, list):
+                return data, "mock"
+            return [], "mock_invalid"
+        except ValueError:
+            return [], "mock_invalid"
+    try:
+        res = subprocess.run(
+            ["rocm-smi", "--showproductname", "--showmeminfo", "vram", "--json"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            raw = json.loads(res.stdout)
+            devs = []
+            for k, v in sorted(raw.items()):
+                if not isinstance(v, dict) or not k.startswith("card"):
+                    continue
+                idx = int(k[4:]) if k[4:].isdigit() else len(devs)
+                tot_b = int(v.get("VRAM Total Memory (B)", 0) or 0)
+                name = str(v.get("Card Series") or v.get("Card Model") or "unknown")
+                devs.append({"id": idx, "name": name, "vram_gib": round(tot_b / (1024 ** 3), 2)})
+            if devs:
+                vis = os.environ.get("ROCR_VISIBLE_DEVICES") or os.environ.get("HIP_VISIBLE_DEVICES")
+                if vis is not None:
+                    vis_ids = [int(x.strip()) for x in vis.split(",") if x.strip().isdigit()]
+                    by_id = {d["id"]: d for d in devs}
+                    filtered = []
+                    for new_i, old_i in enumerate(vis_ids):
+                        if old_i in by_id:
+                            row = dict(by_id[old_i])
+                            row["id"] = new_i
+                            filtered.append(row)
+                    return filtered, "rocm-smi(visible)"
+                return devs, "rocm-smi"
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return [], "unavailable"
+
+
+def _default_deepseek41_profile_paths() -> tuple[str | None, str | None]:
+    for repo_tools in (
+        _HERE.parent / "tools" / "deepseek41",
+        _HERE.parents[2] / "tools" / "deepseek41",
+    ):
+        main_p = repo_tools / "deepseek41-1214-expert-profile.json"
+        ds_p = repo_tools / "deepseek41-1214-dspark-profile.json"
+        if main_p.is_file() or ds_p.is_file():
+            return (
+                str(main_p.resolve()) if main_p.is_file() else None,
+                str(ds_p.resolve()) if ds_p.is_file() else None,
+            )
+    return None, None
+
+
+def apply_deepseek41_preset(opts, devices: list[str], explicit_flags: set[str]) -> dict:
+    preset = getattr(opts, "preset", None)
+    info = {
+        "preset_requested": preset,
+        "preset_resolved": None,
+        "devices": list(devices),
+        "detected": [],
+        "detect_source": "none",
+        "applied": {},
+        "overrides": {},
+        "warnings": [],
+    }
+    if preset is None:
+        return info
+    detected, src = detect_hip_devices()
+    info["detected"] = detected
+    info["detect_source"] = src
+    if preset == "auto":
+        if "--device" not in explicit_flags:
+            if not detected:
+                raise SystemExit(
+                    f"preset=auto: GPU 検出に失敗しました ({src})。"
+                    " --device 0,1 または --device 0,1,2 と --preset balanced を明示指定してください。"
+                )
+            ids = [str(d["id"]) for d in detected]
+            if len(set(ids)) != len(ids):
+                raise SystemExit(f"preset=auto: 重複 GPU ID を検出しました: {ids}")
+            info["devices"] = ids
+            devices = ids
+            opts.device = ",".join(ids)
+        if len(devices) not in (2, 3):
+            raise SystemExit(
+                f"preset=auto: 推奨対象外の GPU 枚数です ({len(devices)}枚: {','.join(devices)})。"
+                " 2枚(0,1)または3枚(0,1,2)で --preset balanced を利用するか、手動引数を指定してください。"
+            )
+        if detected:
+            by_id = {str(d["id"]): d for d in detected}
+            sel = [by_id[d] for d in devices if d in by_id]
+            if len(sel) != len(devices):
+                raise SystemExit(
+                    f"preset=auto: 指定デバイス {','.join(devices)} の一部が可視 GPU 一覧にありません: {detected}"
+                )
+            names = {d.get("name", "unknown") for d in sel}
+            vrams = [float(d.get("vram_gib", 0.0) or 0.0) for d in sel]
+            if len(names) > 1 or any(v < 28.0 for v in vrams):
+                raise SystemExit(
+                    f"preset=auto: 異種または容量不足 GPU が含まれます (names={sorted(names)}, vram_gib={vrams})。"
+                    " 手動引数または --preset balanced を明示指定してください。"
+                )
+        resolved = "balanced"
+    else:
+        resolved = preset
+
+    key = (resolved, len(devices))
+    if key not in _DEEPSEEK41_PRESETS:
+        raise SystemExit(
+            f"preset={resolved}: {len(devices)}GPU 構成は未対応です (対応: 2GPU / 3GPU)。"
+            " 手動で各オプションを指定してください。"
+        )
+    info["preset_resolved"] = resolved
+    tbl = _DEEPSEEK41_PRESETS[key]
+
+    def set_if_unset(attr: str, flag: str, val):
+        if flag in explicit_flags:
+            info["overrides"][flag] = f"explicit({getattr(opts, attr, None)})"
+            return
+        if attr == "no_ngram" and ("--ngram" in explicit_flags or "--no-ngram" in explicit_flags):
+            info["overrides"]["--ngram/--no-ngram"] = "explicit"
+            return
+        setattr(opts, attr, val)
+        info["applied"][flag] = val
+
+    for attr, flag in (
+        ("cpu_threads", "--cpu-threads"),
+        ("cpu_moe_pin", "--cpu-moe-pin"),
+        ("cpu_moe_thp", "--cpu-moe-thp"),
+        ("hip_graph_ext", "--hip-graph-ext"),
+        ("expert_cache_policy", "--expert-cache-policy"),
+        ("spec_policy", "--spec-policy"),
+        ("policy_coordination", "--policy-coordination"),
+        ("max_seq_len", "--max-seq-len"),
+        ("kv_cache_dtype", "--kv-cache-dtype"),
+        ("prefill_chunk", "--prefill-chunk"),
+        ("stream_prefill", "--stream-prefill"),
+        ("gpu_argmax", "--gpu-argmax"),
+        ("engram_scale_cache", "--engram-scale-cache"),
+        ("gpu_moe_small_mode", "--gpu-moe-small-mode"),
+        ("peer_sync_mode", "--peer-sync-mode"),
+        ("gpu_moe_decode", "--gpu-moe-decode"),
+        ("gpu_moe_verify", "--gpu-moe-verify"),
+        ("prefix_cache", "--prefix-cache"),
+        ("prefix_cache_mode", "--prefix-cache-mode"),
+        ("sparse_opt", "--sparse-opt"),
+        ("sampling_opt", "--sampling-opt"),
+        ("index_small_opt", "--index-small-opt"),
+        ("attn_kv_share", "--attn-kv-share"),
+    ):
+        set_if_unset(attr, flag, tbl[attr])
+    if "--prefill-chunk" not in explicit_flags:
+        opts._prefill_chunk_explicit = True
+
+    if getattr(opts, "no_hip_graph", False):
+        if "--hip-graph-ext" not in explicit_flags:
+            opts.hip_graph_ext = 0
+            info["applied"]["--hip-graph-ext"] = 0
+            info["warnings"].append("--no-hip-graph 指定のため --hip-graph-ext を 0 に調整しました")
+    if getattr(opts, "no_dynamic_cache", False):
+        if "--expert-cache-policy" not in explicit_flags:
+            opts.expert_cache_policy = "legacy"
+            info["applied"]["--expert-cache-policy"] = "legacy"
+            info["warnings"].append("--no-dynamic-cache 指定のため --expert-cache-policy を legacy に調整しました")
+
+    if not getattr(opts, "no_dspark", False):
+        set_if_unset("dspark_gpu_experts", "--dspark-gpu-experts", tbl["dspark_gpu_experts"])
+    elif "--dspark-gpu-experts" not in explicit_flags:
+        info["warnings"].append("--no-dspark 指定のため --dspark-gpu-experts は適用しません")
+
+    if getattr(opts, "gpu_experts", None) and "--expert-vram-margin-mib" not in explicit_flags:
+        info["overrides"]["--expert-vram-margin-mib"] = "skipped(--gpu-experts explicit)"
+    else:
+        set_if_unset("expert_vram_margin_mib", "--expert-vram-margin-mib", tbl["expert_vram_margin_mib"])
+
+    if "--ngram" not in explicit_flags and "--no-ngram" not in explicit_flags:
+        if tbl["no_ngram"]:
+            opts.no_ngram = True
+            info["applied"]["--no-ngram"] = True
+        else:
+            opts.ngram = True
+            info["applied"]["--ngram"] = True
+    else:
+        info["overrides"]["--ngram/--no-ngram"] = "explicit"
+
+    def_main_prof, def_ds_prof = _default_deepseek41_profile_paths()
+    if "--expert-profile" not in explicit_flags:
+        if def_main_prof:
+            opts.expert_profile = def_main_prof
+            info["applied"]["--expert-profile"] = def_main_prof
+        else:
+            info["warnings"].append("既定の本体 Expert プロファイルが見つかりません（ID 順割当になります）")
+    if not getattr(opts, "no_dspark", False) and "--dspark-expert-profile" not in explicit_flags:
+        if def_ds_prof:
+            opts.dspark_expert_profile = def_ds_prof
+            info["applied"]["--dspark-expert-profile"] = def_ds_prof
+        else:
+            info["warnings"].append("既定の DSpark プロファイルが見つかりません（ID 順割当になります）")
+    return info
+
+
 def build_compute_argv(opts) -> list[str]:
     if (getattr(opts, "is_deepseek41", False) or
             _load_model_config(opts.model_dir).get("model_type") == "deepseek_v41"):
@@ -384,6 +710,8 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--expert-cache-policy", opts.expert_cache_policy]
         if getattr(opts, "spec_policy", None) is not None:
             argv += ["--spec-policy", opts.spec_policy]
+        if getattr(opts, "policy_coordination", None) is not None:
+            argv += ["--policy-coordination", str(opts.policy_coordination)]
         if getattr(opts, "expert_vram_margin_mib", None) is not None:
             argv += ["--expert-vram-margin-mib", str(opts.expert_vram_margin_mib)]
         if getattr(opts, "hip_graph_ext", None) is not None:
@@ -1509,6 +1837,12 @@ def build_server_parser(basic_only: bool = False):
                         help="DeepSeek-V4.1 本体 Expert 動的配置ポリシー（既定 legacy）")
     parser.add_argument("--spec-policy", choices=("fixed", "auto", "single"), default=None,
                         help="DeepSeek-V4.1 投機方式の適応制御（既定 fixed）")
+    parser.add_argument("--policy-coordination", type=int, choices=(0, 1), default=None,
+                        help="DeepSeek-V4.1 Expert配置・投機方式の協調制御（既定 0）")
+    parser.add_argument("--preset", choices=("auto", "balanced", "long-context"), default=None,
+                        help="DeepSeek-V4.1 構成別プリセット（未指定時は従来動作）")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="解決済みの構成と compute 引数を表示して起動せず終了")
     parser.add_argument("--expert-vram-margin-mib", type=int, default=None,
                         help="DeepSeek-V4.1 自動 Expert 割当時に各 GPU へ追加確保する空き VRAM 余裕 (MiB, 既定 0)")
     parser.add_argument("--hip-graph-ext", type=int, choices=(0, 1), default=None,
@@ -1530,6 +1864,7 @@ def parse_args(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
     parser = build_server_parser()
     opts = parser.parse_args(args)
+    opts._explicit_flags = {a.split("=", 1)[0] for a in args if a.startswith("--")}
     if resolve_vision_enabled(opts):
         if opts.vision_device not in ("auto", "gpu", "cpu"):
             parser.error("SHELF_VISION_DEVICE must be auto, gpu, or cpu")
@@ -1567,6 +1902,8 @@ def parse_args(argv=None):
                 or opts.attn_kv_share is not None
                 or opts.expert_cache_policy is not None
                 or opts.spec_policy is not None
+                or opts.policy_coordination is not None
+                or opts.preset is not None
                 or opts.expert_vram_margin_mib is not None
                 or opts.hip_graph_ext is not None
                 or opts.cpu_moe_pin is not None
@@ -1907,6 +2244,8 @@ async def _serve(opts) -> int:
             opts.attn_kv_share is not None or
             opts.expert_cache_policy is not None or
             opts.spec_policy is not None or
+            opts.policy_coordination is not None or
+            opts.preset is not None or
             opts.expert_vram_margin_mib is not None or
             opts.hip_graph_ext is not None or
             opts.cpu_moe_pin is not None or
@@ -1929,6 +2268,10 @@ async def _serve(opts) -> int:
         if opts.kv_cache_dtype not in ("auto", "v41", "bf16"):
             raise SystemExit("DeepSeek-V4.1 の KV キャッシュは v41 または bf16 のみ対応しています")
         opts.is_deepseek41 = True
+        explicit_flags = getattr(opts, "_explicit_flags", set())
+        if getattr(opts, "preset", None) is not None:
+            preset_devs = [p.strip() for p in str(opts.device).split(",") if p.strip()]
+            opts._preset_info = apply_deepseek41_preset(opts, preset_devs, explicit_flags)
         if not getattr(opts, "_prefill_chunk_explicit", False):
             opts.prefill_chunk = 1024
         if not 1 <= opts.prefill_chunk <= 8192:
@@ -1953,6 +2296,22 @@ async def _serve(opts) -> int:
                 if candidate.is_file():
                     opts.expert_profile = str(candidate.resolve())
                     break
+        if getattr(opts, "dry_run", False):
+            opts.compute = _resolve_compute_binary(opts.compute)
+            compute_argv = build_compute_argv(opts)
+            pinfo = getattr(opts, "_preset_info", {})
+            print(json.dumps({
+                "preset_requested": pinfo.get("preset_requested"),
+                "preset_resolved": pinfo.get("preset_resolved"),
+                "devices": pinfo.get("devices", opts.device.split(",")),
+                "detect_source": pinfo.get("detect_source", "none"),
+                "detected": pinfo.get("detected", []),
+                "applied": pinfo.get("applied", {}),
+                "overrides": pinfo.get("overrides", {}),
+                "warnings": pinfo.get("warnings", []),
+                "compute_argv": compute_argv,
+            }, ensure_ascii=False, indent=2))
+            return 0
     elif opts.kv_cache_dtype == "v41":
         raise SystemExit("v41 KV キャッシュは DeepSeek-V4.1 のみ対応しています")
     if is_mistral5:

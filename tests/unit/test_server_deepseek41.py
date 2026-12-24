@@ -215,6 +215,8 @@ class DeepSeek41ServerTest(unittest.TestCase):
                 ["--attn-kv-share", "1"],
                 ["--expert-cache-policy", "phase"],
                 ["--spec-policy", "auto"],
+                ["--policy-coordination", "1"],
+                ["--preset", "balanced"],
                 ["--expert-vram-margin-mib", "256"],
                 ["--hip-graph-ext", "1"],
                 ["--cpu-moe-pin", "l3"],
@@ -245,6 +247,82 @@ class DeepSeek41ServerTest(unittest.TestCase):
                     opts = server.parse_args(["--model-dir", other_dir] + args)
                     asyncio.run(server._serve(opts))
                 self.assertIn("DeepSeek-V4.1", str(ctx.exception))
+
+    def test_p32_preset_balanced_and_overrides(self):
+        opts2 = server.parse_args(["--model-dir", str(self.model_dir), "--device", "0,1", "--preset", "balanced"])
+        info2 = server.apply_deepseek41_preset(opts2, ["0", "1"], opts2._explicit_flags)
+        self.assertEqual(info2["preset_resolved"], "balanced")
+        opts2.compute = "/bin/shelf-compute"
+        argv2 = server.build_compute_argv(opts2)
+        self.assertNotIn("--preset", argv2)
+        self.assertNotIn("--dry-run", argv2)
+        self.assertEqual(argv2[argv2.index("--expert-cache-policy") + 1], "cost")
+        self.assertEqual(argv2[argv2.index("--expert-vram-margin-mib") + 1], "256")
+        self.assertEqual(argv2[argv2.index("--hip-graph-ext") + 1], "1")
+        self.assertEqual(argv2[argv2.index("--spec-policy") + 1], "fixed")
+        self.assertIn("--no-ngram", argv2)
+
+        opts3 = server.parse_args([
+            "--model-dir", str(self.model_dir),
+            "--device=0,1,2",
+            "--preset=balanced",
+            "--cpu-threads=24",
+            "--no-hip-graph",
+            "--gpu-experts", "100,100,100",
+        ])
+        info3 = server.apply_deepseek41_preset(opts3, ["0", "1", "2"], opts3._explicit_flags)
+        self.assertEqual(opts3.cpu_threads, 24)
+        self.assertEqual(opts3.hip_graph_ext, 0)
+        self.assertIsNone(opts3.expert_vram_margin_mib)
+        self.assertIn("--expert-vram-margin-mib", info3["overrides"])
+        self.assertEqual(opts3.expert_cache_policy, "auto")
+        self.assertEqual(opts3.spec_policy, "auto")
+
+        lc2 = server.parse_args(["--model-dir", str(self.model_dir), "--device", "0,1", "--preset", "long-context"])
+        server.apply_deepseek41_preset(lc2, ["0", "1"], lc2._explicit_flags)
+        self.assertEqual(lc2.max_seq_len, 262144)
+        lc3 = server.parse_args(["--model-dir", str(self.model_dir), "--device", "0,1,2", "--preset", "long-context"])
+        server.apply_deepseek41_preset(lc3, ["0", "1", "2"], lc3._explicit_flags)
+        self.assertEqual(lc3.max_seq_len, 524288)
+
+    def test_p32_preset_auto_detection_and_rejections(self):
+        import os
+        old = os.environ.get("SHELF_TEST_HIP_DEVICES_JSON")
+        try:
+            os.environ["SHELF_TEST_HIP_DEVICES_JSON"] = json.dumps([
+                {"id": 0, "name": "Radeon AI PRO R9700", "vram_gib": 31.86},
+                {"id": 1, "name": "Radeon AI PRO R9700", "vram_gib": 31.86},
+                {"id": 2, "name": "Radeon AI PRO R9700", "vram_gib": 31.86},
+            ])
+            o = server.parse_args(["--model-dir", str(self.model_dir), "--preset", "auto"])
+            info = server.apply_deepseek41_preset(o, ["0"], o._explicit_flags)
+            self.assertEqual(info["devices"], ["0", "1", "2"])
+            self.assertEqual(info["preset_resolved"], "balanced")
+
+            os.environ["SHELF_TEST_HIP_DEVICES_JSON"] = json.dumps([
+                {"id": 0, "name": "GPU A", "vram_gib": 31.86},
+                {"id": 1, "name": "GPU B", "vram_gib": 31.86},
+            ])
+            with self.assertRaises(SystemExit):
+                o2 = server.parse_args(["--model-dir", str(self.model_dir), "--preset", "auto"])
+                server.apply_deepseek41_preset(o2, ["0"], o2._explicit_flags)
+
+            os.environ["SHELF_TEST_HIP_DEVICES_JSON"] = json.dumps([
+                {"id": 0, "name": "Radeon AI PRO R9700", "vram_gib": 31.86},
+            ])
+            with self.assertRaises(SystemExit):
+                o3 = server.parse_args(["--model-dir", str(self.model_dir), "--preset", "auto"])
+                server.apply_deepseek41_preset(o3, ["0"], o3._explicit_flags)
+
+            os.environ["SHELF_TEST_HIP_DEVICES_JSON"] = "[]"
+            with self.assertRaises(SystemExit):
+                o4 = server.parse_args(["--model-dir", str(self.model_dir), "--preset", "auto"])
+                server.apply_deepseek41_preset(o4, ["0"], o4._explicit_flags)
+        finally:
+            if old is None:
+                os.environ.pop("SHELF_TEST_HIP_DEVICES_JSON", None)
+            else:
+                os.environ["SHELF_TEST_HIP_DEVICES_JSON"] = old
 
 
 if __name__ == "__main__":

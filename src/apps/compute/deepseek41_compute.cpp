@@ -111,6 +111,7 @@ void print_usage(FILE* fp) {
         "  --attn-kv-share 0|1 (default 0)\n"
         "  --expert-cache-policy legacy|phase|cost|auto (default legacy)\n"
         "  --spec-policy fixed|auto|single (default fixed)\n"
+        "  --policy-coordination 0|1 (default 0)\n"
         "  --expert-vram-margin-mib M (default 0)\n"
         "  --hip-graph-ext 0|1 (default 0)\n"
         "  --cpu-moe-pin seq|l3 (default seq)\n"
@@ -668,6 +669,9 @@ int run_serve_stdio(Executor& exec, const Checkpoint& ckpt, bool prefix_cache_au
                     {"spec_ms", sp.spec_ms},
                     {"ng_probes", sp.ng_probes},
                     {"ds_probes", sp.ds_probes},
+                    {"coord_resets", sp.coord_resets},
+                    {"graph_excluded_rounds", sp.graph_excluded_rounds},
+                    {"coordination", exec.policy_coordination()},
                     {"reason", sp.last_reason != nullptr ? sp.last_reason : ""},
                 };
             }
@@ -1022,6 +1026,12 @@ int run_compute(int argc, char** argv) {
             } else if (v == "single") {
                 exec_opt.spec_policy = SpecPolicy::Single;
             } else {
+                return 2;
+            }
+        } else if (arg == "--policy-coordination") {
+            std::string_view v;
+            if (!need_val(v) || !parse_u32(v, exec_opt.policy_coordination) ||
+                exec_opt.policy_coordination > 1u) {
                 return 2;
             }
         } else if (arg == "--expert-vram-margin-mib") {

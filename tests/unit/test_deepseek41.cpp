@@ -5110,6 +5110,19 @@ int test_p31_spec_policy() {
         std::fprintf(stderr, "p31 single control failed\n");
         ok = false;
     }
+    st.init(SpecPolicy::Auto, true, true);
+    st.has_spec_sample = true;
+    st.last_spec_ms_per_tok = 40.0;
+    st.on_round_done(SpecRoundObs{st.mode, 500.0, 2u, false, false, 0u, 0u, 4u, 1u}, true);
+    if (st.stats.graph_excluded_rounds != 1u || st.win_rounds != 0u) {
+        std::fprintf(stderr, "p33 graph exclusion failed\n");
+        ok = false;
+    }
+    st.on_cache_policy_changed("churn");
+    if (st.has_spec_sample || st.stats.coord_resets != 1u || st.rounds_in_mode != 0u) {
+        std::fprintf(stderr, "p33 coord reset failed\n");
+        ok = false;
+    }
     std::fprintf(stderr, "p31_spec_policy: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
