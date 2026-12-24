@@ -382,6 +382,10 @@ def build_compute_argv(opts) -> list[str]:
             argv += ["--attn-kv-share", str(opts.attn_kv_share)]
         if getattr(opts, "expert_cache_policy", None) is not None:
             argv += ["--expert-cache-policy", opts.expert_cache_policy]
+        if getattr(opts, "spec_policy", None) is not None:
+            argv += ["--spec-policy", opts.spec_policy]
+        if getattr(opts, "expert_vram_margin_mib", None) is not None:
+            argv += ["--expert-vram-margin-mib", str(opts.expert_vram_margin_mib)]
         if getattr(opts, "hip_graph_ext", None) is not None:
             argv += ["--hip-graph-ext", str(opts.hip_graph_ext)]
         if getattr(opts, "cpu_moe_pin", None) is not None:
@@ -1501,8 +1505,12 @@ def build_server_parser(basic_only: bool = False):
                         help="DeepSeek-V4.1 Decode/Verify 小バッチ Indexer 最適化（0=従来, 1=WMMA+共有K）")
     parser.add_argument("--attn-kv-share", type=int, choices=(0, 1), default=None,
                         help="DeepSeek-V4.1 Sparse Attention ヘッド間 KV 共有（0=従来, 1=4ヘッド共有+Split-KV）")
-    parser.add_argument("--expert-cache-policy", choices=("legacy", "phase", "cost"), default=None,
+    parser.add_argument("--expert-cache-policy", choices=("legacy", "phase", "cost", "auto"), default=None,
                         help="DeepSeek-V4.1 本体 Expert 動的配置ポリシー（既定 legacy）")
+    parser.add_argument("--spec-policy", choices=("fixed", "auto", "single"), default=None,
+                        help="DeepSeek-V4.1 投機方式の適応制御（既定 fixed）")
+    parser.add_argument("--expert-vram-margin-mib", type=int, default=None,
+                        help="DeepSeek-V4.1 自動 Expert 割当時に各 GPU へ追加確保する空き VRAM 余裕 (MiB, 既定 0)")
     parser.add_argument("--hip-graph-ext", type=int, choices=(0, 1), default=None,
                         help="DeepSeek-V4.1 Verify Shared / DSpark 向け拡張 HIP Graph（既定 0）")
     parser.add_argument("--cpu-moe-pin", choices=("seq", "l3"), default=None,
@@ -1558,6 +1566,8 @@ def parse_args(argv=None):
                 or opts.index_small_opt is not None
                 or opts.attn_kv_share is not None
                 or opts.expert_cache_policy is not None
+                or opts.spec_policy is not None
+                or opts.expert_vram_margin_mib is not None
                 or opts.hip_graph_ext is not None
                 or opts.cpu_moe_pin is not None
                 or opts.cpu_moe_thp is not None
@@ -1711,6 +1721,10 @@ def parse_args(argv=None):
             not math.isfinite(opts.gpu_protect_ratio) or opts.gpu_protect_ratio < 0.0 or
             opts.gpu_protect_ratio > 1.0):
         parser.error("--gpu-protect-ratio must be between 0.0 and 1.0")
+    if opts.expert_vram_margin_mib is not None and opts.expert_vram_margin_mib < 0:
+        parser.error("--expert-vram-margin-mib must be >= 0")
+    if opts.expert_vram_margin_mib and opts.gpu_experts:
+        parser.error("--expert-vram-margin-mib cannot be combined with --gpu-experts")
     if opts.dfly_drafts is None:
         opts.dfly_drafts = 4
     if opts.dfly_adaptive is None:
@@ -1892,6 +1906,8 @@ async def _serve(opts) -> int:
             opts.index_small_opt is not None or
             opts.attn_kv_share is not None or
             opts.expert_cache_policy is not None or
+            opts.spec_policy is not None or
+            opts.expert_vram_margin_mib is not None or
             opts.hip_graph_ext is not None or
             opts.cpu_moe_pin is not None or
             opts.cpu_moe_thp is not None or

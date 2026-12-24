@@ -2567,6 +2567,7 @@ Result<Executor> Executor::create(Checkpoint& checkpoint, const ExecutorOptions&
         }
         dc->tracker.init(n_layers, c.n_routed_experts, n_devs, init_loc, dev_slot_counts, prot_counts,
                          init_priors);
+        dc->tracker.configure_policy(options.expert_cache_policy);
         if (const char* tpath = std::getenv("SHELF_DS41_CACHE_TRACE"); tpath != nullptr && tpath[0] != '\0') {
             dc->trace_fp = std::fopen(tpath, "w");
             if (dc->trace_fp != nullptr) {
@@ -2971,7 +2972,7 @@ void Executor::maybe_promote_expert(std::uint32_t layer_idx, bool is_prefill,
 
     const PromoteDecision dec = dc.tracker.select_promote(
         layer_idx, is_prefill, cands, dev_free, dc.layout.total_bytes,
-        opt_.expert_cache_policy, tokens);
+        dc.tracker.active_policy(), tokens);
     if (!dec.valid) return;
 
     dc.tracker.reserve_promote(layer_idx, dec, dc.layout.total_bytes);
@@ -3559,7 +3560,7 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
     }
     poll_dynamic_cache();
     if (dyn_cache_) {
-        dyn_cache_->tracker.on_step_start(layer_idx, is_prefill_step, opt_.expert_cache_policy);
+        dyn_cache_->tracker.on_step_start(layer_idx, is_prefill_step, dyn_cache_->tracker.active_policy());
     }
     const auto& cur_loc = dyn_cache_ ? dyn_cache_->tracker.expert_loc[layer_idx] : lw.expert_loc;
     for (auto& dr : dev_routes_) dr.clear();
@@ -3594,7 +3595,7 @@ Status Executor::run_layer_moe_body(std::uint32_t layer_idx, std::uint32_t token
             }
             if (dyn_cache_) {
                 dyn_cache_->tracker.record_route(layer_idx, e, is_prefill_step, is_verify_step,
-                                                 tokens, opt_.expert_cache_policy);
+                                                 tokens, dyn_cache_->tracker.active_policy());
                 if (dyn_cache_->trace_fp != nullptr) {
                     dyn_cache_->trace_routes_buf.push_back(e);
                 }
@@ -6372,6 +6373,10 @@ Result<GenerationResult> Executor::generate(
         if (!st.ok()) return st;
     }
 
+    if (dyn_cache_) {
+        dyn_cache_->tracker.begin_request(prompt_len - restored_tokens);
+    }
+
     std::vector<float> logits;
     const auto t_pre0 = std::chrono::steady_clock::now();
     while (pos_ < prompt_len) {
@@ -6479,6 +6484,12 @@ Result<GenerationResult> Executor::generate(
         double adapt_prev_rate = 0.0;
         bool adapt_has_probe = false;
         std::uint32_t adapt_windows_since_grow = 0u;
+        SpecPolicyState sp_state{};
+        const SpecPolicy eff_sp_policy =
+            (sampling.temperature > 0.0f && opt_.spec_policy == SpecPolicy::Auto)
+                ? SpecPolicy::Fixed
+                : opt_.spec_policy;
+        sp_state.init(eff_sp_policy, dspark_enabled_, opt_.enable_ngram);
 
         while (!done_gen && out.tokens.size() < max_new_tokens) {
             if (should_cancel && should_cancel()) {
@@ -6524,9 +6535,13 @@ Result<GenerationResult> Executor::generate(
             }
 
             const std::size_t prev_out_len = out.tokens.size();
+            const SpecMode round_mode = sp_state.mode;
+            const bool round_use_ds = sp_state.use_dspark();
+            const bool round_use_ng = sp_state.use_ngram();
+            const auto t_sp_rnd0 = std::chrono::steady_clock::now();
             OnlineNgramPrep ng_prep{};
-            if (opt_.enable_ngram && ng_cap > 0u) {
-                ng_prep = ngram_.prepare_direct(ng_cap, sampling.temperature > 0.0f, dspark_enabled_);
+            if (round_use_ng && ng_cap > 0u) {
+                ng_prep = ngram_.prepare_direct(ng_cap, sampling.temperature > 0.0f, round_use_ds);
             }
             drafts.clear();
             draft_is_ngram.clear();
@@ -6535,14 +6550,17 @@ Result<GenerationResult> Executor::generate(
             const auto t_rnd_start = use_ds_adaptive ? std::chrono::steady_clock::now()
                                                      : std::chrono::steady_clock::time_point{};
             bool ran_dspark_this_round = false;
+            bool ng_direct_rnd = false;
+            bool ng_tail_rnd = false;
             if (ng_prep.skip_drafter) {
+                ng_direct_rnd = true;
                 ++stat_ngram_direct_hits_;
-                if (dspark_enabled_) ++stat_ngram_dspark_skipped_;
+                if (round_use_ds) ++stat_ngram_dspark_skipped_;
                 drafts = std::move(ng_prep.tokens);
                 if (drafts.size() > ng_cap) drafts.resize(ng_cap);
                 draft_is_ngram.assign(drafts.size(), 1u);
             } else {
-                if (dspark_enabled_ && ds_cap > 0u) {
+                if (round_use_ds && ds_cap > 0u) {
                     ran_dspark_this_round = true;
                     stat_dspark_adaptive_k_sum_ += ds_cap;
                     st = run_dspark_draft(pos_, anchor, ds_cap, sampling.temperature, draft_rng_state,
@@ -6557,12 +6575,14 @@ Result<GenerationResult> Executor::generate(
                     }
                     draft_is_ngram.assign(drafts.size(), 0u);
                 }
-                if (opt_.enable_ngram && ng_cap > 0u) {
+                if (round_use_ng && ng_cap > 0u) {
                     if (ngram_.extend_drafts(ng_prep, drafts, draft_is_ngram, ng_cap,
-                                             sampling.temperature > 0.0f, dspark_enabled_)) {
+                                             sampling.temperature > 0.0f, round_use_ds)) {
                         if (!drafts.empty() && draft_is_ngram[0] != 0u) {
+                            ng_direct_rnd = true;
                             ++stat_ngram_direct_hits_;
                         } else {
+                            ng_tail_rnd = true;
                             ++stat_ngram_tail_hits_;
                         }
                     }
@@ -6570,6 +6590,7 @@ Result<GenerationResult> Executor::generate(
             }
 
             if (drafts.empty()) {
+                const std::uint32_t prev_pos = pos_;
                 st = forward_chunk(&anchor, 1u, &logits, false, nullptr, dspark_enabled_,
                                    nullptr, nullptr, nullptr, MoePhase::Decode);
                 if (!st.ok()) return st;
@@ -6577,11 +6598,24 @@ Result<GenerationResult> Executor::generate(
                     st = seed_dspark_kv(pos_ - 1u, 1u);
                     if (!st.ok()) return st;
                 }
+                if (gpu_kv_clean_ && gpu_kv_valid_len_ == prev_pos) {
+                    gpu_tokens_.push_back(anchor);
+                    gpu_kv_valid_len_ = pos_;
+                } else {
+                    gpu_kv_clean_ = false;
+                }
                 const std::uint32_t tok = sample_logits(
                     logits, seen, sampling.temperature, sampling.top_p, sampling.min_p, sampling.top_k,
                     0.0f, rng);
                 out.tokens.push_back(tok);
                 ++stat_spec_rounds_;
+                const double rnd_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_sp_rnd0).count();
+                SpecRoundObs sro{};
+                sro.mode = round_mode;
+                sro.elapsed_ms = rnd_ms;
+                sro.committed = 1u;
+                sp_state.on_round_done(sro);
                 if (on_token && !on_token(tok)) {
                     out.finish_reason = "cancelled";
                     done_gen = true;
@@ -6875,6 +6909,21 @@ Result<GenerationResult> Executor::generate(
             if (opt_.enable_ngram && ngram_prop_rnd > 0u) {
                 ngram_.record_ngram_outcome(ngram_acc_rnd);
             }
+            {
+                const double sp_rnd_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_sp_rnd0).count();
+                SpecRoundObs sro{};
+                sro.mode = round_mode;
+                sro.elapsed_ms = sp_rnd_ms;
+                sro.committed = commit_count;
+                sro.ng_direct = ng_direct_rnd;
+                sro.ng_tail = ng_tail_rnd;
+                sro.ng_proposed = ngram_prop_rnd;
+                sro.ng_accepted = ngram_acc_rnd;
+                sro.ds_proposed = dspark_prop_rnd;
+                sro.ds_accepted = dspark_acc_rnd;
+                sp_state.on_round_done(sro);
+            }
 
             if (done_gen) {
                 if (prefix_cache_.enabled() && out.finish_reason != "cancelled" && commit_count > 0u) {
@@ -6959,6 +7008,8 @@ Result<GenerationResult> Executor::generate(
             }
             anchor = next_anchor;
         }
+        out.stats.spec_policy_stats = sp_state.stats;
+        out.stats.spec_policy_final_mode = sp_state.mode;
     } else for (std::uint32_t step = 0u; step < max_new_tokens; ++step) {
         if (should_cancel && should_cancel()) {
             out.finish_reason = "cancelled";
@@ -7047,7 +7098,14 @@ Result<GenerationResult> Executor::generate(
     out.stats.cpu_expert_routes = stat_cpu_routes_;
     out.stats.stream_expert_routes = stat_stream_routes_;
     out.stats.cache_promotes = stat_cache_promotes_;
-    if (dyn_cache_) out.stats.cache_stats = dyn_cache_->tracker.stats;
+    if (dyn_cache_) {
+        out.stats.cache_stats = dyn_cache_->tracker.stats;
+        if (out.finish_reason != "cancelled") {
+            dyn_cache_->tracker.end_request(stat_gpu_routes_, stat_cpu_routes_,
+                                            prompt_len - restored_tokens);
+        }
+        out.stats.cache_policy_auto = dyn_cache_->tracker.auto_stats;
+    }
     out.stats.graph_captures = stat_graph_captures_;
     out.stats.graph_launches = stat_graph_launches_;
     out.stats.graph_fallbacks = stat_graph_fallbacks_;

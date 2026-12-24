@@ -117,6 +117,16 @@ class DeepSeek41ServerTest(unittest.TestCase):
             with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 server.parse_args(["--model-dir", str(self.model_dir), "--device", "0,1", flag, "2"])
 
+    def test_expert_vram_margin_validation(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            server.parse_args(["--model-dir", str(self.model_dir), "--expert-vram-margin-mib", "-1"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            server.parse_args([
+                "--model-dir", str(self.model_dir),
+                "--gpu-experts", "100,100",
+                "--expert-vram-margin-mib", "256",
+            ])
+
     def test_auto_max_seq_len(self):
         cfg = {"model_type": "deepseek_v41"}
         val, is_auto = server.resolve_default_max_seq_len_target(cfg, "auto", is_deepseek41=True)
@@ -159,7 +169,9 @@ class DeepSeek41ServerTest(unittest.TestCase):
             "--sampling-opt", "1",
             "--index-small-opt", "1",
             "--attn-kv-share", "1",
-            "--expert-cache-policy", "cost",
+            "--expert-cache-policy", "auto",
+            "--spec-policy", "auto",
+            "--expert-vram-margin-mib", "256",
             "--hip-graph-ext", "1",
             "--cpu-moe-pin", "l3",
             "--cpu-moe-thp", "1",
@@ -176,7 +188,9 @@ class DeepSeek41ServerTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--sampling-opt") + 1], "1")
         self.assertEqual(argv[argv.index("--index-small-opt") + 1], "1")
         self.assertEqual(argv[argv.index("--attn-kv-share") + 1], "1")
-        self.assertEqual(argv[argv.index("--expert-cache-policy") + 1], "cost")
+        self.assertEqual(argv[argv.index("--expert-cache-policy") + 1], "auto")
+        self.assertEqual(argv[argv.index("--spec-policy") + 1], "auto")
+        self.assertEqual(argv[argv.index("--expert-vram-margin-mib") + 1], "256")
         self.assertEqual(argv[argv.index("--hip-graph-ext") + 1], "1")
         self.assertEqual(argv[argv.index("--cpu-moe-pin") + 1], "l3")
         self.assertEqual(argv[argv.index("--cpu-moe-thp") + 1], "1")
@@ -200,6 +214,8 @@ class DeepSeek41ServerTest(unittest.TestCase):
                 ["--index-small-opt", "1"],
                 ["--attn-kv-share", "1"],
                 ["--expert-cache-policy", "phase"],
+                ["--spec-policy", "auto"],
+                ["--expert-vram-margin-mib", "256"],
                 ["--hip-graph-ext", "1"],
                 ["--cpu-moe-pin", "l3"],
                 ["--cpu-moe-thp", "1"],

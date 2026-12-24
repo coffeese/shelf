@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <deque>
 #include <fstream>
+#include <limits>
 #include <nlohmann/json.hpp>
 #include <poll.h>
 #include <string>
@@ -108,7 +109,9 @@ void print_usage(FILE* fp) {
         "  --sampling-opt 0|1 (default 0)\n"
         "  --index-small-opt 0|1 (default 0)\n"
         "  --attn-kv-share 0|1 (default 0)\n"
-        "  --expert-cache-policy legacy|phase|cost (default legacy)\n"
+        "  --expert-cache-policy legacy|phase|cost|auto (default legacy)\n"
+        "  --spec-policy fixed|auto|single (default fixed)\n"
+        "  --expert-vram-margin-mib M (default 0)\n"
         "  --hip-graph-ext 0|1 (default 0)\n"
         "  --cpu-moe-pin seq|l3 (default seq)\n"
         "  --cpu-moe-thp 0|1 (default 0)\n"
@@ -619,9 +622,8 @@ int run_serve_stdio(Executor& exec, const Checkpoint& ckpt, bool prefix_cache_au
                 out.stats.cache_stats.promotes_fail > 0u) {
                 const auto& cs = out.stats.cache_stats;
                 done_ev["cache_stats"] = {
-                    {"policy", exec.expert_cache_policy() == ExpertCachePolicy::Cost ? "cost"
-                               : exec.expert_cache_policy() == ExpertCachePolicy::Phase ? "phase"
-                                                                                        : "legacy"},
+                    {"policy", expert_cache_policy_name(exec.expert_cache_policy())},
+                    {"effective_policy", expert_cache_policy_name(out.stats.cache_policy_auto.effective)},
                     {"promotes_req", cs.promotes_req},
                     {"promotes_done", cs.promotes_done},
                     {"promotes_fail", cs.promotes_fail},
@@ -633,6 +635,40 @@ int run_serve_stdio(Executor& exec, const Checkpoint& ckpt, bool prefix_cache_au
                     {"dist_to_use_sum", cs.dist_to_use_sum},
                     {"dist_to_use_cnt", cs.dist_to_use_cnt},
                     {"dev_routes", out.stats.gpu_dev_routes},
+                };
+            }
+            if (exec.expert_cache_policy() == ExpertCachePolicy::Auto) {
+                const auto& ap = out.stats.cache_policy_auto;
+                done_ev["cache_policy_stats"] = {
+                    {"requested", expert_cache_policy_name(ap.requested)},
+                    {"effective", expert_cache_policy_name(ap.effective)},
+                    {"switches", ap.switches},
+                    {"dwell_reqs", ap.dwell_reqs},
+                    {"reason", ap.last_reason != nullptr ? ap.last_reason : ""},
+                    {"obs_cpu_ratio", ap.obs_cpu_ratio},
+                    {"obs_unused_rate", ap.obs_unused_rate},
+                    {"obs_repromo_rate", ap.obs_repromo_rate},
+                    {"obs_prefill_tokens", ap.obs_prefill_tokens},
+                    {"obs_promotes_done", ap.obs_promotes_done},
+                };
+            }
+            if (out.stats.spec_rounds > 0u || exec.spec_policy() != SpecPolicy::Fixed) {
+                const auto& sp = out.stats.spec_policy_stats;
+                done_ev["spec_policy_stats"] = {
+                    {"policy", spec_policy_name(exec.spec_policy())},
+                    {"final_mode", spec_mode_name(out.stats.spec_policy_final_mode)},
+                    {"switches", sp.switches},
+                    {"rounds_ds_ng", sp.rounds_ds_ng},
+                    {"rounds_ds_only", sp.rounds_ds_only},
+                    {"rounds_ng_only", sp.rounds_ng_only},
+                    {"rounds_pause", sp.rounds_pause},
+                    {"pause_commits", sp.pause_commits},
+                    {"pause_ms", sp.pause_ms},
+                    {"spec_commits", sp.spec_commits},
+                    {"spec_ms", sp.spec_ms},
+                    {"ng_probes", sp.ng_probes},
+                    {"ds_probes", sp.ds_probes},
+                    {"reason", sp.last_reason != nullptr ? sp.last_reason : ""},
                 };
             }
             if (out.stats.graph_captures > 0u || out.stats.graph_launches > 0u ||
@@ -971,9 +1007,33 @@ int run_compute(int argc, char** argv) {
                 exec_opt.expert_cache_policy = ExpertCachePolicy::Phase;
             } else if (v == "cost") {
                 exec_opt.expert_cache_policy = ExpertCachePolicy::Cost;
+            } else if (v == "auto") {
+                exec_opt.expert_cache_policy = ExpertCachePolicy::Auto;
             } else {
                 return 2;
             }
+        } else if (arg == "--spec-policy") {
+            std::string_view v;
+            if (!need_val(v)) return 2;
+            if (v == "fixed") {
+                exec_opt.spec_policy = SpecPolicy::Fixed;
+            } else if (v == "auto") {
+                exec_opt.spec_policy = SpecPolicy::Auto;
+            } else if (v == "single") {
+                exec_opt.spec_policy = SpecPolicy::Single;
+            } else {
+                return 2;
+            }
+        } else if (arg == "--expert-vram-margin-mib") {
+            std::string_view v;
+            std::uint64_t mib = 0u;
+            if (!need_val(v)) return 2;
+            const auto res = std::from_chars(v.data(), v.data() + v.size(), mib);
+            if (res.ec != std::errc{} || res.ptr != v.data() + v.size() ||
+                mib > (std::numeric_limits<std::size_t>::max() >> 20)) {
+                return 2;
+            }
+            load_opt.expert_vram_margin_mib = mib;
         } else if (arg == "--hip-graph-ext") {
             std::string_view v;
             if (!need_val(v) || !parse_u32(v, exec_opt.hip_graph_ext) ||
@@ -1121,6 +1181,11 @@ int run_compute(int argc, char** argv) {
         }
     }
 
+    if (load_opt.expert_vram_margin_mib > 0u && !load_opt.gpu_experts_per_layer.empty()) {
+        std::fprintf(stderr, "deepseek41: --expert-vram-margin-mib cannot be combined with --gpu-experts\n");
+        return 2;
+    }
+
     const auto t_load0 = std::chrono::steady_clock::now();
     auto ckpt_res = Checkpoint::load(model_dir, load_opt);
     if (!ckpt_res.ok()) {
@@ -1151,6 +1216,10 @@ int run_compute(int argc, char** argv) {
     }
     if (std::fabs(ckpt.gpu_protect_ratio() - (1.0f / 3.0f)) > 1e-4f) {
         std::fprintf(stderr, " protect=%.2f", ckpt.gpu_protect_ratio());
+    }
+    if (load_opt.expert_vram_margin_mib > 0u) {
+        std::fprintf(stderr, " vram_margin=%lluMiB",
+                     static_cast<unsigned long long>(load_opt.expert_vram_margin_mib));
     }
     std::fprintf(stderr, "\n");
 
@@ -1507,6 +1576,21 @@ int run_compute(int argc, char** argv) {
                                  : 0.0,
                              stats.prof_sparse_attn_ms);
             }
+        }
+        if (exec_opt.profile && !ckpt.devices().empty()) {
+            std::fprintf(stderr, "deepseek41 vram_post:");
+            for (int dev_id : ckpt.devices()) {
+                std::size_t free_b = 0u;
+                std::size_t total_b = 0u;
+                if (hipSetDevice(dev_id) == hipSuccess && hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
+                    const double used_g = static_cast<double>(total_b - free_b) / (1024.0 * 1024.0 * 1024.0);
+                    const double free_g = static_cast<double>(free_b) / (1024.0 * 1024.0 * 1024.0);
+                    std::fprintf(stderr, " gpu%d=%.2f/%.2fGiB(free=%.2fGiB)", dev_id, used_g,
+                                 static_cast<double>(total_b) / (1024.0 * 1024.0 * 1024.0), free_g);
+                }
+            }
+            (void)hipSetDevice(ckpt.devices()[0]);
+            std::fprintf(stderr, "\n");
         }
     }
 

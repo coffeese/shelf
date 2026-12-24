@@ -4977,6 +4977,143 @@ int test_p25_cache_policy_invariants() {
     return ok ? 0 : 1;
 }
 
+int test_p30_cache_policy_auto() {
+    bool ok = true;
+    constexpr std::uint32_t L = 2u;
+    constexpr std::uint32_t E = 16u;
+    constexpr std::size_t D = 2u;
+    std::vector<std::vector<ExpertLocation>> init_loc(L, std::vector<ExpertLocation>(E, {-1, 0u}));
+    std::vector<std::vector<std::size_t>> dev_slots(L, std::vector<std::size_t>(D, 2u));
+    std::vector<std::vector<std::size_t>> prot(L, std::vector<std::size_t>(D, 1u));
+    std::vector<std::vector<float>> priors(L, std::vector<float>(E, 0.0f));
+    for (std::uint32_t l = 0u; l < L; ++l) {
+        for (std::size_t d = 0u; d < D; ++d) {
+            for (std::uint32_t s = 0u; s < 2u; ++s) {
+                const std::uint32_t e = static_cast<std::uint32_t>(d * 2u + s);
+                init_loc[l][e] = ExpertLocation{static_cast<std::int32_t>(d), s};
+                priors[l][e] = (s == 0u) ? 0.5f : 0.01f;
+            }
+        }
+    }
+
+    CachePolicyState st{};
+    st.init(L, E, D, init_loc, dev_slots, prot, priors);
+    st.configure_policy(ExpertCachePolicy::Auto);
+    if (st.active_policy() != ExpertCachePolicy::Legacy || !st.track_both) {
+        std::fprintf(stderr, "p30 init auto failed\n");
+        ok = false;
+    }
+    st.begin_request(256u);
+    st.on_step_start(0u, false, st.active_policy());
+    if (st.step_clock != 1u || st.gen_clock != 1u) {
+        std::fprintf(stderr, "p30 step_clock/gen_clock bad step=%llu gen=%llu\n",
+                     static_cast<unsigned long long>(st.step_clock),
+                     static_cast<unsigned long long>(st.gen_clock));
+        ok = false;
+    }
+    st.record_route(0u, 10u, false, false, 1u, st.active_policy());
+    if (st.expert_score[0][10] <= 0.0f || st.score_gen[0][10] <= 0.0f) {
+        std::fprintf(stderr, "p30 dual tracking failed\n");
+        ok = false;
+    }
+
+    st.stats.promotes_done = 500u;
+    st.stats.unused_evictions = 90u;
+    st.stats.re_promotions = 140u;
+    st.end_request(700u, 300u, 256u);
+    st.reset_stats();
+    st.begin_request(256u);
+    if (st.active_policy() != ExpertCachePolicy::Cost || st.auto_stats.switches != 1u) {
+        std::fprintf(stderr, "p30 churn switch to cost failed eff=%u sw=%llu\n",
+                     static_cast<unsigned>(st.active_policy()),
+                     static_cast<unsigned long long>(st.auto_stats.switches));
+        ok = false;
+    }
+    st.begin_request(65536u);
+    if (st.active_policy() != ExpertCachePolicy::Legacy || st.auto_stats.switches != 2u) {
+        std::fprintf(stderr, "p30 long prefill switch to legacy failed\n");
+        ok = false;
+    }
+    if (!st.check_invariants()) {
+        std::fprintf(stderr, "p30 invariants failed\n");
+        ok = false;
+    }
+    std::fprintf(stderr, "p30_cache_policy_auto: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+int test_p31_spec_policy() {
+    bool ok = true;
+    SpecPolicyState st{};
+    st.init(SpecPolicy::Auto, true, true);
+    if (st.mode != SpecMode::DsparkNgram || !st.use_dspark() || !st.use_ngram()) {
+        std::fprintf(stderr, "p31 init failed\n");
+        ok = false;
+    }
+    for (int i = 0; i < 6; ++i) {
+        st.on_round_done(SpecRoundObs{st.mode, 50.0, 2u, false, false, 0u, 0u, 4u, 1u});
+    }
+    if (st.mode != SpecMode::DsparkNgram || st.stats.switches != 0u) {
+        std::fprintf(stderr, "p31 short warmup should not switch\n");
+        ok = false;
+    }
+    for (int i = 0; i < 6; ++i) {
+        st.on_round_done(SpecRoundObs{st.mode, 50.0, 2u, false, false, 0u, 0u, 4u, 1u});
+    }
+    if (st.mode != SpecMode::DsparkOnly || st.use_ngram()) {
+        std::fprintf(stderr, "p31 ng_idle should switch to DsparkOnly got=%s\n", spec_mode_name(st.mode));
+        ok = false;
+    }
+    for (int i = 0; i < 12; ++i) {
+        st.on_round_done(SpecRoundObs{st.mode, 50.0, 1u, false, false, 0u, 0u, 4u, 0u});
+    }
+    if (st.mode != SpecMode::PauseSingle || !st.is_paused()) {
+        std::fprintf(stderr, "p31 ds_zero_acc should pause got=%s\n", spec_mode_name(st.mode));
+        ok = false;
+    }
+    for (int i = 0; i < 16; ++i) {
+        st.on_round_done(SpecRoundObs{st.mode, 30.0, 1u, false, false, 0u, 0u, 0u, 0u});
+    }
+    if (st.mode != SpecMode::DsparkNgram || st.stats.ds_probes == 0u) {
+        std::fprintf(stderr, "p31 pause_reprobe failed got=%s\n", spec_mode_name(st.mode));
+        ok = false;
+    }
+    for (int i = 0; i < 12; ++i) {
+        st.on_round_done(SpecRoundObs{st.mode, 50.0, 2u, false, false, 0u, 0u, 4u, 1u});
+    }
+    if (st.mode != SpecMode::DsparkOnly) {
+        std::fprintf(stderr, "p31 re-enter DsparkOnly failed got=%s\n", spec_mode_name(st.mode));
+        ok = false;
+    }
+    for (int i = 0; i < 36; ++i) {
+        st.on_round_done(SpecRoundObs{st.mode, 50.0, 2u, false, false, 0u, 0u, 4u, 1u});
+    }
+    if (st.mode != SpecMode::DsparkNgram || st.stats.ng_probes == 0u) {
+        std::fprintf(stderr, "p31 ng_reprobe failed got=%s\n", spec_mode_name(st.mode));
+        ok = false;
+    }
+
+    st.init(SpecPolicy::Auto, true, false);
+    st.switch_to(SpecMode::DsparkNgram, "force_ng");
+    if (st.mode != SpecMode::DsparkOnly || st.use_ngram()) {
+        std::fprintf(stderr, "p31 hard no_ngram violated\n");
+        ok = false;
+    }
+    st.init(SpecPolicy::Auto, false, true);
+    st.switch_to(SpecMode::DsparkOnly, "force_ds");
+    if (st.mode != SpecMode::NgramOnly || st.use_dspark()) {
+        std::fprintf(stderr, "p31 hard no_dspark violated\n");
+        ok = false;
+    }
+    st.init(SpecPolicy::Single, true, true);
+    if (!st.is_paused() || st.use_dspark() || st.use_ngram()) {
+        std::fprintf(stderr, "p31 single control failed\n");
+        ok = false;
+    }
+    std::fprintf(stderr, "p31_spec_policy: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main() {
     if (test_cpu_mxfp4_moe() != 0) return 1;
     if (test_config_and_engram_nvme() != 0) return 1;
@@ -5004,5 +5141,7 @@ int main() {
     if (test_p23_index_small_opt_parity() != 0) return 1;
     if (test_p24_attn_kv_share_parity() != 0) return 1;
     if (test_p25_cache_policy_invariants() != 0) return 1;
+    if (test_p30_cache_policy_auto() != 0) return 1;
+    if (test_p31_spec_policy() != 0) return 1;
     return 0;
 }

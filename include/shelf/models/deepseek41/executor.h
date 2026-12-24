@@ -7,6 +7,7 @@
 #include <shelf/models/deepseek41/online_ngram.h>
 #include <shelf/models/deepseek41/ops.h>
 #include <shelf/models/deepseek41/prefix_cache.h>
+#include <shelf/models/deepseek41/spec_policy.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -83,6 +84,7 @@ struct ExecutorOptions {
     std::uint32_t index_small_opt = 0u;
     std::uint32_t attn_kv_share = 0u;
     ExpertCachePolicy expert_cache_policy = ExpertCachePolicy::Legacy;
+    SpecPolicy spec_policy = SpecPolicy::Fixed;
     std::uint32_t hip_graph_ext = 0u;
     CpuMoePinPolicy cpu_moe_pin = CpuMoePinPolicy::Seq;
     std::uint32_t cpu_moe_thp = 0u;
@@ -111,6 +113,9 @@ struct GenerationStats {
     std::uint64_t stream_expert_routes = 0;
     std::uint64_t cache_promotes = 0;
     DynamicCacheStats cache_stats{};
+    CachePolicyAutoStats cache_policy_auto{};
+    SpecPolicyStats spec_policy_stats{};
+    SpecMode spec_policy_final_mode = SpecMode::DsparkNgram;
     std::uint64_t graph_captures = 0;
     std::uint64_t graph_launches = 0;
     std::uint64_t graph_fallbacks = 0;
@@ -352,6 +357,7 @@ class Executor {
     std::uint32_t index_small_opt() const noexcept { return opt_.index_small_opt; }
     std::uint32_t attn_kv_share() const noexcept { return opt_.attn_kv_share; }
     ExpertCachePolicy expert_cache_policy() const noexcept { return opt_.expert_cache_policy; }
+    SpecPolicy spec_policy() const noexcept { return opt_.spec_policy; }
     std::uint32_t hip_graph_ext() const noexcept { return opt_.hip_graph_ext; }
     CpuMoePinPolicy cpu_moe_pin() const noexcept { return opt_.cpu_moe_pin; }
     std::uint32_t cpu_moe_thp() const noexcept { return opt_.cpu_moe_thp; }

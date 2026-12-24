@@ -126,6 +126,7 @@ struct LoadOptions {
     EngramScaleCacheMode engram_scale_cache = EngramScaleCacheMode::Off;
     std::size_t primary_reserve_bytes = std::size_t{1024} << 20;
     std::size_t peer_reserve_bytes = std::size_t{256} << 20;
+    std::uint64_t expert_vram_margin_mib = 0u;
 };
 
 struct DSparkWeights {

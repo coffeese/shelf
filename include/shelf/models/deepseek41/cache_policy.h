@@ -15,6 +15,30 @@ enum class ExpertCachePolicy : std::uint8_t {
     Legacy = 0,
     Phase = 1,
     Cost = 2,
+    Auto = 3,
+};
+
+inline const char* expert_cache_policy_name(ExpertCachePolicy p) noexcept {
+    switch (p) {
+        case ExpertCachePolicy::Phase: return "phase";
+        case ExpertCachePolicy::Cost: return "cost";
+        case ExpertCachePolicy::Auto: return "auto";
+        case ExpertCachePolicy::Legacy:
+        default: return "legacy";
+    }
+}
+
+struct CachePolicyAutoStats {
+    ExpertCachePolicy requested = ExpertCachePolicy::Legacy;
+    ExpertCachePolicy effective = ExpertCachePolicy::Legacy;
+    std::uint64_t switches = 0u;
+    std::uint64_t dwell_reqs = 0u;
+    const char* last_reason = "init";
+    double obs_cpu_ratio = 0.0;
+    double obs_unused_rate = 0.0;
+    double obs_repromo_rate = 0.0;
+    std::uint32_t obs_prefill_tokens = 0u;
+    std::uint64_t obs_promotes_done = 0u;
 };
 
 struct DynamicCacheStats {
@@ -70,6 +94,103 @@ struct CachePolicyState {
     std::uint64_t xfer_bytes_window = 0u;
     std::uint64_t xfer_window_start_step = 0u;
     DynamicCacheStats stats{};
+    ExpertCachePolicy configured_policy = ExpertCachePolicy::Legacy;
+    ExpertCachePolicy effective_policy = ExpertCachePolicy::Legacy;
+    bool track_both = false;
+    std::uint64_t requests_observed = 0u;
+    std::uint64_t reqs_in_mode = 0u;
+    double last_cpu_ratio = 0.0;
+    double last_unused_rate = 0.0;
+    double last_repromo_rate = 0.0;
+    std::uint64_t last_promotes_done = 0u;
+    CachePolicyAutoStats auto_stats{};
+
+    void configure_policy(ExpertCachePolicy pol) noexcept {
+        configured_policy = pol;
+        if (pol == ExpertCachePolicy::Auto) {
+            effective_policy = ExpertCachePolicy::Legacy;
+            track_both = true;
+        } else {
+            effective_policy = pol;
+            track_both = false;
+        }
+        requests_observed = 0u;
+        reqs_in_mode = 0u;
+        last_cpu_ratio = 0.0;
+        last_unused_rate = 0.0;
+        last_repromo_rate = 0.0;
+        last_promotes_done = 0u;
+        auto_stats = CachePolicyAutoStats{};
+        auto_stats.requested = pol;
+        auto_stats.effective = effective_policy;
+        auto_stats.last_reason = (pol == ExpertCachePolicy::Auto) ? "init_legacy" : "fixed";
+    }
+
+    ExpertCachePolicy active_policy() const noexcept {
+        return effective_policy;
+    }
+
+    void begin_request(std::uint32_t prefill_tokens) noexcept {
+        if (configured_policy != ExpertCachePolicy::Auto) return;
+        auto_stats.obs_prefill_tokens = prefill_tokens;
+        auto_stats.obs_cpu_ratio = last_cpu_ratio;
+        auto_stats.obs_unused_rate = last_unused_rate;
+        auto_stats.obs_repromo_rate = last_repromo_rate;
+        auto_stats.obs_promotes_done = last_promotes_done;
+
+        ExpertCachePolicy next = effective_policy;
+        const char* reason = auto_stats.last_reason;
+        if (prefill_tokens >= 16384u) {
+            if (effective_policy != ExpertCachePolicy::Legacy) {
+                next = ExpertCachePolicy::Legacy;
+                reason = "long_prefill";
+            }
+        } else if (requests_observed >= 1u) {
+            if (effective_policy == ExpertCachePolicy::Legacy && reqs_in_mode >= 1u) {
+                if (last_unused_rate >= 0.12 || last_repromo_rate >= 0.25 ||
+                    (last_cpu_ratio >= 0.25 && last_promotes_done >= 300u)) {
+                    next = ExpertCachePolicy::Cost;
+                    reason = "churn";
+                }
+            } else if (effective_policy == ExpertCachePolicy::Cost && reqs_in_mode >= 2u) {
+                if (last_unused_rate <= 0.05 && last_repromo_rate <= 0.20 &&
+                    last_cpu_ratio >= 0.22 && last_promotes_done >= 200u) {
+                    next = ExpertCachePolicy::Legacy;
+                    reason = "low_churn_high_cpu";
+                }
+            }
+        }
+        if (next != effective_policy) {
+            effective_policy = next;
+            ++auto_stats.switches;
+            reqs_in_mode = 0u;
+            auto_stats.last_reason = reason;
+        }
+        auto_stats.effective = effective_policy;
+        auto_stats.dwell_reqs = reqs_in_mode;
+    }
+
+    void end_request(std::uint64_t gpu_routes, std::uint64_t cpu_routes,
+                     std::uint32_t prefill_tokens) noexcept {
+        if (configured_policy != ExpertCachePolicy::Auto) return;
+        const std::uint64_t total_routes = gpu_routes + cpu_routes;
+        last_cpu_ratio = (total_routes > 0u)
+                             ? (static_cast<double>(cpu_routes) / static_cast<double>(total_routes))
+                             : 0.0;
+        last_promotes_done = stats.promotes_done;
+        const double denom = static_cast<double>(std::max<std::uint64_t>(1u, stats.promotes_done));
+        last_unused_rate = static_cast<double>(stats.unused_evictions) / denom;
+        last_repromo_rate = static_cast<double>(stats.re_promotions) / denom;
+        ++requests_observed;
+        ++reqs_in_mode;
+        auto_stats.obs_cpu_ratio = last_cpu_ratio;
+        auto_stats.obs_unused_rate = last_unused_rate;
+        auto_stats.obs_repromo_rate = last_repromo_rate;
+        auto_stats.obs_prefill_tokens = prefill_tokens;
+        auto_stats.obs_promotes_done = last_promotes_done;
+        auto_stats.dwell_reqs = reqs_in_mode;
+        auto_stats.effective = effective_policy;
+    }
 
     void init(std::uint32_t layers, std::uint32_t experts, std::size_t devs,
               const std::vector<std::vector<ExpertLocation>>& init_loc,
@@ -141,13 +262,16 @@ struct CachePolicyState {
     void on_step_start(std::uint32_t layer_idx, bool is_prefill, ExpertCachePolicy policy) {
         if (layer_idx != 0u) return;
         ++step_clock;
-        if (policy == ExpertCachePolicy::Legacy) {
+        const bool upd_legacy = track_both || (policy == ExpertCachePolicy::Legacy);
+        const bool upd_phase = track_both || (policy != ExpertCachePolicy::Legacy);
+        if (upd_legacy) {
             if ((step_clock & 63u) == 0u) {
                 for (auto& row : expert_score) {
                     for (float& s : row) s *= 0.90f;
                 }
             }
-        } else {
+        }
+        if (upd_phase) {
             if (is_prefill) {
                 ++pf_clock;
                 if ((pf_clock & 7u) == 0u) {
@@ -175,9 +299,10 @@ struct CachePolicyState {
                       bool is_verify, std::uint32_t tokens, ExpertCachePolicy policy) {
         if (layer_idx >= n_layers || e >= n_experts) return;
         expert_last_step[layer_idx][e] = step_clock;
-        if (policy == ExpertCachePolicy::Legacy) {
+        if (track_both || policy == ExpertCachePolicy::Legacy) {
             expert_score[layer_idx][e] += 1.0f;
-        } else {
+        }
+        if (track_both || policy != ExpertCachePolicy::Legacy) {
             const float inv_t = 1.0f / static_cast<float>(std::max(1u, tokens));
             if (is_prefill) {
                 score_pf[layer_idx][e] += inv_t;

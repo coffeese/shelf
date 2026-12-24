@@ -1084,7 +1084,34 @@ Result<Checkpoint> Checkpoint::load(const std::string& model_dir, const LoadOpti
         ckpt.masked_expert_count_ = masked_cnt;
     }
 
+    if (options.expert_vram_margin_mib > (std::numeric_limits<std::size_t>::max() >> 20)) {
+        return Status::invalid_argument("deepseek41: --expert-vram-margin-mib overflow", __FILE__, __LINE__);
+    }
+    const std::size_t margin_bytes = static_cast<std::size_t>(options.expert_vram_margin_mib) << 20;
+    if (margin_bytes > 0u && !options.gpu_experts_per_layer.empty()) {
+        return Status::invalid_argument(
+            "deepseek41: --expert-vram-margin-mib cannot be combined with explicit --gpu-experts",
+            __FILE__, __LINE__);
+    }
+
+    auto checked_add = [](std::size_t a, std::size_t b, std::size_t& out) noexcept -> bool {
+        if (b > std::numeric_limits<std::size_t>::max() - a) return false;
+        out = a + b;
+        return true;
+    };
+
+    std::size_t dspark_reserve_bytes = 0u;
+    if (dspark_gpu_total > 0u) {
+        if (one_expert_bytes > 0u &&
+            static_cast<std::size_t>(dspark_gpu_total) >
+                std::numeric_limits<std::size_t>::max() / one_expert_bytes) {
+            return Status::invalid_argument("deepseek41: dspark reserve size overflow", __FILE__, __LINE__);
+        }
+        dspark_reserve_bytes = static_cast<std::size_t>(dspark_gpu_total) * one_expert_bytes;
+    }
+
     std::vector<std::uint32_t> dev_cap(n_devs, 0u);
+    std::size_t total_auto_cap = 0u;
     for (std::size_t d = 0; d < n_devs; ++d) {
         Status st = hip_check(hipSetDevice(ckpt.devices_[d]), "hipSetDevice", __FILE__, __LINE__);
         if (!st.ok()) return st;
@@ -1093,14 +1120,41 @@ Result<Checkpoint> Checkpoint::load(const std::string& model_dir, const LoadOpti
         st = hip_check(hipMemGetInfo(&free_b, &total_b), "hipMemGetInfo", __FILE__, __LINE__);
         if (!st.ok()) return st;
 
-        std::size_t reserve = (d == 0) ? (options.primary_reserve_bytes + backbone_bytes)
-                                       : options.peer_reserve_bytes;
-        if (d == dspark_gpu_dev && dspark_gpu_total > 0u) {
-            reserve += static_cast<std::size_t>(dspark_gpu_total) * one_expert_bytes;
+        std::size_t reserve = 0u;
+        if (d == 0) {
+            if (!checked_add(options.primary_reserve_bytes, backbone_bytes, reserve)) {
+                return Status::invalid_argument("deepseek41: primary reserve overflow", __FILE__, __LINE__);
+            }
+        } else {
+            reserve = options.peer_reserve_bytes;
+        }
+        if (d == dspark_gpu_dev && dspark_reserve_bytes > 0u) {
+            if (!checked_add(reserve, dspark_reserve_bytes, reserve)) {
+                return Status::invalid_argument("deepseek41: dspark reserve overflow", __FILE__, __LINE__);
+            }
+        }
+        if (margin_bytes > 0u) {
+            if (!checked_add(reserve, margin_bytes, reserve)) {
+                return Status::invalid_argument("deepseek41: expert vram margin reserve overflow", __FILE__, __LINE__);
+            }
+            if (reserve >= free_b) {
+                return Status::out_of_range(
+                           "deepseek41: --expert-vram-margin-mib exceeds available VRAM",
+                           __FILE__, __LINE__)
+                    .with_context("device=" + std::to_string(ckpt.devices_[d]) +
+                                  " reserve=" + std::to_string(reserve >> 20) +
+                                  "MiB free=" + std::to_string(free_b >> 20) + "MiB");
+            }
         }
         if (free_b > reserve && one_expert_bytes > 0u) {
             dev_cap[d] = static_cast<std::uint32_t>((free_b - reserve) / one_expert_bytes);
+            total_auto_cap += dev_cap[d];
         }
+    }
+    if (margin_bytes > 0u && total_auto_cap == 0u) {
+        return Status::out_of_range(
+            "deepseek41: --expert-vram-margin-mib leaves zero usable expert slots",
+            __FILE__, __LINE__);
     }
 
     std::vector<std::vector<std::vector<std::uint32_t>>> layer_dev_experts(
